@@ -1,0 +1,380 @@
+/**
+ * RPC HTTP 服务。
+ *
+ * 端点（对齐 dsh-host-apiproxy 的 toFetchHandler）：
+ *   POST /api/<method>      unary 调用，body 为 ClientRequest
+ *   GET  /api/events.mux    会话事件下行（SSE）
+ *   GET  /api/events.host   host 事件下行（SSE）
+ *   POST /api/respond       客户端响应帧
+ *   GET  /api/health        健康检查（壳探测用）
+ *
+ * 传输细节：响应统一 `ServerResponse`；SSE 帧是 `ServerRequest`，
+ * 与客户端的 Connection 传输一致。
+ */
+import http from 'node:http'
+import type { Duplex } from 'node:stream'
+import { dispatch, hasMethod } from './rpc/router.js'
+import { isClientRequest, type ClientResponse, type RpcResult, type ServerResponse } from './rpc/protocol.js'
+import { eventBus, type EventStream } from './services/events.js'
+import { acceptDownlink, type WsDownlink } from './ws.js'
+import type { PluginWebServerService } from './services/pluginWebServer.js'
+import type { PlanService } from './services/plans.js'
+
+export interface ServerOptions {
+  host: string
+  port: number
+  /** 允许的 Origin 列表；空表示不校验（仅本机）。 */
+  allowedOrigins?: string[]
+  /**
+   * 可选的本机 RPC token。设置后，除 `/api/health` 外的 `/api/*` 请求必须带
+   * `Authorization: Bearer <token>`。壳侧代理应注入该头；未设置时保持旧行为
+   * （仅 Origin 校验），避免破坏现有开发/测试装配。
+   */
+  token?: string
+  /**
+   * 插件宿主路由表（框架 `webServer` 服务的落点）。所有内置路由未命中时，
+   * 交给它按 exact / 最长前缀 / fallback 匹配；upgrade 同理。
+   */
+  webServer?: PluginWebServerService
+  /**
+   * 回执落地口：`/api/respond` 收到的 client-response 交给谁处理。
+   * 审批帧（`approval/requested`）的 rpcId 必须由服务层登记，
+   * 因此传输层不自己判断「是不是待答帧」，一律转给 PlanService。
+   */
+  responses?: {
+    respond: (message: ClientResponse) => { accepted: boolean; reason?: 'not-pending' | 'bad-response' }
+  }
+}
+
+/** 把可读流读成字符串。 */
+async function readBody(req: http.IncomingMessage, limitBytes = 8 * 1024 * 1024): Promise<string> {
+  const chunks: Buffer[] = []
+  let total = 0
+  for await (const chunk of req) {
+    const buffer = chunk as Buffer
+    total += buffer.length
+    if (total > limitBytes) throw new Error('request body too large')
+    chunks.push(buffer)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+/**
+ * `client-response` 帧守卫（框架 clientResponseSchema 的严格形状）。
+ * 与 `isClientRequest` 同构：type + rpcId + result（result 必须是 RpcResult）。
+ * 这里就地实现，避免为了一个守卫去改协议模块。
+ */
+function isClientResponse(value: unknown): value is ClientResponse {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  if (record.type !== 'client-response' || typeof record.rpcId !== 'string') return false
+  const result = record.result
+  if (typeof result !== 'object' || result === null) return false
+  const shell = result as Record<string, unknown>
+  if (shell.ok === true) return true
+  if (shell.ok !== false) return false
+  const error = shell.error
+  if (typeof error !== 'object' || error === null) return false
+  const body = error as Record<string, unknown>
+  return typeof body.code === 'string' && typeof body.message === 'string'
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(text),
+    'cache-control': 'no-store',
+  })
+  res.end(text)
+}
+
+function sendResult(res: http.ServerResponse, rpcId: string, result: RpcResult): void {
+  const body: ServerResponse = { type: 'server-response', rpcId, result }
+  sendJson(res, 200, body)
+}
+
+/**
+ * 校验来源：本机浏览器 / 壳静态服务（随机端口）一律放行，外部站点拒绝。
+ *
+ * 旧实现 allowedOrigins 为空时全部放行，本机任意网页都能调用凭据 /
+ * 插件安装 RPC（本地 CSRF → RCE 入口）。现在即使没配置白名单，也只接受
+ * localhost / 127.0.0.1 / [::1] 源。显式配置 allowedOrigins 时严格按列表。
+ */
+function originAllowed(req: http.IncomingMessage, allowed: string[] | undefined): boolean {
+  const origin = req.headers.origin
+  if (allowed !== undefined && allowed.length > 0) {
+    return origin !== undefined && allowed.includes(origin)
+  }
+  if (origin === undefined) return true // curl / 壳内反代不带 Origin
+  try {
+    const parsed = new URL(origin)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+      ? ['localhost', '127.0.0.1', '[::1]', '::1'].includes(parsed.hostname)
+      : false
+  } catch {
+    return false
+  }
+}
+
+/** 客户端断开时取消正在处理的调用。 */
+function requestSignal(req: http.IncomingMessage): AbortSignal {
+  const controller = new AbortController()
+  req.on('close', () => controller.abort())
+  return controller.signal
+}
+
+/** 把响应写成某一条 SSE 流（mux / host）；返回关闭函数。 */
+function openSse(res: http.ServerResponse, stream: EventStream, since: number): (() => void) {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  })
+  res.write(': connected\n\n')
+  // 断线续传：先补发缓冲窗口内 afterSeq 之后的帧，再订阅实时帧。
+  // 先补发再订阅之间若有新帧会落到实时订阅里，不会丢失（同一事件循环串行）。
+  for (const item of eventBus.replay(stream, since)) {
+    res.write(`id: ${item.seq}\ndata: ${JSON.stringify(item.frame)}\n\n`)
+  }
+  // 背压保护：write 返回 false 时说明内核缓冲已满。排队但设上限，
+  // 超过上限的慢客户端直接断开，避免长会话把服务端内存拖爆。
+  let slowDropped = false
+  let slowSince = 0
+  const MAX_PENDING_BYTES = 4 * 1024 * 1024
+  const SLOW_GRACE_MS = 30_000
+  const writeFrame = (text: string): void => {
+    if (res.writableEnded || slowDropped) return
+    const ok = res.write(text)
+    const buffered = res.socket?.writableLength ?? 0
+    if (!ok && buffered > MAX_PENDING_BYTES) {
+      // 慢消费者：先给 30s 宽限（可能只是瞬时抖动），仍不下降就断开，
+      // 避免长会话把服务端内存拖爆。
+      if (slowSince === 0) slowSince = Date.now()
+      else if (Date.now() - slowSince > SLOW_GRACE_MS) {
+        slowDropped = true
+        res.end()
+      }
+    } else if (buffered < MAX_PENDING_BYTES / 2) {
+      slowSince = 0
+    }
+  }
+  // 只收本面的帧：mux 帧进了 host 流（或反之）会被客户端 schema 解析丢弃。
+  const unsubscribe = eventBus.subscribe(stream, (frame, seq) => {
+    writeFrame(`id: ${seq}\ndata: ${JSON.stringify(frame)}\n\n`)
+  })
+  const keepAlive = setInterval(() => {
+    writeFrame(': keep-alive\n\n')
+  }, 15_000)
+  const close = (): void => {
+    clearInterval(keepAlive)
+    unsubscribe()
+    try {
+      if (!res.writableEnded) res.end()
+    } catch {
+      /* socket 已经不可写 */
+    }
+  }
+  res.on('close', close)
+  res.on('error', close)
+  return close
+}
+
+export function createServer(options: ServerOptions): http.Server {
+  const allowed = options.allowedOrigins
+  const token = options.token?.trim()
+
+  const server = http.createServer(async (req, res) => {
+    let pathname = '/'
+    let search = ''
+    try {
+      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`)
+      pathname = url.pathname
+      search = url.search
+    } catch {
+      /* 按根路径处理 */
+    }
+
+    if (!originAllowed(req, allowed)) {
+      sendJson(res, 403, { error: 'forbidden', message: 'origin not allowed' })
+      return
+    }
+
+    // 本机 RPC token：防的是「本机恶意网页 / curl 直接打后端」这类没有
+    // Origin 或 Origin 不在白名单的调用。健康检查保持开放，壳靠它探活。
+    if (
+      token !== undefined &&
+      token.length > 0 &&
+      (pathname === '/api' || pathname.startsWith('/api/')) &&
+      pathname !== '/api/health' &&
+      req.headers.authorization !== `Bearer ${token}`
+    ) {
+      sendJson(res, 401, { error: 'unauthorized', message: 'missing or invalid bearer token' })
+      return
+    }
+
+    // 健康检查：壳用它确认后端身份（要求 200）。
+    if (pathname === '/api/health' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, service: 'wexora-server', time: Date.now() })
+      return
+    }
+
+    // SSE 下行：mux 面与 host 面分开，帧形状互不兼容。
+    // 续传：客户端带 Last-Event-ID 头或 ?since= 查询参数；服务端有界缓冲
+    // （最近 2000 帧）内补发，断档太久则回 409 让客户端全量重建。
+    if ((pathname === '/api/events.mux' || pathname === '/api/events.host') && req.method === 'GET') {
+      const stream: EventStream = pathname === '/api/events.mux' ? 'mux' : 'host'
+      const header = req.headers['last-event-id']
+      const querySince = new URLSearchParams(search).get('since')
+      const raw = header ?? querySince
+      const parsed = raw === undefined || raw === null || raw === '' ? 0 : Number(raw)
+      // 非数字 id（例如某些客户端回传自己的 rpcId）不当作断档，降级为 0
+      // （补发整个缓冲窗口），比断线后完全丢帧好。
+      const since = Number.isFinite(parsed) ? parsed : 0
+      // 断档检测：缓冲窗口已装不下 afterSeq 之后的帧时，回 409 让客户端
+      // 丢弃 Last-Event-ID 并全量重建，而不是补发一段不连续的 seq。
+      if (eventBus.hasGap(stream, Math.max(0, Math.floor(since)))) {
+        sendJson(res, 409, {
+          error: 'event-gap',
+          message: 'event replay window has a gap; reconnect without Last-Event-ID',
+          since: Math.max(0, Math.floor(since)),
+          current: eventBus.currentSeq,
+        })
+        return
+      }
+      openSse(res, stream, Math.max(0, Math.floor(since)))
+      return
+    }
+
+    // 会话导出下载。
+    if (pathname === '/api/session.export' && (req.method === 'GET' || req.method === 'HEAD')) {
+      sendJson(res, 404, { error: 'not-found', message: 'session export unavailable' })
+      return
+    }
+
+    // 客户端响应帧。形状按框架的 clientResponseSchema 校验；通过后交给
+    // PlanService 落地（审批帧的 rpcId ↔ approvalId 在它那里登记）。
+    if (pathname === '/api/respond' && req.method === 'POST') {
+      let body: unknown
+      try {
+        body = JSON.parse(await readBody(req))
+      } catch {
+        sendJson(res, 200, { accepted: false, reason: 'bad-response' })
+        return
+      }
+      if (!isClientResponse(body)) {
+        sendJson(res, 200, { accepted: false, reason: 'bad-response' })
+        return
+      }
+      if (options.responses === undefined) {
+        // 没接服务时保持旧行为（仅回执），便于单独起传输层做冒烟。
+        sendJson(res, 200, { accepted: true })
+        return
+      }
+      try {
+        const receipt = options.responses.respond(body)
+        sendJson(res, 200, receipt)
+      } catch {
+        // respond 是外部服务回调；抛错不能变成未捕获 rejection 拖垮进程。
+        sendJson(res, 200, { accepted: false, reason: 'bad-response' })
+      }
+      return
+    }
+
+    // unary RPC。
+    if (req.method === 'POST' && pathname.startsWith('/api/')) {
+      const method = pathname.slice('/api/'.length)
+      const contentType = String(req.headers['content-type'] ?? '').split(';', 1)[0]?.trim().toLowerCase()
+      if (contentType !== 'application/json') {
+        res.writeHead(415, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('content type must be application/json')
+        return
+      }
+      let raw: string
+      try {
+        raw = await readBody(req)
+      } catch {
+        res.writeHead(413, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('request body too large')
+        return
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(raw)
+      } catch {
+        res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('body is not JSON')
+        return
+      }
+      if (!isClientRequest(parsed)) {
+        const rawId = typeof (parsed as Record<string, unknown>)?.rpcId === 'string' ? String((parsed as Record<string, unknown>).rpcId) : 'invalid-request'
+        sendResult(res, rawId, { ok: false, error: { code: 'bad-request', message: 'invalid client-request message' } })
+        return
+      }
+      if (parsed.method !== method) {
+        sendResult(res, parsed.rpcId, {
+          ok: false,
+          error: { code: 'bad-request', message: `method "${parsed.method}" does not match path "${method}"` },
+        })
+        return
+      }
+      if (!hasMethod(method)) {
+        sendResult(res, parsed.rpcId, { ok: false, error: { code: 'unknown-method', message: `unknown method "${method}"` } })
+        return
+      }
+      const result = await dispatch(method, parsed.payload, requestSignal(req))
+      sendResult(res, parsed.rpcId, result)
+      return
+    }
+
+    // 插件宿主路由：内置 RPC / SSE / health 都未命中后，交给 webServer 的
+    // 注册表（exact → 最长前缀 → fallback）。插件路由不覆盖内置端点。
+    if (options.webServer !== undefined) {
+      const handler = options.webServer.match(pathname)
+      if (handler !== null) {
+        await handler(req, res)
+        return
+      }
+    }
+
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('not found')
+    void search
+  })
+
+  // 下行事件：浏览器客户端开的是 WebSocket（只收不发），不是 SSE。
+  // 两条流分开接，帧形状互不兼容。
+  server.on('upgrade', (req, socket, head) => {
+    let pathname = '/'
+    try {
+      pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+    } catch {
+      socket.destroy()
+      return
+    }
+    const stream: EventStream | undefined =
+      pathname === '/api/events.mux' ? 'mux' : pathname === '/api/events.host' ? 'host' : undefined
+    if (stream === undefined) {
+      // 插件 upgrade 路由（框架 webServer 的 registerUpgrade）。
+      const upgrade = options.webServer?.matchUpgrade(pathname)
+      if (upgrade !== undefined && upgrade !== null) {
+        void upgrade(req, socket as Duplex, head)
+        return
+      }
+      socket.destroy()
+      return
+    }
+    acceptDownlink(req, socket, head, (link: WsDownlink) => {
+      const unsubscribe = eventBus.subscribe(stream, (frame) => {
+        if (link.closed) {
+          unsubscribe()
+          return
+        }
+        link.send(JSON.stringify(frame))
+      })
+    })
+  })
+
+  return server
+}

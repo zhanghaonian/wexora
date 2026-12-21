@@ -1,0 +1,209 @@
+/**
+ * Wexora 设计 token（CSS 变量 `--wx-*`）。
+ *
+ * 色值对齐 `D:\alpha\.dsh-style-spec.md` §1（静态色板 + 语义别名）、
+ * §3（圆角 / 间距 / 阴影）、§11/§12（尺寸 / 字号硬指标）。
+ *
+ * 关键策略：**语义别名不复制色值，而是桥接框架的动态主题变量**（`--dsw-*`）。
+ * 框架的 `ThemePresenter`（ui-layout）在主题切换时会写 `body[data-ds-dark-theme]`
+ * 与根 `color-scheme`，`--dsw-alias-*` / `--dsw-specific-*` 随之整体切换；
+ * `--wx-*` 引用它们，外壳（顶部栏 / 启动页 / 遮罩）便自动跟随亮 / 暗 / 跟随系统，
+ * 不再出现「整体变了、外壳没变」的突兀。每个桥接都带 fallback，保证框架样式
+ * 注入前（启动早期）与无框架的浏览器 dev 下不塌。
+ *
+ * 注意：框架把 `--dsw-*` 定义在 `body` 上，CSS 变量不向上继承，所以桥接必须写在
+ * `body{}` 里（写在 `:root` 会拿不到 `--dsw-*`）。静态色板 / 字体 / 圆角 / 间距 /
+ * 尺寸等不依赖主题的值留在 `:root`。
+ *
+ * 框架的 token 前缀是 `--dsw-*` / `--yp-*`；Wexora 用 `--wx-*`，既避免互相覆盖，
+ * 也让 Wexora 侧的取舍可追溯。
+ */
+
+:root {
+  /* ---- 中性色阶（neutral-bluish） ---- */
+  --wx-neutral-00: #ffffff;
+  --wx-neutral-50: #f9fafb;
+  --wx-neutral-60: #f5f6f7;
+  --wx-neutral-75: #f1f3f5;
+  --wx-neutral-100: #ebeef2;
+  --wx-neutral-150: #e9ecf2;
+  --wx-neutral-200: #e1e5ee;
+  --wx-neutral-300: #cfd3d6;
+  --wx-neutral-400: #adb2b8;
+  --wx-neutral-500: #979da6;
+  --wx-neutral-600: #81858c;
+  --wx-neutral-700: #61666b;
+  --wx-neutral-750: #43454a;
+  --wx-neutral-800: #353638;
+  --wx-neutral-850: #2c2c2e;
+  --wx-neutral-875: #232324;
+  --wx-neutral-900: #1b1b1c;
+  --wx-neutral-950: #151517;
+  --wx-neutral-1000: #0f1115;
+
+  /* ---- 品牌蓝（deepseek） ---- */
+  --wx-blue-50: #edf3fe;
+  --wx-blue-100: #e4edfd;
+  --wx-blue-200: #d3e2ff;
+  --wx-blue-300: #b7c8fe;
+  --wx-blue-400: #679efe;
+  --wx-blue-450: #5686fe;
+  --wx-blue-500: #4176e6;
+  --wx-blue-600: #4868b2;
+  --wx-blue-800: #34415b;
+  --wx-blue-900: #283142;
+
+  /* ---- 状态色 ---- */
+  --wx-green-100: #e6faed;
+  --wx-green-400: #4ed17e;
+  --wx-green-500: #22c55e;
+  --wx-green-900: #233c2c;
+  --wx-amber-100: #fef5e7;
+  --wx-amber-400: #f7ad31;
+  --wx-amber-500: #f59e0b;
+  --wx-amber-600: #dd8629;
+  --wx-amber-900: #27241f;
+  --wx-red-100: #fee2e2;
+  --wx-red-400: #f25a5a;
+  --wx-red-500: #ef4444;
+  --wx-red-600: #ec1313;
+  --wx-red-900: #570c0c;
+
+  /* ---- 字体（静态，不随主题） ---- */
+  --wx-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --wx-font-mono: "SF Mono", "JetBrains Mono", "Fira Code", Consolas, "Liberation Mono", Menlo, Courier, "PingFang SC", "Microsoft YaHei";
+
+  /* ---- 圆角（§3 / §12，静态） ---- */
+  --wx-radius-control: 6px;
+  --wx-radius-small: 4px;
+  --wx-radius-card: 12px;
+  --wx-radius-large: 22px;
+  --wx-radius-pill: 999px;
+  --wx-radius-toolbar: 6px;
+
+  /* ---- 间距（静态） ---- */
+  --wx-space-1: 4px;
+  --wx-space-2: 6px;
+  --wx-space-3: 8px;
+  --wx-space-4: 10px;
+  --wx-space-5: 12px;
+  --wx-space-6: 16px;
+
+  /* ---- 尺寸 / 字号（§11 / §12 硬指标，静态） ---- */
+  --wx-sidebar-w: 240px;
+  --wx-sidebar-w-collapsed: 56px;
+  /* 与 shell/src/brand.ts 的 TITLE_BAR_HEIGHT、main.ts 的 titleBarOverlay.height 一致。 */
+  --wx-topbar-h: 40px;
+  --wx-content-w: 748px;
+
+  --wx-nav-row-h: 34px;
+  --wx-session-row-h: 44px;
+  --wx-composer-radius: 20px;
+  --wx-send-size: 32px;
+  --wx-icon-nav: 16px;
+  --wx-icon-session: 14px;
+  --wx-icon-tool: 28px;
+
+  --wx-text-nav: 13px;
+  --wx-text-nav-lh: 20px;
+  --wx-text-body: 14px;
+  --wx-text-body-lh: 22px;
+  --wx-text-caption: 12px;
+  --wx-text-caption-lh: 18px;
+  --wx-text-group: 11px;
+  --wx-text-group-lh: 16px;
+
+  /* 框架未就绪时的兜底：默认按亮色；框架会行内覆盖根元素的 color-scheme。 */
+  color-scheme: light;
+}
+
+/* ------------------------------------------------------------------
+ * 语义别名：一律桥接框架的动态主题变量（亮 / 暗 / 跟随系统自动跟随）。
+ * fallback 用亮色值：框架样式注入前（启动页）与无壳 dev 下仍有一致的亮色。
+ * ------------------------------------------------------------------ */
+body {
+  /* ---- 背景 ---- */
+  --wx-bg-base: var(--dsw-alias-bg-base, #ffffff);
+  --wx-bg-layer-1: var(--dsw-alias-bg-layer-1, #ffffff);
+  --wx-bg-layer-2: var(--dsw-alias-bg-layer-2, #ffffff);
+  --wx-bg-layer-3: var(--dsw-alias-bg-layer-3, #ffffff);
+  --wx-bg-module-platform: var(--dsw-alias-bg-module-platform, #f5f6f7);
+  --wx-bg-overlay: var(--dsw-alias-bg-overlay, #e9ecf2);
+  --wx-sidebar-fill: var(--dsw-specific-sidebar-fill, #f9fafb);
+  --wx-bg-canvas: var(--dsw-alias-bg-module-platform, #f5f6f7);
+
+  /* 遮罩（Overlay / 弹层）：框架的 mask 档，暗色下同样加深。 */
+  --wx-bg-mask-1: var(--dsw-alias-bg-mask-1, rgba(0, 0, 0, 0.24));
+  --wx-bg-mask-2: var(--dsw-alias-bg-mask-2, rgba(0, 0, 0, 0.12));
+  --wx-bg-mask-3: var(--dsw-alias-bg-mask-3, rgba(0, 0, 0, 0.48));
+
+  /* ---- 边框 l1–l4 ---- */
+  --wx-border-l1: var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.1));
+  --wx-border-l2: var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.16));
+  --wx-border-l3: var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.19));
+  --wx-border-l4: var(--dsw-alias-border-l4, rgba(0, 0, 0, 0.29));
+
+  /* ---- 文字 ---- */
+  --wx-label-primary: var(--dsw-alias-label-primary, #0f1115);
+  --wx-label-secondary: var(--dsw-alias-label-secondary, #61666b);
+  --wx-label-tertiary: var(--dsw-alias-label-tertiary, #81858c);
+  --wx-label-caption: var(--dsw-alias-label-caption, #adb2b8);
+  --wx-label-dimmed: var(--dsw-alias-label-dimmed, #e1e5ee);
+
+  /* ---- 主色 / 交互 ---- */
+  --wx-brand-primary: var(--dsw-alias-brand-primary, #0f1115);
+  --wx-brand-primary-new: var(--dsw-alias-brand-primary-new-colorprimary-new-color, #4176e6);
+  --wx-button-info-fill: var(--dsw-alias-button-info-fill, #4176e6);
+  --wx-button-info-hover: var(--dsw-alias-button-info-hover, #679efe);
+  --wx-interactive-bg-hover: var(--dsw-alias-interactive-bg-hover, #2631480f);
+  --wx-interactive-bg-active: var(--dsw-alias-interactive-bg-active, #2631481a);
+  --wx-interactive-hover-solid: var(--dsw-alias-interactive-bg-hover-solid, #f1f3f5);
+
+  /* ---- markdown ---- */
+  --wx-code-block: var(--dsw-alias-markdown-code-block, #f9fafb);
+  --wx-code-block-banner: var(--dsw-alias-markdown-code-block-banner, #f9fafb);
+  --wx-inline-code: var(--dsw-alias-markdown-inline-code, #ebeef2);
+  --wx-tag: var(--dsw-alias-markdown-tag, #f1f3f5);
+  --wx-placeholder: var(--dsw-alias-markdown-placeholder, #f5f6f7);
+  --wx-citation: var(--dsw-alias-markdown-citation, #ebeef2);
+
+  /* ---- 状态 ---- */
+  --wx-success: var(--dsw-alias-state-success-primary, #22c55e);
+  --wx-warn: var(--dsw-alias-state-warn-primary, #f59e0b);
+  --wx-error: var(--dsw-alias-state-error-primary, #ec1313);
+  --wx-error-secondary: var(--dsw-alias-state-error-secondary, #f25a5a);
+
+  /* ---- 气泡 ---- */
+  --wx-bubble: var(--dsw-specific-bubble, #edf3fe);
+  --wx-bubble-highlight: var(--dsw-specific-bubble-highlight, #d3e2ff);
+
+  /* ---- 阴影 lv1–lv3 ---- */
+  --wx-shadow-lv1: var(--dsw-shadow-lv1, 0 2px 4px 0 rgba(0, 0, 0, 0.05));
+  --wx-shadow-lv2: var(--dsw-shadow-lv2, 0 4px 12px 0 rgba(0, 0, 0, 0.03), 0 2px 8px 0 rgba(0, 0, 0, 0.04));
+  --wx-shadow-lv3: var(--dsw-shadow-lv3, 0 0 1px 0 rgba(0, 0, 0, 0.012), 0 0 4px 0 rgba(0, 0, 0, 0.02), 0 12px 32px 0 rgba(0, 0, 0, 0.08));
+
+  /* ---- 自绘 UI（models / plugins / pages / sidebar-nav）用到的语义别名 ----
+   * 与上面同源：值仍桥接框架的 --dsw-* / --ds-*，只是按 Wexora 的语义命名，
+   * 让外壳与框架组件分层可追溯，而不是散用框架内部变量名。 */
+  --wx-label-primary-foreground: var(--dsw-alias-label-primary-foreground, #ffffff);
+  --wx-button-primary-fill: var(--dsw-alias-button-primary-fill, #0f1115);
+  --wx-state-business-primary: var(--dsw-alias-state-business-primary, #4176e6);
+  --wx-sidebar-nav-item-active: var(--dsw-specific-sidebar-nav-item-active, #ebeef2);
+  --wx-sidebar-nav-item-hover: var(--dsw-specific-sidebar-nav-item-hover, #f1f3f5);
+  --wx-mask-blur: var(--dsw-mask-blur, blur(2px));
+  --wx-ease-in-out: var(--ds-ease-in-out, cubic-bezier(0.4, 0, 0.2, 1));
+  --wx-duration-fast: var(--ds-transition-duration-fast, 0.1s);
+  --wx-duration: var(--ds-transition-duration, 0.2s);
+  --wx-duration-slow: var(--ds-transition-duration-slow, 0.3s);
+
+  /* 固定深色模态（boot / error 全屏遮罩）：有意不随主题，文字取反色 */
+  --wx-bg-mask-strong: var(--dsw-alias-bg-mask-3, rgba(13, 18, 32, 0.92));
+  --wx-label-on-scrim: #eef2f8;
+  --wx-label-on-scrim-secondary: #9aa6b8;
+}
+
+/* 框架的 ThemePresenter 会行内设置 html 的 color-scheme；这里只作兜底
+ * （框架未加载且系统为暗色时，让原生控件 / 滚动条跟随暗色）。 */
+body[data-ds-dark-theme] {
+  color-scheme: dark;
+}

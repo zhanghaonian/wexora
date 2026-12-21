@@ -1,0 +1,305 @@
+/**
+ * llm 域：提供方目录、模型目录、端点发现。
+ *
+ * 数据来源两层：
+ *   - 内置 catalog（`llm/catalog.ts`）：框架风格的 route 清单；
+ *   - 用户配置（settings 命名空间 `llm-pi-ai`）：`{ providers: { [id]: profile } }`。
+ *
+ * `llm.providers` 返回两者的并集（用户声明但内置没有的 route 也会出现，
+ * 否则配置面无法编辑它）；`llm.discoverModels` 走网络，支持 anthropic-messages，
+ * 这正是官方 pi-ai 在 Wexora 设置页报「has no model listing」的补足点。
+ */
+import type { SettingsService } from './settings.js'
+import type { CredentialsService } from './credentials.js'
+import { allBuiltinProviders, builtinProvider, type CatalogModel } from '../llm/catalog.js'
+import { discover, isListable, type DiscoveredModel, type DiscoverRequest } from '../llm/protocols.js'
+import { arrayNode, compileSchema, dictNode, leaves, objectNode, unionNode } from '../settings/schema.js'
+import type { SchemaNode } from '../settings/schema.js'
+import { RpcFailure } from '../rpc/protocol.js'
+
+export const LLM_SETTINGS_NS = 'llm-pi-ai'
+
+/** 设置里的一个提供方 profile（用户层）。 */
+export interface StoredProfile {
+  displayName?: string
+  apiKeyEnv?: string
+  api?: string
+  baseURL?: string
+  models?: DiscoveredModel[]
+  modelOverrides?: Record<string, unknown>
+  retryPolicy?: unknown
+  [key: string]: unknown
+}
+
+/** llm.providers 的一行。 */
+export interface ConfigurableProvider {
+  provider: string
+  displayName: string
+  settingsNs: string
+  settingsPath: string[]
+  active: boolean
+  declared?: boolean
+}
+
+export interface ModelCatalogModel {
+  id: string
+  name: string
+  description?: string
+  reasoning?: { efforts: string[]; defaultEffort?: string }
+}
+
+export interface ModelProviderGroup {
+  id: string
+  name: string
+  models: ModelCatalogModel[]
+}
+
+export interface ModelCatalogFailure {
+  id: string
+  name: string
+  message: string
+}
+
+interface LlmSettingsShape {
+  providers?: Record<string, StoredProfile>
+}
+
+export class LlmService {
+  constructor(
+    private readonly settings: SettingsService,
+    private readonly credentials: CredentialsService,
+  ) {
+    this.registerNamespace()
+  }
+
+  /** 注册 `llm-pi-ai` 命名空间（schema 供设置页渲染，base 为空）。 */
+  private registerNamespace(): void {
+    this.settings.register({
+      ns: LLM_SETTINGS_NS,
+      schema: compileSchema(objectNode({ providers: dictNode(profileSchema()) })),
+      base: { providers: {} },
+      applies: 'live',
+      secretPaths: [],
+    })
+  }
+
+  /** 读取用户配置的 providers（原样）。 */
+  private storedProviders(): Record<string, StoredProfile> {
+    const value = this.settings.value<LlmSettingsShape>(LLM_SETTINGS_NS)
+    const providers = value.providers
+    return isPlainObject(providers) ? (providers as Record<string, StoredProfile>) : {}
+  }
+
+  /** 一个 route 的合并 profile：内置兜底 + 用户覆盖。 */
+  private resolveProfile(provider: string, stored: StoredProfile | undefined): { displayName: string; api: string; baseURL: string; models: DiscoveredModel[] } {
+    const builtin = builtinProvider(provider)
+    const displayName = stored?.displayName ?? builtin?.name ?? provider
+    const api = stored?.api ?? builtin?.api ?? 'openai-completions'
+    const baseURL = stored?.baseURL ?? builtin?.baseUrl ?? ''
+    const models = stored?.models ?? builtin?.models ?? []
+    return { displayName, api, baseURL, models }
+  }
+
+  /** llm.providers：内置目录 + 用户声明的 route。 */
+  providers(): ConfigurableProvider[] {
+    const stored = this.storedProviders()
+    const entries = new Map<string, ConfigurableProvider>()
+    for (const provider of allBuiltinProviders()) {
+      entries.set(provider.id, {
+        provider: provider.id,
+        displayName: provider.name,
+        settingsNs: LLM_SETTINGS_NS,
+        settingsPath: ['providers', provider.id],
+        active: this.isActive(provider.id),
+        declared: false,
+      })
+    }
+    for (const [id, profile] of Object.entries(stored)) {
+      const builtin = builtinProvider(id)
+      entries.set(id, {
+        provider: id,
+        displayName: profile.displayName ?? builtin?.name ?? id,
+        settingsNs: LLM_SETTINGS_NS,
+        settingsPath: ['providers', id],
+        active: this.isActive(id),
+        declared: builtin === undefined,
+      })
+    }
+    return [...entries.values()]
+  }
+
+  /** route 是否可用：有模型（内置或已登记）且凭据满足。 */
+  private isActive(provider: string): boolean {
+    const stored = this.storedProviders()
+    const profile = this.resolveProfile(provider, stored[provider])
+    if (profile.models.length === 0) return false
+    const ref = stored[provider]?.apiKeyEnv
+    if (ref === undefined) return true
+    return this.credentials.resolve(ref) !== undefined
+  }
+
+  /**
+   * route 是否「已登记」：用户在设置里加过它（有 profile），或它的环境凭据已就位。
+   *
+   * 内置目录只是「可以添加的候选」，不该出现在对话的模型选择器里 ——
+   * 那里只列用户真正配置过的提供方。设置页照旧列出全部候选供添加。
+   */
+  private isRegistered(provider: string): boolean {
+    const stored = this.storedProviders()
+    if (stored[provider] !== undefined) return true
+    const builtin = builtinProvider(provider)
+    if (builtin?.envKey === undefined) return false
+    return this.credentials.resolve(builtin.envKey) !== undefined
+  }
+
+  /** 供会话层判断「这个 route 是不是用户登记过的」。 */
+  registered(provider: string): boolean {
+    return this.isRegistered(provider)
+  }
+
+  /**
+   * 已登记且可用的第一个 route 的默认模型。
+   *
+   * 会话没选模型时兜底用它，而不是写死的 deepseek —— 否则用户登记了提供方，
+   * 对话页仍停在「当前模型不可用，请先选择模型」的死锁里。
+   */
+  defaultSelection(): { provider: string; model: string; reasoningEffort?: string } | undefined {
+    for (const entry of this.providers()) {
+      if (!entry.active || !this.isRegistered(entry.provider)) continue
+      const profile = this.resolveProfile(entry.provider, this.storedProviders()[entry.provider])
+      const first = profile.models[0]
+      if (first === undefined) continue
+      return { provider: entry.provider, model: first.id }
+    }
+    return undefined
+  }
+
+  /** llm.models：每个「已登记且可用」的 route 的模型分组。 */
+  models(): { groups: ModelProviderGroup[]; failures: ModelCatalogFailure[] } {
+    const stored = this.storedProviders()
+    const groups: ModelProviderGroup[] = []
+    const failures: ModelCatalogFailure[] = []
+    for (const entry of this.providers()) {
+      if (!entry.active || !this.isRegistered(entry.provider)) continue
+      const profile = this.resolveProfile(entry.provider, stored[entry.provider])
+      const models: ModelCatalogModel[] = profile.models.map((model) => toCatalogModel(model))
+      if (models.length === 0) {
+        failures.push({ id: entry.provider, name: entry.displayName, message: '未登记模型' })
+        continue
+      }
+      groups.push({ id: entry.provider, name: entry.displayName, models })
+    }
+    return { groups, failures }
+  }
+
+  /**
+   * llm.discoverModels：设置页「获取可用模型」的语义。
+   *
+   * 端点解析顺序：表单当前显示的 baseURL → 该 route 已配置的 baseURL →
+   * 内置目录的默认端点。都没有才回退到已安装模型（只读场景），再不行报错。
+   * 表单没填 baseURL 不代表不能发现：内置 route 的端点是已知的。
+   */
+  async discoverModels(request: DiscoverRequest, signal?: AbortSignal): Promise<{ models: DiscoveredModel[] }> {
+    const stored = this.storedProviders()
+    const provider = request.provider
+    const profile = provider !== undefined ? this.resolveProfile(provider, stored[provider]) : undefined
+    const baseURL = request.baseURL?.trim() || profile?.baseURL || ''
+    const hasEndpoint = baseURL.length > 0
+    if (!hasEndpoint) {
+      if (provider !== undefined && provider.length > 0) {
+        const installed = profile?.models ?? []
+        if (installed.length > 0) return { models: installed.map((model) => ({ ...model })) }
+      }
+      throw new RpcFailure('model-discovery-failed', '请先填写 API 地址', {
+        settingsNs: request.settingsNs,
+      })
+    }
+    const api = request.api ?? profile?.api ?? 'openai-completions'
+    if (!isListable(api)) {
+      throw new RpcFailure(
+        'model-discovery-failed',
+        `协议 "${api}" 不支持模型清单读取，请手动登记模型`,
+        { settingsNs: request.settingsNs },
+      )
+    }
+    // 表单没带密钥时用已保存的凭据，否则已配置的 key 每次都要重填才能发现。
+    const apiKey = request.apiKey ?? (provider !== undefined
+      ? this.credentials.resolve(stored[provider]?.apiKeyEnv ?? builtinProvider(provider)?.envKey)
+      : undefined)
+    const result = await discover({
+      settingsNs: request.settingsNs,
+      provider,
+      baseURL,
+      api,
+      apiKey,
+    }, undefined, signal)
+    if (!result.ok) {
+      throw new RpcFailure('model-discovery-failed', result.error ?? '未获取到模型列表', {
+        settingsNs: request.settingsNs,
+        ...(request.baseURL === undefined ? {} : { baseURL: request.baseURL }),
+      })
+    }
+    return { models: result.models }
+  }
+
+  /** 供会话层使用：解析 route 的端点与凭据。 */
+  resolveRoute(provider: string): { api: string; baseURL: string; apiKey: string | undefined; models: DiscoveredModel[] } {
+    const stored = this.storedProviders()
+    const profile = this.resolveProfile(provider, stored[provider])
+    // 只用环境变量配置的内置 provider：isRegistered() 认它，这里也必须回退到
+    // 内置 envKey，否则设置页显示「已登记」、对话时 apiKey 却是 undefined。
+    const apiKey = this.credentials.resolve(stored[provider]?.apiKeyEnv ?? builtinProvider(provider)?.envKey)
+    return { api: profile.api, baseURL: profile.baseURL, apiKey, models: profile.models }
+  }
+}
+
+function toCatalogModel(model: DiscoveredModel): ModelCatalogModel {
+  return {
+    id: model.id,
+    name: model.name ?? model.id,
+    ...(model.contextWindow === undefined ? {} : { description: `上下文 ${model.contextWindow}` }),
+  }
+}
+
+/**
+ * 一个提供方 profile 的 schema（对齐 `llm-pi-ai` 的 profile 段）。
+ *
+ * `models` 是模型清单：空数组表示「用该 route 的内置目录」，非空则整体替换。
+ * `api` 是协议并集 —— 设置页的「API 协议」下拉就是读这个 union 的常量值。
+ */
+function profileSchema(): SchemaNode {
+  const modelEntry = objectNode({
+    id: leaves.string(),
+    name: leaves.string(),
+    contextWindow: leaves.number({ step: 1, min: 1 }),
+    maxTokens: leaves.number({ step: 1, min: 1 }),
+  })
+  const modelOverride = objectNode({
+    name: leaves.string(),
+    contextWindow: leaves.number({ step: 1, min: 1 }),
+    maxTokens: leaves.number({ step: 1, min: 1 }),
+  })
+  return objectNode({
+    apiKeyEnv: { type: 'string', meta: { role: 'credential-ref' } },
+    displayName: leaves.string(),
+    api: unionNode([
+      leaves.const('openai-completions'),
+      leaves.const('openai-responses'),
+      leaves.const('anthropic-messages'),
+      leaves.const('ollama'),
+    ]),
+    baseURL: leaves.string(),
+    models: arrayNode(modelEntry),
+    modelOverrides: dictNode(modelOverride),
+    defaultContextWindow: leaves.number({ step: 1, min: 1, default: 262_144 }),
+    defaultMaxTokens: leaves.number({ step: 1, min: 1, default: 32_768 }),
+    headers: dictNode(leaves.string()),
+  })
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** 供 catalog 类型引用（避免未使用告警）。 */
+export type { CatalogModel }

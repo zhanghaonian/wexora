@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" href="/static/logo-mark-256.png" />
+    <title>Wexora</title>
+    <style>
+      /* 高度链：ChatDomain 的根容器是 height:100% + overflow:hidden，
+         而它的子节点（UI 挂载点、品牌位、状态条）全是绝对定位。
+         若 html/body/#root 没有高度，这层会塌成 0 高并把整个界面裁掉，
+         窗口便只剩 native 背景色（DOM 仍在，capturePage 看不到内容）。 */
+      html, body, #root { height: 100%; }
+      html, body { margin: 0; padding: 0; }
+      /* 页面自带不透明底色：避免任何透明区间透出窗口背景色。 */
+      body { background: var(--wx-bg-base, #f5f6f7); }
+
+      /* ------------------------------------------------------------------
+       * 启动页（splash）：纯静态内联，HTML 一解析就可见，不等 JS。
+       * React 挂载到 #root 后会自动替换掉这段 DOM，无需手动清理。
+       * 配色对齐亮色界面（#f5f6f7 底 / 深色文字 / deepseek 蓝）。
+       * ------------------------------------------------------------------ */
+      .wx-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483645;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 0;
+        background: var(--wx-bg-module-platform, #f5f6f7);
+        color: var(--wx-label-primary, #151517);
+        font-family: var(--wx-font-sans);
+        -webkit-user-select: none;
+        user-select: none;
+      }
+      .wx-splash__logo {
+        width: 96px;
+        height: 96px;
+        object-fit: contain;
+        border-radius: 24px;
+        box-shadow: 0 16px 40px rgba(21, 21, 23, 0.14);
+      }
+      .wx-splash__name {
+        margin-top: 22px;
+        font-size: 30px;
+        font-weight: 650;
+        letter-spacing: 0.16em;
+        text-indent: 0.16em;
+      }
+      .wx-splash__tagline {
+        margin-top: 10px;
+        font-size: 14px;
+        letter-spacing: 0.32em;
+        text-indent: 0.32em;
+        color: var(--wx-label-tertiary, #81858c);
+      }
+      .wx-splash__bar {
+        margin-top: 34px;
+        width: 168px;
+        height: 3px;
+        border-radius: 2px;
+        background: var(--wx-neutral-200, #e1e5ee);
+        overflow: hidden;
+      }
+      .wx-splash__bar > span {
+        display: block;
+        width: 38%;
+        height: 100%;
+        border-radius: 2px;
+        background: var(--wx-button-info-fill, #4176e6);
+        animation: wx-splash-slide 1.15s ease-in-out infinite;
+      }
+      @keyframes wx-splash-slide {
+        0% { transform: translateX(-110%); }
+        100% { transform: translateX(400%); }
+      }
+      .wx-splash__status {
+        margin-top: 14px;
+        font-size: 12px;
+        letter-spacing: 0.1em;
+        color: var(--wx-neutral-500, #979da6);
+      }
+      /* 启动早期主题变量尚未注入（--wx-* 只有亮色 fallback）：
+         系统处于暗色时按暗色调启动，避免一闪而过的浅色。框架就绪后会以
+         body[data-ds-dark-theme] 接管，与默认「跟随系统」一致。 */
+      @media (prefers-color-scheme: dark) {
+        .wx-splash { background: #151517; color: #f9fafb; }
+        .wx-splash__tagline { color: #adb2b8; }
+        .wx-splash__bar { background: #2c2c2e; }
+        .wx-splash__status { color: #81858c; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .wx-splash__bar > span { animation: none; width: 100%; }
+      }
+    </style>
+  </head>
+  <body>
+    <!-- 启动页与 #root 平级：React 挂载时会清空 #root 的子节点，
+         放在 #root 里会在首次 commit 时就被摘掉。 -->
+    <div class="wx-splash" id="wx-splash" role="status" aria-label="正在启动Wexora">
+      <img class="wx-splash__logo" src="/static/logo-mark-256.png" alt="" width="96" height="96" />
+      <div class="wx-splash__name">Wexora</div>
+      <div class="wx-splash__tagline">抵达未至之境</div>
+      <div class="wx-splash__bar"><span></span></div>
+      <div class="wx-splash__status" id="wx-splash-status">正在启动…</div>
+    </div>
+    <div id="root"></div>
+    <script>
+      // 启动页控制句柄：主进程（后端就绪/失败）与前端（装配进度）都用。
+      window.__wexoraSplash = {
+        setStatus(text) {
+          const el = document.getElementById('wx-splash-status')
+          if (el) el.textContent = text
+        },
+        hide() {
+          const el = document.getElementById('wx-splash')
+          if (el) el.remove()
+        },
+      }
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

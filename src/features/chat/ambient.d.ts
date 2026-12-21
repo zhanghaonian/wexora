@@ -1,0 +1,86 @@
+/**
+ * 临时 ambient 声明（仅类型）。
+ *
+ * A1 安装下列依赖之前，`npx tsc --noEmit` 需要这些通配声明才能解析对话域名册里
+ * 的 `./client` 子路径与两个静态 UI 库。安装后 TypeScript 会优先命中真实类型，
+ * 本文件即可删除。
+ *
+ * 不要在这里声明 host 侧包（`dsh-api-*` / `dsh-typert-registry` 等）——它们有
+ * 自己的 `dsh.client` 名，且 `./client` 是 loader 入口，通配声明只服务对话域名册。
+ */
+
+declare module '@deepseek-ai/dsh-client-ui-slots' {
+  const mod: any
+  export = mod
+}
+
+declare module '@deepseek-ai/dsh-client-ui-primitives' {
+  const mod: any
+  export = mod
+}
+
+/** 对话域名册里的浏览器 loader 入口（`window.__ModuleLoader__.load` 的导出面）。 */
+declare module '@deepseek-ai/*/client' {
+  const mod: {
+    apply: (ctx: any, config?: any) => any
+    inject?: readonly string[]
+    [key: string]: any
+  }
+  export = mod
+}
+
+/** 壳桥（`shell/src/preload.ts` 暴露的 `window.wexora`）。浏览器 dev 模式下不存在。 */
+interface WexoraServerBridgeInfo {
+  baseUrl: string
+  kind: 'dsh-web' | 'alpha' | 'none' | string
+  /** 后端解析是否已完成（成功或离线）。 */
+  resolved: boolean
+  port: number
+  localPort: number
+  managed: boolean
+}
+
+interface WexoraServerBridge {
+  minimize(): void
+  toggleMaximize(): void
+  close(): void
+  isMaximized(): Promise<boolean>
+  serverInfo(): Promise<WexoraServerBridgeInfo>
+  /** 后端就绪时回调一次，返回取消函数。 */
+  onBackendReady(callback: (info: WexoraServerBridgeInfo) => void): () => void
+  /** 要求主进程重新解析后端。 */
+  retryBackend(): void
+  /** 顶部应用栏：弹原生菜单。 */
+  openMenu(name: 'application' | 'edit', x: number, y: number): Promise<void>
+  /** 顶部应用栏命令。 */
+  command(command: 'settings' | 'reload' | 'restart'): Promise<void>
+  /**
+   * 回报当前主题的实际计算色（窗口背景 / Windows caption 按钮色）。
+   * 色值来自渲染进程的 `--wx-*` 计算值，主进程据此套用，不硬编码。
+   */
+  setThemeMode(mode: { background: string; foreground: string }): void
+  /** 主进程请求打开设置面板。 */
+  onOpenSettings(callback: () => void): () => void
+  /** 首次运行引导是否已看过。 */
+  getOnboardingSeen(): Promise<boolean>
+  setOnboardingSeen(): void
+  /** 插件市场账本（主进程 userData，静态端口变化不丢）。 */
+  getMarketState(): Promise<unknown>
+  setMarketState(state: unknown): void
+}
+
+/** `index.html` 内联启动页的句柄。 */
+interface WexoraSplashHandle {
+  setStatus(text: string): void
+  hide(): void
+}
+
+interface Window {
+  wexora?: WexoraServerBridge
+  __wexoraSplash?: WexoraSplashHandle
+  /**
+   * 框架 `layout` 服务的最小面（由 chat/chrome 插件在 apply 时写入）。
+   * 供 SidebarNav 的纯 DOM 注入（blank 头部 corner）调用 `toggleSidebar`。
+   */
+  __wexoraLayout?: { toggleSidebar(): void }
+}

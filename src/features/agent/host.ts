@@ -1,0 +1,630 @@
+/**
+ * 智能体页的宿主面：计划 / 任务 / 工具 / 工具权限 / 记忆五个域的读写入口。
+ *
+ * 后端方法（契约表见 `./api-namespaces.ts`，与后端 `server/src/methods/*` 同源）：
+ *   - plans / tasks：`server/src/methods/agentExtras.ts`
+ *   - tools / toolPermissions：`server/src/methods/tools.ts`
+ *   - memory：`server/src/methods/memory.ts`
+ *
+ * 传输优先复用框架的 `connection.rpc.call('/api', …)`（返回 `RpcResult`：
+ * `{ ok: true, value } | { ok: false, error }`），没有 connection 时退回
+ * `fetch(location.origin + '/api/<method>')`（浏览器 dev 模式）。
+ */
+
+// ------------------------------------------------------------------ 词汇
+
+export type PlanStatus = 'pending' | 'approved' | 'rejected' | 'cancelled'
+export type PlanItemStatus = 'pending' | 'in_progress' | 'completed' | 'blocked'
+export type TaskStatus = PlanItemStatus
+export type PermissionCategory = 'read' | 'write' | 'exec' | 'network' | 'meta'
+export type ToolPermissionMode = 'default' | 'allow' | 'ask' | 'deny'
+export type MemoryScope = 'global' | 'workspace' | 'session'
+
+export interface PlanItem {
+  id: string
+  content: string
+  status: PlanItemStatus
+  dependsOn: string[]
+  note?: string
+}
+
+export interface PlanProposal {
+  id: string
+  sessionId: string
+  title: string
+  summary: string
+  status: PlanStatus
+  items: PlanItem[]
+  createdAt: number
+  updatedAt: number
+  closedReason?: string
+}
+
+export interface PlanProjection {
+  proposal: PlanProposal
+  items: PlanItem[]
+}
+
+/** `plan.history` 的事件（与 `PlanSessionEvent` 同形）。 */
+export interface PlanHistoryEvent {
+  type: string
+  seq: number
+  time: number
+  data: Record<string, unknown>
+}
+
+export interface TaskItem {
+  id: string
+  sessionId: string
+  content: string
+  status: TaskStatus
+  dependsOn: string[]
+  note?: string
+  createdAt: number
+  updatedAt: number
+}
+
+export interface ToolView {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+  category: PermissionCategory
+  approval: 'never' | 'always'
+  reason: string
+  enabled: boolean
+}
+
+export interface ToolPermissionView {
+  name: string
+  category: PermissionCategory
+  approval: 'never' | 'always'
+  reason: string
+  granted: boolean
+  enabled: boolean
+  defaultApproval: 'never' | 'always'
+  overridden: boolean
+}
+
+/** 参数级权限规则（`toolPermission.listRules`）。 */
+export interface PermissionRule {
+  id: string
+  tool: string
+  effect: 'allow' | 'ask' | 'deny'
+  field?: 'command' | 'path' | 'url' | 'query' | 'any'
+  pattern: string
+  reason?: string
+  createdAt: number
+}
+
+/** 审计条目（`audit.list`）。 */
+export interface AuditEntry {
+  time: number
+  type: string
+  sessionId?: string
+  actor?: string
+  target?: string
+  outcome?: string
+  data?: Record<string, unknown>
+}
+
+/** 备份摘要（`backup.list` / `backup.create`）。 */
+export interface BackupSummary {
+  id: string
+  path: string
+  label: string
+  createdAt: number
+  bytes: number
+  files: number
+  includePlugins: boolean
+}
+
+export interface MemoryEntry {
+  id: string
+  text: string
+  scope: MemoryScope
+  scopeId: string
+  tags: string[]
+  source: string
+  untrusted: boolean
+  weight: number
+  createdAt: number
+  updatedAt: number
+  lastUsedAt: number
+  hitCount: number
+}
+
+/** 工具审批结果（与 `server/src/services/plans.ts` 的 `ApprovalOutcome` 同形）。 */
+export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
+
+/** 一条挂起的工具审批（`approval.pending` 返回的条目）。 */
+export interface PendingApproval {
+  approvalId: string
+  sessionId: string
+  toolName: string
+  callId?: string
+  reason?: string
+  /** 触发审批的工具入参快照（审批页展示用，不在框架审批帧里）。 */
+  arguments?: Record<string, unknown>
+  /** requested 帧的 rpcId：对话里的审批卡回执要原样带回。 */
+  rpcId: string
+  outcome?: ApprovalOutcome
+  createdAt: number
+  resolvedAt?: number
+}
+
+// ------------------------------------------------------------------ 目标
+
+export type GoalPhase = 'active' | 'paused' | 'blocked' | 'complete'
+
+export interface GoalBlockReason {
+  code: string
+  message: string
+}
+
+/** 一次 mutation 后的完整目标快照（与框架 `GoalSnapshot` 同形）。 */
+export interface GoalSnapshot {
+  id: string
+  revision: number
+  objective: string
+  phase: GoalPhase
+  /** 仅 phase === 'blocked' 时出现。 */
+  blockedReason?: GoalBlockReason
+  maxGoalRounds: number
+}
+
+/** `goal` 投影的整值（`goal.current` 返回的 `projection`）。 */
+export interface GoalProjection {
+  goal: GoalSnapshot
+  roundsStarted: number
+  createdAt: number
+  updatedAt: number
+}
+
+/** `goal.history` 的事件（`goal/change`）。 */
+export interface GoalHistoryEvent {
+  type: string
+  seq: number
+  time: number
+  data: Record<string, unknown>
+}
+
+export interface GoalRef {
+  id: string
+  revision: number
+}
+
+// ------------------------------------------------------------------ 子智能体
+
+export type SubagentMode = 'one-shot' | 'continuable'
+export type SubagentActivity = 'running' | 'inactive'
+
+export interface SubagentChildEntry {
+  kind: 'child'
+  id: string
+  mode: SubagentMode
+  activity: SubagentActivity
+  hasChildren: boolean
+  label?: string
+}
+
+export interface SubagentDiagnosticEntry {
+  kind: 'diagnostic'
+  id: string
+  reason: 'corrupt' | 'unsupported' | 'unavailable'
+}
+
+export type SubagentListEntry = SubagentChildEntry | SubagentDiagnosticEntry
+
+// ------------------------------------------------------------------ 传输
+
+/** 一次 RPC 调用：`method` 是 `plan.*` / `task.*` / `tool.*` / `memory.*` 的 wire 名。 */
+export type AgentCall = (method: string, payload?: unknown) => Promise<unknown>
+
+let rpcSeq = 0
+
+/** 裸 fetch 版 RPC（与框架的 WebApiClient 同协议）。 */
+async function rawCall(apiBase: string, method: string, payload: unknown): Promise<unknown> {
+  const rpcId = `wexora-agent-${Date.now()}-${++rpcSeq}`
+  const base = apiBase.replace(/\/+$/, '')
+  const response = await fetch(`${base}/${method}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'client-request', rpcId, method, payload }),
+  })
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
+  const full = (await response.json()) as {
+    rpcId?: string
+    result?: { ok?: boolean; value?: unknown; error?: { code?: string; message?: string } }
+  }
+  if (full.rpcId !== rpcId) throw new Error('rpcId mismatch')
+  const result = full.result
+  if (result === undefined || result.ok !== true) {
+    throw new Error(result?.error?.message ?? result?.error?.code ?? '请求失败')
+  }
+  return result.value
+}
+
+/** 从 connection 服务抽出 RPC caller；不可用时返回 null。 */
+export function agentCallFromConnection(connection: unknown): AgentCall | null {
+  const rpc = (connection as { rpc?: { call?: unknown } } | undefined)?.rpc
+  if (rpc === undefined || typeof rpc.call !== 'function') return null
+  const call = rpc.call.bind(rpc) as (
+    channel: string,
+    endpoint: string,
+    payload: unknown,
+  ) => Promise<{ ok?: boolean; value?: unknown; error?: { message?: string } }>
+  return async (method, payload) => {
+    const result = await call('/api', method, payload)
+    if (result?.ok !== true) throw new Error(result?.error?.message ?? `${method} 调用失败`)
+    return result.value
+  }
+}
+
+/** 从 connection 服务或 location.origin 构造 caller。 */
+export function agentCallFromConnectionOrOrigin(connection: unknown): AgentCall | null {
+  const fromConnection = agentCallFromConnection(connection)
+  if (fromConnection !== null) return fromConnection
+  const base = (connection as { api?: { resolveBase?: () => string } } | undefined)?.api
+  const resolved = base?.resolveBase?.()
+  const origin = resolved ?? (typeof location === 'undefined' ? '' : location.origin)
+  if (origin.length === 0) return null
+  return (method, payload) => rawCall(`${origin}/api`, method, payload)
+}
+
+// ------------------------------------------------------------------ 宿主面
+
+/** 页面用到的全部宿主操作。 */
+export interface AgentHost {
+  // 计划
+  planCurrent(sessionId: string): Promise<PlanProjection | null>
+  planHistory(sessionId: string): Promise<PlanHistoryEvent[]>
+  planStart(input: {
+    sessionId: string
+    title: string
+    summary?: string
+    items?: Array<{ content: string; note?: string }>
+  }): Promise<PlanProposal>
+  planGet(sessionId: string, proposalId: string): Promise<PlanProposal>
+  planAddItem(input: { sessionId: string; proposalId: string; content: string; note?: string }): Promise<PlanItem>
+  planUpdateItem(input: {
+    sessionId: string
+    proposalId: string
+    itemId: string
+    status?: PlanItemStatus
+    content?: string
+    note?: string
+  }): Promise<PlanItem>
+  planRemoveItem(input: { sessionId: string; proposalId: string; itemId: string }): Promise<void>
+  planApprove(input: { sessionId: string; proposalId: string; reason?: string }): Promise<PlanProposal>
+  planReject(input: { sessionId: string; proposalId: string; reason?: string }): Promise<PlanProposal>
+  planCancel(input: { sessionId: string; proposalId: string; reason?: string }): Promise<PlanProposal>
+  // 任务
+  taskList(sessionId: string): Promise<TaskItem[]>
+  taskCreate(input: { sessionId: string; content: string; note?: string }): Promise<TaskItem>
+  taskUpdate(input: { sessionId: string; taskId: string; content?: string; note?: string }): Promise<TaskItem>
+  taskSetStatus(input: { sessionId: string; taskId: string; status: TaskStatus }): Promise<TaskItem>
+  taskRemove(input: { sessionId: string; taskId: string }): Promise<void>
+  // 工具
+  toolList(): Promise<ToolView[]>
+  toolGet(name: string): Promise<ToolView>
+  toolSetEnabled(name: string, enabled: boolean): Promise<ToolView>
+  // 工具权限
+  permissionList(): Promise<ToolPermissionView[]>
+  permissionSet(name: string, mode: ToolPermissionMode): Promise<ToolPermissionView>
+  permissionReset(name: string): Promise<ToolPermissionView>
+  permissionListRules(): Promise<PermissionRule[]>
+  permissionSetRule(input: {
+    tool: string
+    effect: 'allow' | 'ask' | 'deny'
+    pattern: string
+    field?: 'command' | 'path' | 'url' | 'query' | 'any'
+    reason?: string
+  }): Promise<PermissionRule>
+  permissionRemoveRule(id: string): Promise<boolean>
+  // 审计
+  auditList(limit?: number, type?: string): Promise<AuditEntry[]>
+  auditExport(): Promise<string>
+  // 备份 / 恢复
+  backupCreate(label?: string, includePlugins?: boolean): Promise<BackupSummary>
+  backupList(): Promise<BackupSummary[]>
+  backupRestore(id: string, includePlugins?: boolean): Promise<BackupSummary>
+  backupRemove(id: string): Promise<boolean>
+  // 工具审批
+  approvalPending(sessionId: string): Promise<PendingApproval[]>
+  approvalCancel(input: { sessionId: string; approvalId: string }): Promise<boolean>
+  // 目标
+  goalCurrent(sessionId: string): Promise<GoalProjection | null>
+  goalHistory(sessionId: string): Promise<GoalHistoryEvent[]>
+  goalCreate(input: { sessionId: string; objective: string; maxGoalRounds?: number }): Promise<GoalRef>
+  goalEdit(input: { sessionId: string; ref: GoalRef; objective?: string; maxGoalRounds?: number }): Promise<GoalRef>
+  goalPause(input: { sessionId: string; ref: GoalRef }): Promise<GoalRef>
+  goalResume(input: { sessionId: string; ref: GoalRef }): Promise<GoalRef>
+  goalComplete(input: { sessionId: string; ref: GoalRef }): Promise<GoalRef>
+  goalClear(input: { sessionId: string; ref: GoalRef }): Promise<void>
+  goalBlock(input: { sessionId: string; ref: GoalRef; reason: GoalBlockReason }): Promise<GoalRef>
+  // 子智能体
+  subagentList(parentSessionId: string): Promise<SubagentListEntry[]>
+  subagentInterrupt(input: { parentSessionId: string; childSessionId: string }): Promise<void>
+  // 记忆
+  memoryList(input: { scope: MemoryScope; scopeId?: string; limit?: number }): Promise<{ items: MemoryEntry[]; total: number }>
+  memorySearch(input: { text?: string; sessionId?: string; workspaceId?: string; globalOnly?: boolean; limit?: number }): Promise<{ items: MemoryEntry[]; tokens: number }>
+  memoryRemember(input: { text: string; scope: MemoryScope; scopeId?: string; tags?: string[] }): Promise<MemoryEntry>
+  memoryUpdate(id: string, patch: { text?: string; tags?: string[]; weight?: number }): Promise<MemoryEntry>
+  memoryForget(id: string): Promise<boolean>
+  memoryPrompt(input: { sessionId?: string; workspaceId?: string; text?: string; limit?: number }): Promise<{ prompt: string; tokens: number }>
+  memoryResetStats(): Promise<number>
+}
+
+/** 组装宿主面。`call` 为 null 时所有操作都会抛「后端未就绪」。 */
+export function buildAgentHost(call: AgentCall | null): AgentHost {
+  const guard = (): AgentCall => {
+    if (call === null) throw new Error('backend-unavailable')
+    return call
+  }
+  return {
+    // -------------------------------------------------------------- 计划
+    async planCurrent(sessionId) {
+      const value = (await guard()('plan.current', { sessionId })) as { projection?: PlanProjection | null } | undefined
+      return value?.projection ?? null
+    },
+    async planHistory(sessionId) {
+      const value = (await guard()('plan.history', { sessionId })) as { events?: PlanHistoryEvent[] } | undefined
+      const events = value?.events
+      return Array.isArray(events) ? events : []
+    },
+    async planStart(input) {
+      const value = (await guard()('plan.start', input)) as { proposal?: PlanProposal } | undefined
+      if (value?.proposal === undefined) throw new Error('plan.start 未返回提案')
+      return value.proposal
+    },
+    async planGet(sessionId, proposalId) {
+      const value = (await guard()('plan.get', { sessionId, proposalId })) as { proposal?: PlanProposal } | undefined
+      if (value?.proposal === undefined) throw new Error('plan.get 未返回提案')
+      return value.proposal
+    },
+    async planAddItem(input) {
+      // 后端 `plan.addItem` 的事项在嵌套的 `item` 字段里（与 plan.start 的
+      // `items[]` 同形），不是平铺的 `content`。
+      const value = (await guard()('plan.addItem', {
+        sessionId: input.sessionId,
+        proposalId: input.proposalId,
+        item: {
+          content: input.content,
+          ...(input.note === undefined ? {} : { note: input.note }),
+        },
+      })) as { item?: PlanItem } | undefined
+      if (value?.item === undefined) throw new Error('plan.addItem 未返回事项')
+      return value.item
+    },
+    async planUpdateItem(input) {
+      const value = (await guard()('plan.updateItem', input)) as { item?: PlanItem } | undefined
+      if (value?.item === undefined) throw new Error('plan.updateItem 未返回事项')
+      return value.item
+    },
+    async planRemoveItem(input) {
+      await guard()('plan.removeItem', input)
+    },
+    async planApprove(input) {
+      const value = (await guard()('plan.approve', input)) as { proposal?: PlanProposal } | undefined
+      if (value?.proposal === undefined) throw new Error('plan.approve 未返回提案')
+      return value.proposal
+    },
+    async planReject(input) {
+      const value = (await guard()('plan.reject', input)) as { proposal?: PlanProposal } | undefined
+      if (value?.proposal === undefined) throw new Error('plan.reject 未返回提案')
+      return value.proposal
+    },
+    async planCancel(input) {
+      const value = (await guard()('plan.cancel', input)) as { proposal?: PlanProposal } | undefined
+      if (value?.proposal === undefined) throw new Error('plan.cancel 未返回提案')
+      return value.proposal
+    },
+    // -------------------------------------------------------------- 任务
+    async taskList(sessionId) {
+      const value = (await guard()('task.list', { sessionId })) as { tasks?: TaskItem[] } | undefined
+      const tasks = value?.tasks
+      return Array.isArray(tasks) ? tasks : []
+    },
+    async taskCreate(input) {
+      // 后端 `task.create` 返回 `{ task }`（与 plan.* 的 `{ proposal }` 同惯例）。
+      const value = (await guard()('task.create', input)) as { task?: TaskItem } | undefined
+      if (value?.task === undefined) throw new Error('task.create 未返回任务')
+      return value.task
+    },
+    async taskUpdate(input) {
+      const value = (await guard()('task.update', input)) as { task?: TaskItem } | undefined
+      if (value?.task === undefined) throw new Error('task.update 未返回任务')
+      return value.task
+    },
+    async taskSetStatus(input) {
+      const value = (await guard()('task.setStatus', input)) as { task?: TaskItem } | undefined
+      if (value?.task === undefined) throw new Error('task.setStatus 未返回任务')
+      return value.task
+    },
+    async taskRemove(input) {
+      await guard()('task.remove', input)
+    },
+    // -------------------------------------------------------------- 工具
+    async toolList() {
+      const value = (await guard()('tool.list', {})) as { tools?: ToolView[] } | undefined
+      const tools = value?.tools
+      return Array.isArray(tools) ? tools : []
+    },
+    async toolGet(name) {
+      const value = (await guard()('tool.get', { name })) as { tool?: ToolView } | undefined
+      if (value?.tool === undefined) throw new Error('tool.get 未返回工具')
+      return value.tool
+    },
+    async toolSetEnabled(name, enabled) {
+      const value = (await guard()('tool.setEnabled', { name, enabled })) as { tool?: ToolView } | undefined
+      if (value?.tool === undefined) throw new Error('tool.setEnabled 未返回工具')
+      return value.tool
+    },
+    // -------------------------------------------------------------- 工具权限
+    async permissionList() {
+      const value = (await guard()('toolPermission.list', {})) as { permissions?: ToolPermissionView[] } | undefined
+      const permissions = value?.permissions
+      return Array.isArray(permissions) ? permissions : []
+    },
+    async permissionSet(name, mode) {
+      const value = (await guard()('toolPermission.set', { name, mode })) as { permission?: ToolPermissionView } | undefined
+      if (value?.permission === undefined) throw new Error('toolPermission.set 未返回权限')
+      return value.permission
+    },
+    async permissionReset(name) {
+      const value = (await guard()('toolPermission.reset', { name })) as { permission?: ToolPermissionView } | undefined
+      if (value?.permission === undefined) throw new Error('toolPermission.reset 未返回权限')
+      return value.permission
+    },
+    async permissionListRules() {
+      const value = (await guard()('toolPermission.listRules', {})) as { rules?: PermissionRule[] } | undefined
+      return Array.isArray(value?.rules) ? value.rules : []
+    },
+    async permissionSetRule(input) {
+      const value = (await guard()('toolPermission.setRule', input)) as { rule?: PermissionRule } | undefined
+      if (value?.rule === undefined) throw new Error('toolPermission.setRule 未返回规则')
+      return value.rule
+    },
+    async permissionRemoveRule(id) {
+      const value = (await guard()('toolPermission.removeRule', { id })) as { removed?: boolean } | undefined
+      return value?.removed === true
+    },
+    // -------------------------------------------------------------- 审计
+    async auditList(limit = 200, type) {
+      const value = (await guard()('audit.list', {
+        limit,
+        ...(type === undefined ? {} : { type }),
+      })) as { entries?: AuditEntry[] } | undefined
+      return Array.isArray(value?.entries) ? value.entries : []
+    },
+    async auditExport() {
+      const value = (await guard()('audit.export', {})) as { text?: string } | undefined
+      return typeof value?.text === 'string' ? value.text : ''
+    },
+    // -------------------------------------------------------------- 备份 / 恢复
+    async backupCreate(label, includePlugins) {
+      const value = (await guard()('backup.create', {
+        ...(label === undefined ? {} : { label }),
+        ...(includePlugins === true ? { includePlugins: true } : {}),
+      })) as BackupSummary | undefined
+      if (value === undefined) throw new Error('backup.create 未返回摘要')
+      return value
+    },
+    async backupList() {
+      const value = (await guard()('backup.list', {})) as { backups?: BackupSummary[] } | undefined
+      return Array.isArray(value?.backups) ? value.backups : []
+    },
+    async backupRestore(id, includePlugins) {
+      const value = (await guard()('backup.restore', {
+        id,
+        ...(includePlugins === true ? { includePlugins: true } : {}),
+      })) as { safety?: BackupSummary } | undefined
+      if (value?.safety === undefined) throw new Error('backup.restore 未返回安全快照')
+      return value.safety
+    },
+    async backupRemove(id) {
+      const value = (await guard()('backup.remove', { id })) as { removed?: boolean } | undefined
+      return value?.removed === true
+    },
+    // -------------------------------------------------------------- 工具审批
+    async approvalPending(sessionId) {
+      const value = (await guard()('approval.pending', { sessionId })) as { approvals?: PendingApproval[] } | undefined
+      const approvals = value?.approvals
+      return Array.isArray(approvals) ? approvals : []
+    },
+    async approvalCancel(input) {
+      const value = (await guard()('approval.cancel', input)) as { accepted?: boolean } | undefined
+      return value?.accepted === true
+    },
+    // -------------------------------------------------------------- 目标
+    async goalCurrent(sessionId) {
+      const value = (await guard()('goal.current', { sessionId })) as { projection?: GoalProjection | null } | undefined
+      return value?.projection ?? null
+    },
+    async goalHistory(sessionId) {
+      const value = (await guard()('goal.history', { sessionId })) as { events?: GoalHistoryEvent[] } | undefined
+      const events = value?.events
+      return Array.isArray(events) ? events : []
+    },
+    async goalCreate(input) {
+      const value = (await guard()('goal.create', input)) as { ref?: GoalRef } | undefined
+      if (value?.ref === undefined) throw new Error('goal.create 未返回 ref')
+      return value.ref
+    },
+    async goalEdit(input) {
+      const value = (await guard()('goal.edit', input)) as { ref?: GoalRef } | undefined
+      if (value?.ref === undefined) throw new Error('goal.edit 未返回 ref')
+      return value.ref
+    },
+    async goalPause(input) {
+      const value = (await guard()('goal.pause', input)) as { ref?: GoalRef } | undefined
+      if (value?.ref === undefined) throw new Error('goal.pause 未返回 ref')
+      return value.ref
+    },
+    async goalResume(input) {
+      const value = (await guard()('goal.resume', input)) as { ref?: GoalRef } | undefined
+      if (value?.ref === undefined) throw new Error('goal.resume 未返回 ref')
+      return value.ref
+    },
+    async goalComplete(input) {
+      const value = (await guard()('goal.complete', input)) as { ref?: GoalRef } | undefined
+      if (value?.ref === undefined) throw new Error('goal.complete 未返回 ref')
+      return value.ref
+    },
+    async goalClear(input) {
+      await guard()('goal.clear', input)
+    },
+    async goalBlock(input) {
+      const value = (await guard()('goal.block', input)) as { ref?: GoalRef } | undefined
+      if (value?.ref === undefined) throw new Error('goal.block 未返回 ref')
+      return value.ref
+    },
+    // -------------------------------------------------------------- 子智能体
+    async subagentList(parentSessionId) {
+      const value = (await guard()('subagent.list', { parentSessionId })) as { entries?: SubagentListEntry[] } | undefined
+      const entries = value?.entries
+      return Array.isArray(entries) ? entries : []
+    },
+    async subagentInterrupt(input) {
+      // `subagent.interrupt` 只接受 continuable 子会话（wire 要求 mode）。
+      await guard()('subagent.interrupt', {
+        parentSessionId: input.parentSessionId,
+        childSessionId: input.childSessionId,
+        mode: 'continuable',
+      })
+    },
+    // -------------------------------------------------------------- 记忆
+    async memoryList(input) {
+      const value = (await guard()('memory.list', input)) as { items?: MemoryEntry[]; total?: number } | undefined
+      const items = value?.items
+      return { items: Array.isArray(items) ? items : [], total: value?.total ?? 0 }
+    },
+    async memorySearch(input) {
+      const value = (await guard()('memory.search', input)) as { items?: MemoryEntry[]; tokens?: number } | undefined
+      const items = value?.items
+      return { items: Array.isArray(items) ? items : [], tokens: value?.tokens ?? 0 }
+    },
+    async memoryRemember(input) {
+      const value = (await guard()('memory.remember', input)) as { item?: MemoryEntry } | undefined
+      if (value?.item === undefined) throw new Error('memory.remember 未返回记忆')
+      return value.item
+    },
+    async memoryUpdate(id, patch) {
+      const value = (await guard()('memory.update', { id, ...patch })) as { item?: MemoryEntry } | undefined
+      if (value?.item === undefined) throw new Error('memory.update 未返回记忆')
+      return value.item
+    },
+    async memoryForget(id) {
+      const value = (await guard()('memory.forget', { id })) as { forgotten?: boolean } | undefined
+      return value?.forgotten === true
+    },
+    async memoryPrompt(input) {
+      const value = (await guard()('memory.prompt', input)) as { prompt?: string; tokens?: number } | undefined
+      return { prompt: value?.prompt ?? '', tokens: value?.tokens ?? 0 }
+    },
+    async memoryResetStats() {
+      const value = (await guard()('memory.resetStats', {})) as { reset?: number } | undefined
+      return value?.reset ?? 0
+    },
+  }
+}

@@ -1,0 +1,1516 @@
+/**
+ * 工具注册中心：把内置工具 / MCP / Skill / Job / Workflow 聚合成 agent 可调用的工具面。
+ *
+ * 对齐框架的 `ctx.tools`：每个工具有 name / description / inputSchema，
+ * agent 循环把 LLM 返回的 tool_calls 分派到这里执行。
+ *
+ * 内置工具（框架风格的工具名，参数语义参照 alpha）：
+ *   文件：read_file / write_file / edit_file / list_dir / glob / search_text
+ *   执行：run_command（超时 + 输出上限 + 进程树终止）
+ *   网络：web_fetch / web_search
+ *   结构：json_output（JSON 解析 + 可选 JSON Schema 校验）
+ *   迁移：skill / job_start / job_list / job_output / job_kill
+ *         / workflow_list / workflow_run / workflow_status
+ *
+ * 安全边界：
+ *   - 路径一律相对工作区根（`root`）解析，越界拒绝（PATH_OUT_OF_BOUNDS）；
+ *   - shell 有超时与输出上限，超时杀整棵进程树；
+ *   - 网络工具默认拒绝回环 / 内网 / 云元数据地址（SSRF）；
+ *   - 所有失败都以 `isError` 结果回给模型，不抛飞；
+ *   - 需审批工具（见 services/toolPermissions.ts）未授权时回
+ *     `TOOL_APPROVAL_REQUIRED`，不执行。
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import { spawn } from 'node:child_process'
+import { lookup } from 'node:dns/promises'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import type { SkillService } from '../services/skills.js'
+import type { McpService } from '../services/mcp.js'
+import type { JobService } from '../services/jobs.js'
+import type { WorkflowService } from '../services/workflows.js'
+import { dataDir } from '../store/paths.js'
+import { decodeConsoleOutput } from '../utils/console-output.js'
+import {
+  allowTool,
+  checkExecutionGate,
+  currentToolSignal,
+  effectivePermissionOf,
+  isToolAllowed,
+  type PermissionCategory,
+} from '../services/toolPermissions.js'
+
+export interface ToolResult {
+  /** 结构化输出（JSON，给程序 / 前端用）。 */
+  output?: unknown
+  /** 给模型看的文本。 */
+  content?: string
+  /** 是否为错误结果（sessions 的工具循环据此构造 isError 的 tool/result）。 */
+  isError?: boolean
+  /** 工具级错误码（不是 rpcErrorSchema 的 code）。 */
+  error?: { code: string; message: string; details?: Record<string, unknown> }
+}
+
+export interface ToolDefinition {
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
+  run: (args: Record<string, unknown>) => Promise<ToolResult>
+}
+
+export interface ToolRunner {
+  run(name: string, args: Record<string, unknown>): Promise<ToolResult>
+}
+
+export interface ToolRegistryOptions {
+  /** 工作区根：所有相对路径都相对于它解析，越界拒绝。 */
+  root?: string
+}
+
+/**
+ * 会话工作区根（AsyncLocalStorage）。
+ *
+ * 工具注册中心是全局单例，但每个会话的工作区不同。`index.ts` 在调用
+ * `registry.run` 前用 `runWithToolRoot(session.cwd, …)` 把本会话的工作区
+ * 放进 ALS，文件类工具（read/write/edit/list/glob/search/run_command）据此
+ * 解析相对路径；未设置时回落到默认工作区（`<dataDir>/workspace`）。
+ */
+const TOOL_ROOT = new AsyncLocalStorage<string>()
+
+/**
+ * 在指定工作区根的上下文里执行 fn。
+ * `root` 为空（无会话，例如工作流直接调用）时不设置，沿用注册表默认根。
+ */
+export function runWithToolRoot<T>(root: string | undefined, fn: () => T): T {
+  return root !== undefined && root.length > 0 ? TOOL_ROOT.run(root, fn) : fn()
+}
+
+const OBJECT_SCHEMA = { type: 'object', properties: {} }
+
+// ---------------------------------------------------------------- 常量与错误
+
+/** 读文件默认 / 最大字节。 */
+const DEFAULT_READ_BYTES = 200_000
+const MAX_READ_BYTES = 1_000_000
+/** 写文件上限。 */
+const MAX_WRITE_BYTES = 2_000_000
+/** shell 默认超时 / 最大超时。 */
+const DEFAULT_SHELL_TIMEOUT_MS = 60_000
+const MAX_SHELL_TIMEOUT_MS = 300_000
+/** shell 单路输出上限。 */
+const DEFAULT_SHELL_OUTPUT_BYTES = 60_000
+const MAX_SHELL_OUTPUT_BYTES = 200_000
+/** 列表 / 搜索结果上限。 */
+const MAX_LIST_ENTRIES = 1_000
+const MAX_GLOB_MATCHES = 500
+const DEFAULT_SEARCH_RESULTS = 100
+const MAX_SEARCH_RESULTS = 500
+const MAX_FILE_BYTES = 2_000_000
+/** 网页抓取默认 / 最大字符。 */
+const DEFAULT_WEB_CHARS = 20_000
+const MAX_WEB_CHARS = 200_000
+const DEFAULT_WEB_TIMEOUT_MS = 20_000
+const MAX_WEB_TIMEOUT_MS = 120_000
+/** web_fetch 手动跟随的最大重定向跳数（每跳都重新做 SSRF 校验）。 */
+const MAX_WEB_REDIRECTS = 5
+
+/** 遍历时的剪枝目录（与 alpha 的 DEFAULT_IGNORE_DIRS 对齐）。 */
+const IGNORE_DIRS = new Set([
+  '.git',
+  '.hg',
+  '.svn',
+  'node_modules',
+  '.venv',
+  'venv',
+  'env',
+  '__pycache__',
+  '.mypy_cache',
+  '.pytest_cache',
+  '.ruff_cache',
+  'dist',
+  'build',
+  'target',
+  '.idea',
+  '.vscode',
+  'data',
+  '_internal',
+  'vendor',
+])
+
+/** 工具级错误：带可识别 code 与 details。 */
+class ToolError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+    public readonly details?: Record<string, unknown>,
+  ) {
+    super(message)
+    this.name = 'ToolError'
+  }
+}
+
+function failure(code: string, message: string, details?: Record<string, unknown>): ToolResult {
+  return {
+    content: message,
+    output: { error: code, message, ...(details === undefined ? {} : { details }) },
+    isError: true,
+    error: { code, message, ...(details === undefined ? {} : { details }) },
+  }
+}
+
+/**
+ * 基于工具 inputSchema 的轻量入参校验：required / type / enum。
+ * 只做「能明确判错」的检查，不实现完整 JSON Schema（工具的 schema 多为
+ * 简单 object + properties），避免误伤合法但复杂的参数。
+ */
+function validateArgs(schema: Record<string, unknown>, args: Record<string, unknown>): string | undefined {
+  if (schema.type !== undefined && schema.type !== 'object') return undefined
+  const required = Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === 'string') : []
+  for (const key of required) {
+    if (!(key in args)) return `工具参数缺少必填字段「${key}」`
+  }
+  const properties = schema.properties
+  if (properties === null || typeof properties !== 'object') return undefined
+  for (const [key, rawSpec] of Object.entries(properties as Record<string, unknown>)) {
+    if (!(key in args)) continue
+    const spec = rawSpec !== null && typeof rawSpec === 'object' ? (rawSpec as Record<string, unknown>) : {}
+    const value = args[key]
+    const type = spec.type
+    if (typeof type === 'string' && !matchesType(value, type)) {
+      return `工具参数「${key}」应为 ${type}，实际为 ${value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value}`
+    }
+    if (Array.isArray(spec.enum) && spec.enum.length > 0 && !spec.enum.includes(value)) {
+      return `工具参数「${key}」取值不在允许范围内：${JSON.stringify(spec.enum)}`
+    }
+  }
+  return undefined
+}
+
+function matchesType(value: unknown, type: string): boolean {
+  switch (type) {
+    case 'string': return typeof value === 'string'
+    case 'number':
+    case 'integer': return typeof value === 'number' && Number.isFinite(value) && (type !== 'integer' || Number.isInteger(value))
+    case 'boolean': return typeof value === 'boolean'
+    case 'array': return Array.isArray(value)
+    case 'object': return value !== null && typeof value === 'object' && !Array.isArray(value)
+    case 'null': return value === null
+    default: return true
+  }
+}
+
+function success(output: unknown, content?: string): ToolResult {
+  return { output, ...(content === undefined ? {} : { content }) }
+}
+
+function str(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value === undefined || value === null) return ''
+  return String(value)
+}
+
+function num(value: unknown, fallback: number): number {
+  const parsed = typeof value === 'number' ? value : Number(value)
+  return Number.isFinite(parsed) ? parsed : fallback
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value))
+}
+
+// ---------------------------------------------------------------- 路径
+
+/** 把入参路径解析到工作区根内；越界抛 ToolError。 */
+function resolveWithin(root: string, input: string): string {
+  const trimmed = input.trim()
+  if (trimmed.length === 0) throw new ToolError('INVALID_ARGUMENTS', 'path 不能为空')
+  const resolved = path.resolve(root, trimmed)
+  if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+    throw new ToolError('PATH_OUT_OF_BOUNDS', `路径越界，已拒绝：${trimmed}`, { path: trimmed, root })
+  }
+  assertNoSymlinkEscape(root, resolved, trimmed)
+  return resolved
+}
+
+/**
+ * 词法在根内还不够：根里的一个符号链接可以指向根外，read/write 会跟着走。
+ * 沿目标向上找最近的已存在祖先，比较它的 realpath 是否仍在根内。
+ */
+function assertNoSymlinkEscape(root: string, target: string, display: string): void {
+  let realRoot: string
+  try {
+    realRoot = fs.realpathSync(root)
+  } catch {
+    return
+  }
+  let probe = target
+  for (;;) {
+    try {
+      const real = fs.realpathSync(probe)
+      if (real !== realRoot && !real.startsWith(realRoot + path.sep)) {
+        throw new ToolError('PATH_OUT_OF_BOUNDS', `路径越界（符号链接逃逸），已拒绝：${display}`, {
+          path: display,
+          real,
+        })
+      }
+      return
+    } catch (error) {
+      if (error instanceof ToolError) throw error
+      const parent = path.dirname(probe)
+      if (parent === probe) return
+      probe = parent
+    }
+  }
+}
+
+function isFile(p: string): boolean {
+  try {
+    return fs.statSync(p).isFile()
+  } catch {
+    return false
+  }
+}
+
+function isDir(p: string): boolean {
+  try {
+    return fs.statSync(p).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+// ---------------------------------------------------------------- 遍历 / 通配
+
+interface WalkOptions {
+  glob?: string
+  maxEntries: number
+  skipIgnoreDirs: boolean
+}
+
+/** 递归遍历工作区文件（带剪枝与上限），返回相对 posix 路径。 */
+function walkFiles(root: string, start: string, options: WalkOptions): { files: string[]; truncated: boolean } {
+  const files: string[] = []
+  let truncated = false
+  const matcher = options.glob === undefined ? undefined : globToRegExp(options.glob)
+
+  const visit = (dir: string): void => {
+    if (truncated) return
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      if (truncated) return
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        if (options.skipIgnoreDirs && IGNORE_DIRS.has(entry.name)) continue
+        visit(full)
+        continue
+      }
+      if (!entry.isFile()) continue
+      const rel = path.relative(start, full).split(path.sep).join('/')
+      if (matcher !== undefined && !matcher.test(rel) && !matcher.test(entry.name)) continue
+      files.push(rel)
+      if (files.length >= options.maxEntries) {
+        truncated = true
+        return
+      }
+    }
+  }
+
+  if (isDir(start)) visit(start)
+  return { files, truncated }
+}
+
+/** 简易 glob → RegExp：支持 ** 、*、?。 */
+function globToRegExp(pattern: string): RegExp {
+  let out = ''
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        out += '.*'
+        i += 1
+        if (pattern[i + 1] === '/') i += 1
+      } else {
+        out += '[^/]*'
+      }
+    } else if (ch === '?') {
+      out += '[^/]'
+    } else {
+      out += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    }
+  }
+  return new RegExp(`^${out}$`, 'i')
+}
+
+// ---------------------------------------------------------------- shell
+
+interface ShellOutcome {
+  stdout: string
+  stderr: string
+  exitCode: number
+  timedOut: boolean
+  truncated: boolean
+}
+
+﻿/** 执行一条 shell 命令：超时杀进程树，单路输出有上限。 */
+function runShell(
+  command: string,
+  cwd: string,
+  timeoutMs: number,
+  maxOutputBytes: number,
+  env: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<ShellOutcome> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({ stdout: '', stderr: '工具已取消', exitCode: -1, timedOut: false, truncated: false })
+      return
+    }
+    // 先按字节收集，结束时一次性解码：Windows 控制台默认是 GBK（cp936），
+    // 直接 toString('utf-8') 会得到大量 U+FFFD；逐 chunk 解码还会切断
+    // 跨 chunk 的多字节字符。
+    const outChunks: Buffer[] = []
+    const errChunks: Buffer[] = []
+    let outBytes = 0
+    let errBytes = 0
+    let outTruncated = false
+    let errTruncated = false
+    let timedOut = false
+    let settled = false
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined
+
+    const flush = (): { stdout: string; stderr: string } => ({
+      stdout: decodeConsoleOutput(Buffer.concat(outChunks)),
+      stderr: decodeConsoleOutput(Buffer.concat(errChunks)),
+    })
+
+    const proc = spawn(command, [], {
+      cwd,
+      shell: true,
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    const timer = setTimeout(() => {
+      timedOut = true
+      killTree(proc)
+      // taskkill / kill 都可能失败（权限不足、进程已走但 close 没触发）；
+      // 兜底 resolve，避免工具 Promise 永远挂起。
+      fallbackTimer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve({ ...flush(), exitCode: -1, timedOut: true, truncated: outTruncated || errTruncated })
+      }, 3_000)
+    }, timeoutMs)
+    timer.unref()
+
+    const collect = (chunk: Buffer, kind: 'out' | 'err'): void => {
+      const limit = maxOutputBytes
+      if (kind === 'out') {
+        if (outBytes >= limit) {
+          outTruncated = true
+          return
+        }
+        const take = chunk.subarray(0, Math.max(0, limit - outBytes))
+        outChunks.push(take)
+        outBytes += take.length
+        if (take.length < chunk.length) outTruncated = true
+      } else {
+        if (errBytes >= limit) {
+          errTruncated = true
+          return
+        }
+        const take = chunk.subarray(0, Math.max(0, limit - errBytes))
+        errChunks.push(take)
+        errBytes += take.length
+        if (take.length < chunk.length) errTruncated = true
+      }
+    }
+
+    proc.stdout?.on('data', (chunk: Buffer) => collect(chunk, 'out'))
+    proc.stderr?.on('data', (chunk: Buffer) => collect(chunk, 'err'))
+    proc.on('error', (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (fallbackTimer !== undefined) clearTimeout(fallbackTimer)
+      const { stdout, stderr } = flush()
+      resolve({ stdout, stderr: `${stderr}${error.message}`, exitCode: -1, timedOut, truncated: outTruncated || errTruncated })
+    })
+    proc.on('close', (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (fallbackTimer !== undefined) clearTimeout(fallbackTimer)
+      resolve({ ...flush(), exitCode: code ?? -1, timedOut, truncated: outTruncated || errTruncated })
+    })
+    // 用户点「停止」时杀整棵进程树，而不是等命令自然结束。
+    const onAbort = () => {
+      if (settled) return
+      killTree(proc)
+      if (fallbackTimer === undefined) {
+        fallbackTimer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          const { stdout, stderr } = flush()
+          resolve({ stdout, stderr: `${stderr}\n工具已取消`, exitCode: -1, timedOut: false, truncated: outTruncated || errTruncated })
+        }, 3_000)
+      }
+    }
+    if (signal !== undefined) {
+      signal.addEventListener('abort', onAbort, { once: true })
+      proc.on('close', () => signal.removeEventListener('abort', onAbort))
+    }
+  })
+}
+
+function killTree(proc: ReturnType<typeof spawn>): void {
+  if (process.platform === 'win32') {
+    const pid = proc.pid
+    if (pid !== undefined) {
+      spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+    }
+    return
+  }
+  const pid = proc.pid
+  if (pid === undefined) return
+  try {
+    process.kill(-pid, 'SIGKILL')
+  } catch {
+    proc.kill('SIGKILL')
+  }
+}
+
+// ---------------------------------------------------------------- 网络
+
+/** 是否为回环 / 内网 / 云元数据地址（SSRF 拦截）。 */
+function isPrivateHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[/, '').replace(/\]$/, '')
+  if (h === 'localhost' || h.endsWith('.localhost')) return true
+  return isPrivateIp(h)
+}
+
+/** IP 字面量是否落在内网 / 保留段（含 IPv4-mapped IPv6）。 */
+function isPrivateIp(ip: string): boolean {
+  const value = ip.toLowerCase().replace(/^\[/, '').replace(/\]$/, '')
+  if (value.length === 0) return true
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(value)
+  if (mapped !== null) return isPrivateIp(mapped[1]!)
+  if (value === '::1' || value === '::' || value === '0:0:0:0:0:0:0:1') return true
+  if (/^f[cd][0-9a-f]{2}:/.test(value)) return true // fc00::/7 唯一本地
+  if (value.startsWith('fe80')) return true // 链路本地
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(value)) return true // CGNAT
+  if (/^169\.254\./.test(value)) return true // 链路本地 / 云元数据
+  if (/^127\./.test(value)) return true
+  if (/^10\./.test(value)) return true
+  if (/^192\.168\./.test(value)) return true
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(value)) return true
+  if (/^0\./.test(value)) return true
+  return false
+}
+
+/**
+ * 抓之前校验目标 URL：协议、字面量内网地址、以及 DNS 解析出的全部地址。
+ * 只查字面量会被 `http://2130706433/`、`http://0x7f000001/`、
+ * `http://[::ffff:127.0.0.1]/` 这类写法绕过；只查 URL 则会漏掉「公网域名
+ * 解析到内网」的 rebinding。
+ */
+async function assertPublicUrl(parsed: URL): Promise<void> {
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new ToolError('INVALID_ARGUMENTS', `只支持 http/https：${parsed.toString()}`)
+  }
+  if (allowPrivateHosts()) return
+  if (isPrivateHost(parsed.hostname)) {
+    throw new ToolError('NETWORK_BLOCKED', `拒绝访问内网 / 回环地址：${parsed.hostname}`, { host: parsed.hostname })
+  }
+  try {
+    const entries = await lookup(parsed.hostname, { all: true })
+    for (const entry of entries) {
+      if (isPrivateIp(entry.address)) {
+        throw new ToolError('NETWORK_BLOCKED', `拒绝访问内网 / 回环地址：${parsed.hostname}（${entry.address}）`, {
+          host: parsed.hostname,
+          address: entry.address,
+        })
+      }
+    }
+  } catch (error) {
+    if (error instanceof ToolError) throw error
+    /* DNS 解析失败：交给 fetch 去报错，不在这里误杀 */
+  }
+}
+
+function allowPrivateHosts(): boolean {
+  return process.env.WEXORA_TOOL_ALLOW_PRIVATE_HOSTS === '1'
+}
+
+interface WebResult {
+  url: string
+  status: number
+  contentType: string
+  text: string
+  bytes: number
+  truncated: boolean
+}
+
+/** 抓取一个 http/https 页面，输出有上限；默认拒绝内网地址，且逐跳校验重定向。 */
+async function fetchWeb(targetUrl: string, maxChars: number, timeoutMs: number): Promise<WebResult> {
+  let parsed: URL
+  try {
+    parsed = new URL(targetUrl)
+  } catch {
+    throw new ToolError('INVALID_ARGUMENTS', `无效的 URL：${targetUrl}`)
+  }
+
+  let current = parsed.toString()
+  let response: Response | undefined
+  for (let hop = 0; hop <= MAX_WEB_REDIRECTS; hop += 1) {
+    const urlObj = new URL(current)
+    // 每一跳都重新校验：`redirect: 'follow'` 会把 302 直接带到内网
+    // （云元数据 / localhost），是典型的 SSRF 绕过。
+    await assertPublicUrl(urlObj)
+    try {
+      response = await fetch(urlObj.toString(), {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { 'user-agent': 'Wexora-agent/0.1 (+local)', accept: 'text/html,application/xhtml+xml,text/plain,*/*' },
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      throw new ToolError('WEB_FETCH_FAILED', `抓取失败：${message}`, { url: targetUrl })
+    }
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location')
+      if (location !== null && location.length > 0) {
+        current = new URL(location, urlObj).toString()
+        if (response.body !== null) await response.body.cancel().catch(() => undefined)
+        continue
+      }
+    }
+    break
+  }
+  if (response === undefined) {
+    throw new ToolError('WEB_FETCH_FAILED', `抓取重定向超过 ${MAX_WEB_REDIRECTS} 跳`, { url: targetUrl })
+  }
+
+  const finalUrl = new URL(current)
+  const contentType = response.headers.get('content-type') ?? ''
+  if (!response.ok) {
+    throw new ToolError('WEB_FETCH_FAILED', `抓取返回 HTTP ${response.status}`, { url: finalUrl.toString(), status: response.status })
+  }
+  const reader = (
+    response.body as unknown as { getReader(): { read(): Promise<{ done: boolean; value?: Uint8Array }> } } | null
+  )?.getReader()
+  let text = ''
+  let bytes = 0
+  let truncated = false
+  if (reader !== undefined) {
+    const decoder = new TextDecoder()
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value === undefined) continue
+      bytes += value.length
+      if (text.length < maxChars) {
+        text += decoder.decode(value, { stream: true })
+        if (text.length > maxChars) {
+          text = text.slice(0, maxChars)
+          truncated = true
+        }
+      } else {
+        truncated = true
+      }
+    }
+    text += decoder.decode()
+  } else {
+    const raw = await response.text()
+    bytes = raw.length
+    text = raw.length > maxChars ? raw.slice(0, maxChars) : raw
+    truncated = raw.length > maxChars
+  }
+
+  if (contentType.includes('html')) text = htmlToText(text)
+  return { url: finalUrl.toString(), status: response.status, contentType, text, bytes, truncated }
+}
+
+/** 极简 HTML → 文本（脚本 / 样式整块去掉，标签变空白）。 */
+function htmlToText(html: string): string {
+  const withoutBlocks = html
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript[\s\S]*?>[\s\S]*?<\/noscript>/gi, ' ')
+  const text = withoutBlocks
+    .replace(/<\/(p|div|br|li|tr|h[1-6]|section|article)>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+  return text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+}
+
+interface SearchHit {
+  title: string
+  url: string
+  snippet: string
+}
+
+/** 网页搜索：provider = duckduckgo（免 key）| endpoint（自定义 JSON）| none。 */
+async function searchWeb(query: string, topK: number): Promise<{ provider: string; results: SearchHit[] }> {
+  const provider = process.env.WEXORA_WEB_SEARCH_PROVIDER ?? 'duckduckgo'
+  if (provider === 'none') {
+    throw new ToolError('SEARCH_PROVIDER_UNCONFIGURED', '网页搜索未配置（WEXORA_WEB_SEARCH_PROVIDER=none），请设置 duckduckgo 或 endpoint')
+  }
+  if (provider === 'endpoint') {
+    const endpoint = process.env.WEXORA_WEB_SEARCH_ENDPOINT ?? ''
+    if (endpoint.trim().length === 0) {
+      throw new ToolError('SEARCH_PROVIDER_UNCONFIGURED', 'WEXORA_WEB_SEARCH_PROVIDER=endpoint 但缺少 WEXORA_WEB_SEARCH_ENDPOINT')
+    }
+    const url = new URL(endpoint)
+    if (!allowPrivateHosts() && isPrivateHost(url.hostname)) {
+      throw new ToolError('NETWORK_BLOCKED', `拒绝访问内网 / 回环地址：${url.hostname}`, { host: url.hostname })
+    }
+    url.searchParams.set('q', query)
+    url.searchParams.set('top_k', String(topK))
+    const response = await fetch(url.toString(), {
+      signal: AbortSignal.timeout(DEFAULT_WEB_TIMEOUT_MS),
+      headers: { accept: 'application/json' },
+    })
+    if (!response.ok) throw new ToolError('WEB_SEARCH_FAILED', `搜索端点返回 HTTP ${response.status}`)
+    const body = (await response.json()) as { results?: Array<{ title?: string; url?: string; snippet?: string }> }
+    const results = (body.results ?? []).slice(0, topK).map((hit) => ({
+      title: str(hit.title),
+      url: str(hit.url),
+      snippet: str(hit.snippet),
+    }))
+    return { provider: 'endpoint', results }
+  }
+  if (provider !== 'duckduckgo') {
+    throw new ToolError('SEARCH_PROVIDER_UNCONFIGURED', `未知的搜索 provider：${provider}`)
+  }
+  const endpoint = process.env.WEXORA_WEB_SEARCH_URL ?? 'https://html.duckduckgo.com/html/'
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    signal: AbortSignal.timeout(DEFAULT_WEB_TIMEOUT_MS),
+    headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'Wexora-agent/0.1 (+local)' },
+    body: new URLSearchParams({ q: query }).toString(),
+  })
+  if (!response.ok) throw new ToolError('WEB_SEARCH_FAILED', `搜索返回 HTTP ${response.status}`)
+  const html = await response.text()
+  return { provider: 'duckduckgo', results: parseDuckDuckGo(html, topK) }
+}
+
+/** DuckDuckGo HTML 端点解析（免 key）。 */
+function parseDuckDuckGo(html: string, topK: number): SearchHit[] {
+  const results: SearchHit[] = []
+  const anchorRe = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi
+  for (;;) {
+    const match = anchorRe.exec(html)
+    if (match === null) break
+    const href = decodeDuckDuckGoHref(match[1])
+    const title = htmlToText(match[2]).trim()
+    if (href.length === 0) continue
+    results.push({ title, url: href, snippet: findSnippet(html, match.index) })
+    if (results.length >= topK) break
+  }
+  if (results.length === 0) {
+    throw new ToolError('WEB_SEARCH_FAILED', '搜索页解析失败（可能是反爬挑战页），请稍后重试或改用 fetch_url')
+  }
+  return results
+}
+
+function decodeDuckDuckGoHref(href: string): string {
+  let value = href
+  if (value.startsWith('//')) value = `https:${value}`
+  try {
+    const url = new URL(value)
+    if (url.hostname.endsWith('duckduckgo.com') && url.pathname.startsWith('/l/')) {
+      const decoded = url.searchParams.get('uddg')
+      if (decoded !== null && decoded.length > 0) return decoded
+    }
+  } catch {
+    /* 原样返回 */
+  }
+  return value
+}
+
+function findSnippet(html: string, anchorIndex: number): string {
+  const window = html.slice(anchorIndex, anchorIndex + 4_000)
+  const match =
+    window.match(/class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/a>/i) ??
+    window.match(/class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:div|span)>/i)
+  return match === null ? '' : htmlToText(match[1]).trim()
+}
+
+// ---------------------------------------------------------------- JSON 结构输出
+
+/** 校验 JSON 值是否满足一个 JSON Schema 子集，返回问题列表。 */
+function validateJsonSchema(value: unknown, schema: Record<string, unknown>): string[] {
+  const issues: string[] = []
+  const type = schema.type
+  if (type !== undefined) {
+    const actual = jsonTypeOf(value)
+    const allowed = Array.isArray(type) ? type : [type]
+    if (!allowed.includes(actual)) issues.push(`类型应为 ${allowed.join('|')}，实际是 ${actual}`)
+  }
+  if (schema.enum !== undefined && Array.isArray(schema.enum)) {
+    if (!schema.enum.some((item) => JSON.stringify(item) === JSON.stringify(value))) issues.push('值不在 enum 内')
+  }
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>
+    const required = Array.isArray(schema.required) ? schema.required : []
+    for (const key of required) {
+      if (typeof key === 'string' && record[key] === undefined) issues.push(`缺少必填字段：${key}`)
+    }
+    if (schema.properties !== undefined && typeof schema.properties === 'object') {
+      for (const [key, sub] of Object.entries(schema.properties as Record<string, Record<string, unknown>>)) {
+        if (record[key] !== undefined) {
+          issues.push(...validateJsonSchema(record[key], sub).map((item) => `${key}.${item}`))
+        }
+      }
+    }
+  }
+  if (Array.isArray(value) && schema.items !== undefined && typeof schema.items === 'object') {
+    value.forEach((item, index) => {
+      issues.push(...validateJsonSchema(item, schema.items as Record<string, unknown>).map((text) => `[${index}].${text}`))
+    })
+  }
+  return issues
+}
+
+function jsonTypeOf(value: unknown): string {
+  if (value === null) return 'null'
+  if (Array.isArray(value)) return 'array'
+  return typeof value
+}
+
+/** 去掉 ```json ... ``` 围栏。 */
+function stripCodeFence(text: string): string {
+  const trimmed = text.trim()
+  const match = trimmed.match(/^```(?:json|JSON)?\s*([\s\S]*?)\s*```$/)
+  return match === null ? trimmed : match[1].trim()
+}
+
+// ---------------------------------------------------------------- 注册表
+
+export class ToolRegistry implements ToolRunner {
+  private readonly tools = new Map<string, ToolDefinition>()
+  /** 当前由 MCP 注册的工具名（刷新时据此清理已消失 / 已停用的 server）。 */
+  private readonly mcpToolNames = new Set<string>()
+  private readonly root: string
+
+  constructor(
+    private readonly skills: SkillService,
+    private readonly mcp: McpService,
+    private readonly jobs: JobService,
+    private readonly workflows: WorkflowService,
+    options: ToolRegistryOptions = {},
+  ) {
+    this.root = path.resolve(
+      options.root ?? process.env.WEXORA_TOOL_ROOT ?? path.join(dataDir(), 'workspace'),
+    )
+    this.registerBuiltins()
+  }
+
+  /** 本次调用生效的工作区根：会话 ALS 优先，否则注册表默认根。 */
+  private effectiveRoot(): string {
+    return TOOL_ROOT.getStore() ?? this.root
+  }
+
+  /** 注册（同名覆盖）。动态注册的工具同时进白名单。 */
+  register(tool: ToolDefinition): void {
+    this.tools.set(tool.name, tool)
+    allowTool(tool.name)
+  }
+
+  /** 工具名清单（agent 提示 / 前端展示用）。 */
+  list(): Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> {
+    return [...this.tools.values()].map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+    }))
+  }
+
+  /** 带权限信息的清单（审批帧 / 设置页用）。 */
+  listWithPermissions(): Array<{
+    name: string
+    description: string
+    inputSchema: Record<string, unknown>
+    category: PermissionCategory
+    approval: 'never' | 'always'
+    reason: string
+    enabled: boolean
+  }> {
+    return [...this.tools.values()].map((tool) => {
+      const permission = effectivePermissionOf(tool.name)
+      return {
+        name: tool.name,
+        description: tool.description,
+        inputSchema: tool.inputSchema,
+        category: permission.category,
+        approval: permission.approval,
+        reason: permission.reason,
+        enabled: isToolAllowed(tool.name),
+      }
+    })
+  }
+
+  has(name: string): boolean {
+    return this.tools.has(name)
+  }
+
+  async run(name: string, args: Record<string, unknown>): Promise<ToolResult> {
+    const tool = this.tools.get(name)
+    if (tool === undefined) {
+      return failure('UNKNOWN_TOOL', `未知工具：${name}`, { tool: name })
+    }
+    allowTool(name)
+    const gate = checkExecutionGate(name, undefined, args)
+    if (!gate.ok) {
+      return failure(str(gate.code), str(gate.message), gate.details)
+    }
+    // 入参校验：模型常传错字段名 / 类型，放行到工具内部会得到含糊的
+    // 运行时错误。这里按 inputSchema 的 required / type 做基础校验，
+    // 错误以 isError 回给模型，让它自行纠正后再调一次。
+    const invalid = validateArgs(tool.inputSchema, args ?? {})
+    if (invalid !== undefined) {
+      return failure('INVALID_TOOL_ARGS', invalid, { tool: name })
+    }
+    try {
+      return await tool.run(args ?? {})
+    } catch (error) {
+      if (error instanceof ToolError) {
+        return failure(error.code, error.message, error.details)
+      }
+      const message = error instanceof Error ? error.message : String(error)
+      return failure('TOOL_FAILED', message)
+    }
+  }
+
+  /** 把 MCP 工具按工具名注册（刷新后重建）。 */
+  async registerMcpTools(): Promise<void> {
+    const collected = await this.mcp.collectTools()
+    const nextNames = new Set<string>()
+    for (const { id, server, tool } of collected) {
+      // 一律加 `mcp__<server>__` 前缀：裸名会静默覆盖同名内置工具
+      // （MCP server 暴露 read_file 就会顶掉内置 read_file），
+      // 模型看到的能力与实际执行的对不上。
+      const name = mcpToolName(server, tool.name)
+      nextNames.add(name)
+      this.register({
+        name,
+        description: `[MCP:${server}] ${tool.description || tool.name}`,
+        inputSchema: tool.inputSchema,
+        run: async (args) => {
+          const result = await this.mcp.callTool(id, tool.name, args, currentToolSignal())
+          return { output: result, content: stringify(result) }
+        },
+      })
+    }
+    // 清理已消失 / 已停用 server 留下的旧工具：不然模型会看到一个
+    // 「调用即报服务器不存在」的幽灵工具。
+    for (const name of [...this.mcpToolNames]) {
+      if (nextNames.has(name)) continue
+      this.mcpToolNames.delete(name)
+      this.tools.delete(name)
+    }
+    for (const name of nextNames) this.mcpToolNames.add(name)
+  }
+
+  private registerBuiltins(): void {
+    this.registerLegacyTools()
+    this.registerCoreTools()
+  }
+
+  /** 既有工具：skill / job_* / workflow_*（保持原行为）。 */
+  private registerLegacyTools(): void {
+    this.register({
+      name: 'skill',
+      description: '加载一个技能（写法/规范），返回其完整说明与使用步骤。',
+      inputSchema: {
+        type: 'object',
+        properties: { name: { type: 'string', description: '技能名称' } },
+        required: ['name'],
+      },
+      run: async (args) => {
+        const name = str(args.name)
+        const skill = this.skills
+          .list()
+          .find((item) => item.name === name || item.id === name)
+        if (skill === undefined) return failure('NOT_FOUND', `未找到技能：${name}`, { name })
+        return success({ id: skill.id, name: skill.name, instruction: skill.instruction }, skill.instruction || skill.description)
+      },
+    })
+
+    this.register({
+      name: 'job_start',
+      description: '在后台启动一个命令，立刻返回任务 id；用 job_output 读输出。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: '要执行的命令' },
+          cwd: { type: 'string', description: '工作目录（可选）' },
+          name: { type: 'string', description: '任务名（可选）' },
+          timeout_ms: { type: 'number', description: '超时毫秒（可选）' },
+        },
+        required: ['command'],
+      },
+      run: async (args) => {
+        const job = this.jobs.start(str(args.command), str(args.cwd), {
+          ...(args.name === undefined ? {} : { name: str(args.name) }),
+          ...(args.timeout_ms === undefined ? {} : { timeoutMs: num(args.timeout_ms, 0) }),
+        })
+        return success({ id: job.id, status: job.status }, `已启动后台任务 ${job.id}`)
+      },
+    })
+
+    this.register({
+      name: 'job_list',
+      description: '列出后台任务（默认只列运行中）。',
+      inputSchema: {
+        type: 'object',
+        properties: { include_finished: { type: 'boolean' } },
+      },
+      run: async (args) => {
+        const result = this.jobs.list(Boolean(args.include_finished))
+        return success(result, `${result.running} 个运行中，共 ${result.total} 个`)
+      },
+    })
+
+    this.register({
+      name: 'job_output',
+      description: '读取后台任务的输出；可等待其结束。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          tail_bytes: { type: 'number' },
+          wait: { type: 'boolean' },
+          timeout_ms: { type: 'number' },
+        },
+        required: ['id'],
+      },
+      run: async (args) => {
+        const id = str(args.id)
+        if (Boolean(args.wait)) {
+          const job = await this.jobs.wait(id, args.timeout_ms === undefined ? 30_000 : num(args.timeout_ms, 30_000))
+          const output = this.jobs.output(id, 8000)
+          return success({ id, status: job.status, exit_code: job.exit_code }, output.text)
+        }
+        const output = this.jobs.output(id, args.tail_bytes === undefined ? 8000 : num(args.tail_bytes, 8000))
+        return success(output, output.text)
+      },
+    })
+
+    this.register({
+      name: 'job_kill',
+      description: '停止一个后台任务。',
+      inputSchema: {
+        type: 'object',
+        properties: { id: { type: 'string' }, force: { type: 'boolean' } },
+        required: ['id'],
+      },
+      run: async (args) => {
+        const job = this.jobs.stop(str(args.id), Boolean(args.force))
+        return success({ id: job.id, status: job.status }, `任务 ${job.id} 已停止`)
+      },
+    })
+
+    this.register({
+      name: 'workflow_list',
+      description: '列出全部工作流工件。',
+      inputSchema: OBJECT_SCHEMA,
+      run: async () => success({ workflows: this.workflows.list() }, ''),
+    })
+
+    this.register({
+      name: 'workflow_run',
+      description: '运行一个工作流工件，返回运行 id 与产出。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          inputs: { type: 'object', description: '工件入参' },
+          session_id: { type: 'string' },
+        },
+        required: ['id'],
+      },
+      run: async (args) => {
+        const run = await this.workflows.run(
+          str(args.id),
+          (args.inputs ?? {}) as Record<string, unknown>,
+          args.session_id === undefined ? '' : str(args.session_id),
+          currentToolSignal(),
+        )
+        return success(run, `工作流 ${run.workflowId} ${run.status}`)
+      },
+    })
+
+    this.register({
+      name: 'workflow_status',
+      description: '查看一次工作流运行的结果。',
+      inputSchema: {
+        type: 'object',
+        properties: { run_id: { type: 'string' } },
+        required: ['run_id'],
+      },
+      run: async (args) => {
+        const run = this.workflows.getRun(str(args.run_id))
+        return success(run, `运行 ${run.runId}：${run.status}`)
+      },
+    })
+  }
+
+  /** 新增核心工具：文件 / shell / 网络 / JSON 结构输出。 */
+  private registerCoreTools(): void {
+    this.register({
+      name: 'read_file',
+      description:
+        '读取工作区内纯文本文件。参数: path（相对工作区根）；offset（可选，从第几个字节开始读，默认 0）；' +
+        'max_bytes（可选，默认 200000，上限 1000000）。返回尾部会提示是否截断。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '文件路径，相对于工作区根目录' },
+          offset: { type: 'integer', description: '从第几个字节开始读，默认 0', minimum: 0 },
+          max_bytes: { type: 'integer', description: '本次最多读多少字节，默认 200000', minimum: 1 },
+        },
+        required: ['path'],
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const target = resolveWithin(this.effectiveRoot(), str(args.path))
+        if (!isFile(target)) throw new ToolError('FILE_NOT_FOUND', `文件不存在：${target}`, { path: str(args.path) })
+        const maxBytes = clamp(num(args.max_bytes, DEFAULT_READ_BYTES), 1, MAX_READ_BYTES)
+        const offset = Math.max(0, Math.floor(num(args.offset, 0)))
+        const size = fs.statSync(target).size
+        const start = Math.min(offset, size)
+        const length = Math.min(maxBytes, size - start)
+        const buffer = Buffer.alloc(length)
+        const handle = fs.openSync(target, 'r')
+        try {
+          fs.readSync(handle, buffer, 0, length, start)
+        } finally {
+          fs.closeSync(handle)
+        }
+        if (buffer.includes(0)) throw new ToolError('NOT_A_TEXT_FILE', '二进制文件无法按文本读取', { path: target })
+        const text = buffer.toString('utf-8')
+        const end = start + length
+        const truncated = end < size
+        const content = truncated ? `${text}\n... (已读 ${start}-${end} / ${size} 字节，用 offset=${end} 续读)` : text
+        return success({ path: target, offset: start, bytes: length, total_bytes: size, truncated }, content)
+      },
+    })
+
+    this.register({
+      name: 'write_file',
+      description: '把文本写入工作区内文件（默认覆盖，append=true 追加；自动创建父目录）。参数: path, content, append?',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '目标文件路径，相对于工作区根目录' },
+          content: { type: 'string', description: '要写入的文本内容' },
+          append: { type: 'boolean', description: '是否追加，默认 false（覆盖）' },
+        },
+        required: ['path', 'content'],
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const target = resolveWithin(this.effectiveRoot(), str(args.path))
+        const content = str(args.content)
+        const bytes = Buffer.byteLength(content, 'utf-8')
+        if (bytes > MAX_WRITE_BYTES) {
+          throw new ToolError('WRITE_TOO_LARGE', `内容超过 ${MAX_WRITE_BYTES} 字节限制`, { bytes })
+        }
+        fs.mkdirSync(path.dirname(target), { recursive: true })
+        if (Boolean(args.append)) fs.appendFileSync(target, content, 'utf-8')
+        else fs.writeFileSync(target, content, 'utf-8')
+        return success(
+          { path: target, bytes, chars: content.length, append: Boolean(args.append) },
+          `已写入 ${target}（${content.length} 字符）`,
+        )
+      },
+    })
+
+    this.register({
+      name: 'edit_file',
+      description:
+        '在工作区文件中做精确字符串替换。参数: path, old_string, new_string, replace_all（可选，默认 false）。' +
+        'old_string 必须唯一存在（或显式 replace_all=true）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          old_string: { type: 'string' },
+          new_string: { type: 'string' },
+          replace_all: { type: 'boolean', default: false },
+        },
+        required: ['path', 'old_string', 'new_string'],
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const target = resolveWithin(this.effectiveRoot(), str(args.path))
+        if (!isFile(target)) throw new ToolError('FILE_NOT_FOUND', `文件不存在：${target}`, { path: str(args.path) })
+        const oldString = str(args.old_string)
+        const newString = str(args.new_string)
+        if (oldString.length === 0) throw new ToolError('INVALID_ARGUMENTS', 'old_string 不能为空')
+        const text = fs.readFileSync(target, 'utf-8')
+        const count = text.split(oldString).length - 1
+        if (count === 0) throw new ToolError('OLD_STRING_NOT_FOUND', '未找到 old_string', { path: target })
+        const replaceAll = Boolean(args.replace_all)
+        if (count > 1 && !replaceAll) {
+          throw new ToolError('OLD_STRING_AMBIGUOUS', `old_string 出现 ${count} 次，需提供 replace_all=true 或更精确的片段`, { count })
+        }
+        const updated = replaceAll ? text.split(oldString).join(newString) : text.replace(oldString, newString)
+        fs.writeFileSync(target, updated, 'utf-8')
+        return success({ path: target, replacements: replaceAll ? count : 1 }, `已替换 ${replaceAll ? count : 1} 处内容于 ${target}`)
+      },
+    })
+
+    this.register({
+      name: 'list_dir',
+      description: '列出工作区内目录内容。参数: path（可选，默认工作区根），recursive（可选），max_entries（可选，默认 1000）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          recursive: { type: 'boolean', default: false },
+          max_entries: { type: 'integer', minimum: 1 },
+        },
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const target = resolveWithin(this.effectiveRoot(), str(args.path) || '.')
+        if (!fs.existsSync(target)) throw new ToolError('PATH_NOT_FOUND', `路径不存在：${target}`, { path: str(args.path) })
+        if (isFile(target)) return success({ path: target, entries: [], count: 0, truncated: false }, target)
+        const recursive = Boolean(args.recursive)
+        const maxEntries = clamp(num(args.max_entries, MAX_LIST_ENTRIES), 1, MAX_LIST_ENTRIES)
+        const entries: Array<{ name: string; type: string; size?: number }> = []
+        let truncated = false
+        if (recursive) {
+          const walked = walkFiles(this.effectiveRoot(), target, { maxEntries, skipIgnoreDirs: true })
+          for (const rel of walked.files) entries.push({ name: rel, type: 'file' })
+          truncated = walked.truncated
+        } else {
+          const dirents = fs.readdirSync(target, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+          for (const entry of dirents) {
+            if (entries.length >= maxEntries) {
+              truncated = true
+              break
+            }
+            if (entry.isDirectory()) entries.push({ name: `${entry.name}/`, type: 'dir' })
+            else if (entry.isFile()) {
+              let size: number | undefined
+              try {
+                size = fs.statSync(path.join(target, entry.name)).size
+              } catch {
+                size = undefined
+              }
+              entries.push({ name: entry.name, type: 'file', ...(size === undefined ? {} : { size }) })
+            }
+          }
+        }
+        const body = entries.length === 0
+          ? '(空目录)'
+          : entries.map((item) => `${item.name}${item.type === 'file' && item.size !== undefined ? ` (${item.size}B)` : ''}`).join('\n')
+        return success({ path: target, entries, count: entries.length, truncated }, body)
+      },
+    })
+
+    this.register({
+      name: 'glob',
+      description:
+        '按通配符在工作区内查找文件。参数: pattern（如 **/*.py）；path（可选，默认工作区根）；limit（可选，默认 100）。' +
+        '默认跳过 node_modules / data / dist 等目录。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          pattern: { type: 'string', description: '如 **/*.py、*.md' },
+          path: { type: 'string' },
+          limit: { type: 'integer', default: 100, minimum: 1 },
+        },
+        required: ['pattern'],
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const pattern = str(args.pattern)
+        if (pattern.trim().length === 0) throw new ToolError('INVALID_ARGUMENTS', 'pattern 不能为空')
+        const base = resolveWithin(this.effectiveRoot(), str(args.path) || '.')
+        if (!isDir(base)) throw new ToolError('PATH_NOT_FOUND', `目录不存在：${base}`, { path: str(args.path) })
+        const limit = clamp(num(args.limit, 100), 1, MAX_GLOB_MATCHES)
+        const walked = walkFiles(this.effectiveRoot(), base, { glob: pattern, maxEntries: limit, skipIgnoreDirs: true })
+        return success(
+          { pattern, path: base, matches: walked.files, count: walked.files.length, truncated: walked.truncated },
+          walked.files.length === 0 ? '(无匹配)' : walked.files.join('\n'),
+        )
+      },
+    })
+
+    this.register({
+      name: 'search_text',
+      description:
+        '在工作区文件内容里搜索文本或正则，返回 `路径:行号` 与命中内容。' +
+        '参数: pattern（必填）；path（可选）；glob（按文件名过滤）；regex（默认 false，按字面量）；' +
+        'case_sensitive（默认 false）；context_lines（0-10）；max_results（默认 100）；max_file_bytes（默认 2000000）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          pattern: { type: 'string', description: '要搜索的文本或正则' },
+          path: { type: 'string' },
+          glob: { type: 'string', description: '文件名过滤，如 **/*.py' },
+          regex: { type: 'boolean', default: false },
+          case_sensitive: { type: 'boolean', default: false },
+          context_lines: { type: 'integer', minimum: 0, maximum: 10 },
+          max_results: { type: 'integer', default: 100, minimum: 1 },
+          max_file_bytes: { type: 'integer', minimum: 1024 },
+        },
+        required: ['pattern'],
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const pattern = str(args.pattern)
+        if (pattern.length === 0) throw new ToolError('INVALID_ARGUMENTS', 'pattern 不能为空')
+        const base = resolveWithin(this.effectiveRoot(), str(args.path) || '.')
+        if (!fs.existsSync(base)) throw new ToolError('PATH_NOT_FOUND', `路径不存在：${base}`, { path: str(args.path) })
+        const useRegex = Boolean(args.regex)
+        const caseSensitive = Boolean(args.case_sensitive)
+        let expression: RegExp
+        try {
+          expression = new RegExp(useRegex ? pattern : pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? '' : 'i')
+        } catch (error) {
+          throw new ToolError('INVALID_REGEX', `正则表达式无效：${error instanceof Error ? error.message : String(error)}`)
+        }
+        const maxResults = clamp(num(args.max_results, DEFAULT_SEARCH_RESULTS), 1, MAX_SEARCH_RESULTS)
+        const maxFileBytes = clamp(num(args.max_file_bytes, MAX_FILE_BYTES), 1024, MAX_FILE_BYTES)
+        const contextLines = clamp(Math.floor(num(args.context_lines, 0)), 0, 10)
+        const globPattern = str(args.glob).trim()
+        const walked = walkFiles(this.effectiveRoot(), base, {
+          glob: globPattern.length === 0 ? undefined : globPattern,
+          maxEntries: MAX_LIST_ENTRIES,
+          skipIgnoreDirs: true,
+        })
+        const results: Array<{ path: string; line: number; text: string }> = []
+        let truncated = walked.truncated
+        for (const rel of walked.files) {
+          if (results.length >= maxResults) {
+            truncated = true
+            break
+          }
+          const full = path.join(base, rel)
+          let content: string
+          try {
+            if (fs.statSync(full).size > maxFileBytes) continue
+            content = fs.readFileSync(full, 'utf-8')
+          } catch {
+            continue
+          }
+          const lines = content.split(/\r?\n/)
+          for (let index = 0; index < lines.length; index += 1) {
+            if (results.length >= maxResults) {
+              truncated = true
+              break
+            }
+            if (!expression.test(lines[index])) continue
+            const startLine = Math.max(0, index - contextLines)
+            const endLine = Math.min(lines.length - 1, index + contextLines)
+            const text = lines
+              .slice(startLine, endLine + 1)
+              .map((line, offset) => `${startLine + offset + 1}: ${line}`)
+              .join('\n')
+            results.push({ path: full, line: index + 1, text })
+          }
+        }
+        const body = results.map((item) => `${item.path}:${item.line}\n${item.text}`).join('\n\n')
+        return success(
+          { pattern, path: base, glob: globPattern, count: results.length, results, truncated },
+          body.length === 0 ? '(无匹配)' : body,
+        )
+      },
+    })
+
+    this.register({
+      name: 'run_command',
+      description:
+        '在工作区内执行一条 shell 命令，返回 stdout / stderr / 退出码。' +
+        '参数: command（必填）；cwd（可选，相对工作区根）；timeout_ms（可选，默认 60000，上限 300000）；' +
+        'max_output_bytes（可选，默认 60000）；env（可选，附加环境变量）。此操作需要人工审批。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: '要执行的命令' },
+          cwd: { type: 'string', description: '工作目录，相对工作区根' },
+          timeout_ms: { type: 'number', description: '超时毫秒，默认 60000', minimum: 1 },
+          max_output_bytes: { type: 'integer', description: '单路输出上限，默认 60000', minimum: 1 },
+          env: { type: 'object', description: '附加环境变量（键值均为字符串）', additionalProperties: { type: 'string' } },
+        },
+        required: ['command'],
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const command = str(args.command).trim()
+        if (command.length === 0) throw new ToolError('INVALID_ARGUMENTS', 'command 不能为空')
+        if (command.includes('\u0000')) throw new ToolError('INVALID_ARGUMENTS', 'command 含非法字符')
+        const cwd = resolveWithin(this.effectiveRoot(), str(args.cwd) || '.')
+        if (!isDir(cwd)) throw new ToolError('PATH_NOT_FOUND', `工作目录不存在：${cwd}`, { path: str(args.cwd) })
+        const timeoutMs = clamp(num(args.timeout_ms, DEFAULT_SHELL_TIMEOUT_MS), 1, MAX_SHELL_TIMEOUT_MS)
+        const maxOutput = clamp(num(args.max_output_bytes, DEFAULT_SHELL_OUTPUT_BYTES), 1, MAX_SHELL_OUTPUT_BYTES)
+        const env: Record<string, string> = {}
+        if (args.env !== undefined && typeof args.env === 'object' && args.env !== null && !Array.isArray(args.env)) {
+          for (const [key, value] of Object.entries(args.env as Record<string, unknown>)) env[key] = str(value)
+        }
+        const outcome = await runShell(command, cwd, timeoutMs, maxOutput, env, currentToolSignal())
+        const isError = outcome.timedOut || outcome.exitCode !== 0
+        const errorMessage = outcome.timedOut ? `命令超时（${timeoutMs}ms）` : `命令退出码 ${outcome.exitCode}`
+        let content = [outcome.stdout, outcome.stderr].filter((part) => part.length > 0).join('\n')
+        if (isError && content.trim().length === 0) content = errorMessage
+        return {
+          output: {
+            command,
+            cwd,
+            exit_code: outcome.exitCode,
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+            timed_out: outcome.timedOut,
+            truncated: outcome.truncated,
+          },
+          content,
+          isError,
+          ...(isError
+            ? {
+                error: {
+                  code: outcome.timedOut ? 'TIMEOUT' : 'COMMAND_FAILED',
+                  message: errorMessage,
+                  details: { exit_code: outcome.exitCode, timed_out: outcome.timedOut },
+                },
+              }
+            : {}),
+        }
+      },
+    })
+
+    this.register({
+      name: 'web_fetch',
+      description:
+        '读取一个网页的正文（HTML 自动转纯文本）。参数: url（必填，http/https）；max_chars（可选，默认 20000）；' +
+        'timeout_ms（可选，默认 20000）。默认拒绝内网 / 回环地址。此操作需要人工审批。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: '要读取的网页地址' },
+          max_chars: { type: 'integer', minimum: 1 },
+          timeout_ms: { type: 'number', minimum: 1 },
+        },
+        required: ['url'],
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const url = str(args.url).trim()
+        if (url.length === 0) throw new ToolError('INVALID_ARGUMENTS', 'url 不能为空')
+        const maxChars = clamp(num(args.max_chars, DEFAULT_WEB_CHARS), 1, MAX_WEB_CHARS)
+        const timeoutMs = clamp(num(args.timeout_ms, DEFAULT_WEB_TIMEOUT_MS), 1, MAX_WEB_TIMEOUT_MS)
+        const page = await fetchWeb(url, maxChars, timeoutMs)
+        const content = page.truncated ? `${page.text}\n... (已截断，共 ${page.bytes} 字节)` : page.text
+        return success(page, content)
+      },
+    })
+
+    this.register({
+      name: 'web_search',
+      description:
+        '在互联网上搜索信息，返回标题 / 链接 / 摘要。参数: query（必填）；top_k（可选，默认 5，最多 20）。' +
+        'provider 由 WEXORA_WEB_SEARCH_PROVIDER 决定（duckduckgo 免 key / endpoint 自定义 JSON / none）。此操作需要人工审批。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '搜索关键词，尽量具体' },
+          top_k: { type: 'integer', minimum: 1, maximum: 20 },
+        },
+        required: ['query'],
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const query = str(args.query).trim()
+        if (query.length === 0) throw new ToolError('INVALID_ARGUMENTS', 'query 不能为空')
+        const topK = clamp(Math.floor(num(args.top_k, 5)), 1, 20)
+        const { provider, results } = await searchWeb(query, topK)
+        const body = results.map((hit, index) => `${index + 1}. ${hit.title}\n   ${hit.url}\n   ${hit.snippet}`).join('\n')
+        return success(
+          { provider, query, count: results.length, results },
+          body.length === 0 ? `(搜索「${query}」无结果)` : `找到 ${results.length} 条结果（ provider：${provider} ）：\n${body}`,
+        )
+      },
+    })
+
+    this.register({
+      name: 'json_output',
+      description:
+        '把结构化数据解析并输出为 JSON（可带 JSON Schema 校验）。参数: value（JSON 文本，可含 ```json 围栏）；' +
+        'schema（可选，JSON Schema 子集：type / required / properties / items / enum）。校验失败会以错误回给模型。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          value: { type: 'string', description: 'JSON 文本' },
+          schema: { type: 'object', description: '可选的 JSON Schema（子集）' },
+        },
+        required: ['value'],
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const raw = str(args.value)
+        if (raw.trim().length === 0) throw new ToolError('INVALID_ARGUMENTS', 'value 不能为空')
+        let data: unknown
+        try {
+          data = JSON.parse(stripCodeFence(raw))
+        } catch (error) {
+          throw new ToolError('INVALID_JSON', `JSON 解析失败：${error instanceof Error ? error.message : String(error)}`, { value: raw.slice(0, 200) })
+        }
+        let validated = false
+        const schema = args.schema
+        if (schema !== undefined && typeof schema === 'object' && schema !== null && !Array.isArray(schema)) {
+          const issues = validateJsonSchema(data, schema as Record<string, unknown>)
+          if (issues.length > 0) {
+            throw new ToolError('SCHEMA_MISMATCH', `JSON Schema 校验失败：${issues.join('；')}`, { issues })
+          }
+          validated = true
+        }
+        return success({ data, schema_validated: validated }, JSON.stringify(data, null, 2))
+      },
+    })
+
+
+
+
+  }
+
+}
+
+function stringify(value: unknown): string {
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+/** MCP 工具名 -> 注册名（server / tool 里的空白与分隔符收成下划线）。 */
+function mcpToolName(server: string, tool: string): string {
+  const slug = (value: string): string => {
+    const cleaned = value.replace(/[^A-Za-z0-9_.-]+/g, '_').replace(/^_+|_+$/g, '')
+    return cleaned.length > 0 ? cleaned : 'unnamed'
+  }
+  return `mcp__${slug(server)}__${slug(tool)}`
+}
+
+

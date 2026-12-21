@@ -1,0 +1,654 @@
+/**
+ * plan 域（Wexora 扩展）：计划提案落库 + 状态机 + 工具审批回执。
+ *
+ * 与 `dsh-plan-mode` 的区别：框架的 plan 是「计划模式」开关（投影
+ * `{active, pending}`，走 `plan/mode` 事件），没有「提案 → 审批 → 执行」这条链。
+ * Wexora 需要一个可落库的计划提案面，所以这里自带词汇：
+ *
+ *   状态机：pending --approve--> approved --reject--> rejected
+ *                                  \--cancel--> cancelled
+ *   会话事件（`session/event` 帧，event.type）：
+ *     plan/start —— 开一份提案（标题 + 摘要）
+ *     plan/item  —— 提案下的一行（内容 / 状态 / 依赖）
+ *     plan/end   —— 提案收束（approved / rejected / cancelled）
+ *   投影：`plan` 单元，值 `{ proposal, items }` 或 `null`（无提案时）。
+ *
+ * 工具审批走 mux 的 `approval/requested` / `approval/resolved` 帧（框架的
+ * ApprovalService 契约）：requested 帧的 rpcId 是稳定 id，客户端用
+ * `POST /api/respond` 回一条 client-response（result.value 为
+ * `{sessionId, approvalId, outcome:'allowed-once'|'rejected'}`），
+ * `server.ts` 把回执落进这里，本服务再落 `approval/decided` 并发 resolved 帧。
+ */
+import { randomUUID } from 'node:crypto'
+import { RpcFailure } from '../rpc/protocol.js'
+import { eventBus } from './events.js'
+import { questionService } from './questions.js'
+import { redactValue } from '../utils/redact.js'
+import { auditLog } from './audit.js'
+
+// ------------------------------------------------------------------ 词汇
+
+export type PlanStatus = 'pending' | 'approved' | 'rejected' | 'cancelled'
+
+export type PlanItemStatus = 'pending' | 'in_progress' | 'completed' | 'blocked'
+
+export interface PlanItem {
+  id: string
+  /** 一行计划的内容（祈使句）。 */
+  content: string
+  status: PlanItemStatus
+  /** 依赖的其他行 id（必须 completed 才能开工）。 */
+  dependsOn: string[]
+  /** 备注（可选）。 */
+  note?: string
+}
+
+export interface PlanProposal {
+  id: string
+  sessionId: string
+  title: string
+  summary: string
+  status: PlanStatus
+  items: PlanItem[]
+  createdAt: number
+  updatedAt: number
+  /** 收束原因（approved/rejected/cancelled 时的说明）。 */
+  closedReason?: string
+}
+
+/** `plan` 投影值：无提案时为 null。 */
+export interface PlanProjection {
+  proposal: PlanProposal
+  items: PlanItem[]
+}
+
+// ------------------------------------------------------------------ 事件载荷
+
+export interface PlanStartData {
+  proposalId: string
+  title: string
+  summary: string
+  status: PlanStatus
+}
+
+export interface PlanItemData {
+  proposalId: string
+  itemId: string
+  content: string
+  status: PlanItemStatus
+  dependsOn: string[]
+  note?: string
+}
+
+export interface PlanEndData {
+  proposalId: string
+  status: PlanStatus
+  reason?: string
+  items: PlanItem[]
+}
+
+// ------------------------------------------------------------------ 审批
+
+export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
+
+export interface PendingApproval {
+  approvalId: string
+  sessionId: string
+  toolName: string
+  callId?: string
+  reason?: string
+  /**
+   * 触发审批的工具入参快照（给 Wexora 的审批页展示用）。
+   *
+   * 注意：**不进** `approval/requested` 帧 —— 客户端的帧 schema 是严格的，
+   * 多字段可能被丢弃或解析失败。这里只走 `approval.pending` RPC，供
+   * Wexora 自己的审批页展示「模型到底想做什么」。
+   */
+  arguments?: Record<string, unknown>
+  /** requested 帧的 rpcId：客户端回执要原样带回来。 */
+  rpcId: string
+  outcome?: ApprovalOutcome
+  createdAt: number
+  resolvedAt?: number
+}
+
+/** 会话事件（与 SessionService 的 SessionEvent 同形）。 */
+export interface PlanSessionEvent {
+  type: string
+  seq: number
+  time: number
+  data: unknown
+  sourceEventSeqs?: number[]
+  surfaceOp?: 'append' | 'replace'
+  ignorable?: true
+}
+
+const proposals = new Map<string, PlanProposal[]>()
+const pending = new Map<string, PendingApproval>()
+const eventLogs = new Map<string, PlanSessionEvent[]>()
+/** 工具审批默认超时：挂起本轮等人工点，超时按拒绝处理。 */
+const DEFAULT_APPROVAL_TIMEOUT_MS = 10 * 60_000
+let itemSeq = 0
+
+function nextItemId(): string {
+  itemSeq += 1
+  return `plan-item-${itemSeq.toString(36)}`
+}
+
+function requireSession(sessionId: string): string {
+  if (sessionId.trim().length === 0) {
+    throw new RpcFailure('bad-request', 'sessionId is required', { issues: ['sessionId is required'] })
+  }
+  return sessionId
+}
+
+function list(sessionId: string): PlanProposal[] {
+  let rows = proposals.get(sessionId)
+  if (rows === undefined) {
+    rows = []
+    proposals.set(sessionId, rows)
+  }
+  return rows
+}
+
+function eventLog(sessionId: string): PlanSessionEvent[] {
+  let log = eventLogs.get(sessionId)
+  if (log === undefined) {
+    log = []
+    eventLogs.set(sessionId, log)
+  }
+  return log
+}
+
+/**
+ * 会话事件落库口：计划 / 审批事件除了发 mux 帧与投影，还要进会话自己的事件流，
+ * 否则 `session.history` 看不到审批审计对，重开会话也查不到。
+ * 由 index.ts 注入（SessionService.appendExternal）。
+ */
+let sessionEventSink: ((sessionId: string, type: string, data: unknown) => void) | undefined
+
+export function setPlanSessionEventSink(sink: ((sessionId: string, type: string, data: unknown) => void) | undefined): void {
+  sessionEventSink = sink
+}
+
+function append(sessionId: string, type: string, data: unknown): PlanSessionEvent {
+  const log = eventLog(sessionId)
+  const event: PlanSessionEvent = { type, seq: log.length + 1, time: Date.now(), data }
+  log.push(event)
+  // 事件帧与投影帧同一条 mux 流；帧载荷必须是完整 MuxFrame。
+  eventBus.publishMux('session/event', { type: 'session/event', sessionId, event })
+  // 同步落进会话事件流（失败不影响发帧）。
+  try {
+    sessionEventSink?.(sessionId, type, data)
+  } catch {
+    /* 会话可能已不存在；审计事件仍留在本域事件日志里 */
+  }
+  return event
+}
+
+function publishProjection(sessionId: string): void {
+  const projection = planProjection(sessionId)
+  if (projection === null) return
+  const seq = eventLog(sessionId).length
+  eventBus.publishMux('session/projection', {
+    type: 'session/projection',
+    sessionId,
+    key: 'plan',
+    value: projection,
+    seq,
+  })
+}
+
+// ------------------------------------------------------------------ 服务
+
+export class PlanService {
+  // -------------------------------------------------------------- 投影/事件
+
+  /** 等审批结果的会话工具循环（resolveApproval 时唤醒）。 */
+  private readonly approvalWaiters = new Map<string, { resolve: (outcome: ApprovalOutcome) => void }>()
+
+  projection(sessionId: string): PlanProjection | null {
+    return planProjection(sessionId)
+  }
+
+  events(sessionId: string): PlanSessionEvent[] {
+    return [...eventLog(sessionId)]
+  }
+
+  /** 取一份提案（不存在报错）。 */
+  get(sessionId: string, proposalId: string): PlanProposal {
+    const found = list(sessionId).find((row) => row.id === proposalId)
+    if (found === undefined) {
+      throw new RpcFailure('bad-request', `plan "${proposalId}" not found`, { issues: [`plan "${proposalId}" not found`] })
+    }
+    return found
+  }
+
+  // -------------------------------------------------------------- 提案
+
+  start(
+    sessionId: string,
+    title: string,
+    summary = '',
+    items: Array<{ content: string; status?: PlanItemStatus; dependsOn?: string[]; note?: string }> = [],
+  ): { proposal: PlanProposal } {
+    const id = requireSession(sessionId)
+    const trimmedTitle = title.trim()
+    if (trimmedTitle.length === 0) {
+      throw new RpcFailure('bad-request', 'plan title must be non-blank', { issues: ['plan title must be non-blank'] })
+    }
+    const now = Date.now()
+    const proposal: PlanProposal = {
+      id: `plan-${randomUUID()}`,
+      sessionId: id,
+      title: trimmedTitle,
+      summary: summary.trim(),
+      status: 'pending',
+      items: [],
+      createdAt: now,
+      updatedAt: now,
+    }
+    list(id).push(proposal)
+    append(id, 'plan/start', {
+      proposalId: proposal.id,
+      title: proposal.title,
+      summary: proposal.summary,
+      status: proposal.status,
+    } satisfies PlanStartData)
+    for (const raw of items) this.addItem(id, proposal.id, raw)
+    publishProjection(id)
+    return { proposal: this.get(id, proposal.id) }
+  }
+
+  /** 整份替换行（UI 折叠渲染用：一次拿到完整清单）。 */
+  replaceItems(
+    sessionId: string,
+    proposalId: string,
+    items: Array<{ content: string; status?: PlanItemStatus; dependsOn?: string[]; note?: string }>,
+  ): { proposal: PlanProposal } {
+    const id = requireSession(sessionId)
+    const proposal = this.get(id, proposalId)
+    this.assertOpen(proposal)
+    const clean = items.map((raw) => normalizeItem(raw, proposal.items))
+    proposal.items = clean
+    proposal.updatedAt = Date.now()
+    for (const item of clean) {
+      append(id, 'plan/item', {
+        proposalId,
+        itemId: item.id,
+        content: item.content,
+        status: item.status,
+        dependsOn: item.dependsOn,
+        ...(item.note === undefined ? {} : { note: item.note }),
+      } satisfies PlanItemData)
+    }
+    publishProjection(id)
+    return { proposal: this.get(id, proposalId) }
+  }
+
+  addItem(
+    sessionId: string,
+    proposalId: string,
+    raw: { content: string; status?: PlanItemStatus; dependsOn?: string[]; note?: string },
+  ): { item: PlanItem } {
+    const id = requireSession(sessionId)
+    const proposal = this.get(id, proposalId)
+    this.assertOpen(proposal)
+    const item = normalizeItem(raw, proposal.items)
+    proposal.items.push(item)
+    proposal.updatedAt = Date.now()
+    append(id, 'plan/item', {
+      proposalId,
+      itemId: item.id,
+      content: item.content,
+      status: item.status,
+      dependsOn: item.dependsOn,
+      ...(item.note === undefined ? {} : { note: item.note }),
+    } satisfies PlanItemData)
+    publishProjection(id)
+    return { item }
+  }
+
+  updateItem(
+    sessionId: string,
+    proposalId: string,
+    itemId: string,
+    patch: { content?: string; status?: PlanItemStatus; dependsOn?: string[]; note?: string },
+  ): { item: PlanItem } {
+    const id = requireSession(sessionId)
+    const proposal = this.get(id, proposalId)
+    this.assertOpen(proposal)
+    const item = proposal.items.find((row) => row.id === itemId)
+    if (item === undefined) {
+      throw new RpcFailure('bad-request', `plan item "${itemId}" not found`, { issues: [`plan item "${itemId}" not found`] })
+    }
+    if (patch.content !== undefined) item.content = requireContent(patch.content)
+    if (patch.status !== undefined) item.status = requireItemStatus(patch.status)
+    if (patch.dependsOn !== undefined) item.dependsOn = resolveDependencies(patch.dependsOn, proposal.items, item.id)
+    if (patch.note !== undefined) item.note = patch.note.trim().length > 0 ? patch.note.trim() : undefined
+    proposal.updatedAt = Date.now()
+    append(id, 'plan/item', {
+      proposalId,
+      itemId: item.id,
+      content: item.content,
+      status: item.status,
+      dependsOn: item.dependsOn,
+      ...(item.note === undefined ? {} : { note: item.note }),
+    } satisfies PlanItemData)
+    publishProjection(id)
+    return { item: { ...item, dependsOn: [...item.dependsOn] } }
+  }
+
+  removeItem(sessionId: string, proposalId: string, itemId: string): { removed: true } {
+    const id = requireSession(sessionId)
+    const proposal = this.get(id, proposalId)
+    this.assertOpen(proposal)
+    const index = proposal.items.findIndex((row) => row.id === itemId)
+    if (index < 0) {
+      throw new RpcFailure('bad-request', `plan item "${itemId}" not found`, { issues: [`plan item "${itemId}" not found`] })
+    }
+    proposal.items.splice(index, 1)
+    // 依赖被删行的其它行要清掉悬空引用，否则 UI 折叠时找不到被依赖项。
+    for (const row of proposal.items) row.dependsOn = row.dependsOn.filter((dep) => dep !== itemId)
+    proposal.updatedAt = Date.now()
+    append(id, 'plan/item', { proposalId, itemId, removed: true } satisfies PlanItemRemovalData)
+    publishProjection(id)
+    return { removed: true }
+  }
+
+  // -------------------------------------------------------------- 状态机
+
+  approve(sessionId: string, proposalId: string, reason = ''): { proposal: PlanProposal } {
+    return this.close(sessionId, proposalId, 'approved', reason)
+  }
+
+  reject(sessionId: string, proposalId: string, reason = ''): { proposal: PlanProposal } {
+    return this.close(sessionId, proposalId, 'rejected', reason)
+  }
+
+  cancel(sessionId: string, proposalId: string, reason = ''): { proposal: PlanProposal } {
+    return this.close(sessionId, proposalId, 'cancelled', reason)
+  }
+
+  private close(sessionId: string, proposalId: string, status: 'approved' | 'rejected' | 'cancelled', reason: string): { proposal: PlanProposal } {
+    const id = requireSession(sessionId)
+    const proposal = this.get(id, proposalId)
+    if (proposal.status !== 'pending') {
+      throw new RpcFailure('bad-request', `plan "${proposalId}" is already ${proposal.status}`, { issues: [`plan "${proposalId}" is already ${proposal.status}`] })
+    }
+    proposal.status = status
+    proposal.closedReason = reason.trim().length > 0 ? reason.trim() : undefined
+    proposal.updatedAt = Date.now()
+    append(id, 'plan/end', {
+      proposalId,
+      status,
+      ...(proposal.closedReason === undefined ? {} : { reason: proposal.closedReason }),
+      items: proposal.items.map((item) => ({ ...item, dependsOn: [...item.dependsOn] })),
+    } satisfies PlanEndData)
+    publishProjection(id)
+    return { proposal: this.get(id, proposalId) }
+  }
+
+  // -------------------------------------------------------------- 审批
+
+  /** 当前未决审批（UI 待办面用）。 */
+  pendingApprovals(sessionId: string): PendingApproval[] {
+    return [...pending.values()].filter((row) => row.sessionId === sessionId && row.outcome === undefined)
+  }
+
+  /**
+   * 发起一次工具审批：发 `approval/requested` 帧并登记未决项。
+   * 返回的 rpcId 是这一帧的稳定 id，客户端回执时原样带回。
+   */
+  requestApproval(input: { sessionId: string; toolName: string; callId?: string; reason?: string; arguments?: Record<string, unknown> }): PendingApproval {
+    const sessionId = requireSession(input.sessionId)
+    if (input.toolName.trim().length === 0) {
+      throw new RpcFailure('bad-request', 'toolName is required', { issues: ['toolName is required'] })
+    }
+    const approval: PendingApproval = {
+      approvalId: `approval-${randomUUID()}`,
+      sessionId,
+      toolName: input.toolName.trim(),
+      ...(input.callId === undefined ? {} : { callId: input.callId }),
+      ...(input.reason === undefined || input.reason.trim().length === 0 ? {} : { reason: input.reason.trim() }),
+      ...(input.arguments === undefined ? {} : { arguments: redactValue(input.arguments) as Record<string, unknown> }),
+      rpcId: '',
+      createdAt: Date.now(),
+    }
+    pending.set(approval.approvalId, approval)
+    // 审批帧的 rpcId 必须由服务层指定：客户端回执要原样带回它（框架同款）。
+    const rpcId = nextRpcId()
+    approval.rpcId = rpcId
+    const frame: { type: 'approval/requested'; sessionId: string; approvalId: string; toolName: string; callId?: string; reason?: string } = {
+      type: 'approval/requested',
+      sessionId,
+      approvalId: approval.approvalId,
+      toolName: approval.toolName,
+      ...(approval.callId === undefined ? {} : { callId: approval.callId }),
+      ...(approval.reason === undefined ? {} : { reason: approval.reason }),
+    }
+    eventBus.publish('mux', 'approval/requested', frame, rpcId)
+    // 框架的审计对：approval/asked + approval/decided 必须落在会话日志里。
+    // Wexora 的 plan 事件面用 plan/approval 记录同一事实（投影不含审计，故不进投影）。
+    append(sessionId, 'approval/asked', {
+      approvalId: approval.approvalId,
+      toolName: approval.toolName,
+      ...(approval.callId === undefined ? {} : { callId: approval.callId }),
+      ...(approval.reason === undefined ? {} : { reason: approval.reason }),
+      ...(approval.arguments === undefined ? {} : { arguments: approval.arguments }),
+    })
+    auditLog.record({
+      type: 'approval.asked',
+      sessionId,
+      actor: 'model',
+      target: approval.toolName,
+      outcome: 'asked',
+      data: {
+        approvalId: approval.approvalId,
+        ...(approval.reason === undefined ? {} : { reason: approval.reason }),
+        ...(approval.arguments === undefined ? {} : { arguments: approval.arguments }),
+      },
+    })
+    return { ...approval }
+  }
+
+  /**
+   * 落地客户端回执：`/api/respond` 带回来的 client-response。
+   * 返回 carrier receipt（`{accepted:true}` 或 `{accepted:false,reason}`）。
+   */
+  respond(message: { rpcId: string; result: { ok: boolean; value?: unknown; error?: { code: string; message: string; details?: Record<string, unknown> } } }): { accepted: boolean; reason?: 'not-pending' | 'bad-response' } {
+    const value = message.result.ok ? message.result.value : undefined
+    const payload = typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : undefined
+    // 问答回执分支（框架的 /api/respond 先查审批、再查问题；这里一个入口服务两类帧）：
+    // 载荷带 answer/answers，或该 rpcId 是已登记的 question 帧（含用户取消的 ok:false
+    // 回执 —— 那种回执没有 value，只能靠 pending 表识别）。
+    if (
+      (payload !== undefined && (payload.answer !== undefined || payload.answers !== undefined)) ||
+      questionService.isPending(message.rpcId)
+    ) {
+      return questionService.respond(message)
+    }
+    if (
+      payload === undefined ||
+      typeof payload.sessionId !== 'string' ||
+      typeof payload.approvalId !== 'string' ||
+      (payload.outcome !== 'allowed-once' && payload.outcome !== 'rejected')
+    ) {
+      // 回执形状不对：客户端能收到的唯一出口是 bad-response（真宿主同款）。
+      return { accepted: false, reason: 'bad-response' }
+    }
+    const approval = pending.get(payload.approvalId)
+    if (approval === undefined || approval.outcome !== undefined) {
+      return { accepted: false, reason: 'not-pending' }
+    }
+    // rpcId 必须与 requested 帧一致（框架：respond 回显 requested 帧的 rpcId）。
+    if (approval.rpcId !== message.rpcId) return { accepted: false, reason: 'not-pending' }
+    const outcome: ApprovalOutcome = payload.outcome === 'allowed-once' ? 'allowed-once' : 'rejected'
+    this.resolveApproval(approval, outcome, payload.sessionId)
+    return { accepted: true }
+  }
+
+  /** 主动撤销（用户关闭请求 / 会话取消）。 */
+  cancelApproval(sessionId: string, approvalId: string): { accepted: boolean; reason?: 'not-pending' } {
+    const approval = pending.get(approvalId)
+    if (approval === undefined || approval.outcome !== undefined || approval.sessionId !== sessionId) {
+      return { accepted: false, reason: 'not-pending' }
+    }
+    this.resolveApproval(approval, 'cancelled', sessionId)
+    return { accepted: true }
+  }
+
+  /**
+   * 撤销一个会话的全部未决审批（`session.cancel` 用）。
+   * 不这么做的话，cancel 只中断 LLM 流，工具循环仍挂在 `waitForApproval`
+   * 上直到超时，会话状态与实际执行脱节。
+   */
+  cancelAllForSession(sessionId: string): number {
+    let count = 0
+    for (const approval of [...pending.values()]) {
+      if (approval.sessionId !== sessionId || approval.outcome !== undefined) continue
+      this.resolveApproval(approval, 'cancelled', sessionId)
+      count += 1
+    }
+    return count
+  }
+
+  private resolveApproval(approval: PendingApproval, outcome: ApprovalOutcome, sessionId: string): void {
+    approval.outcome = outcome
+    approval.resolvedAt = Date.now()
+    pending.delete(approval.approvalId)
+    // 审计事件（框架 approval/decided）。
+    append(sessionId, 'approval/decided', {
+      approvalId: approval.approvalId,
+      toolName: approval.toolName,
+      outcome,
+      ...(approval.callId === undefined ? {} : { callId: approval.callId }),
+    })
+    auditLog.record({
+      type: 'approval.decided',
+      sessionId,
+      actor: 'user',
+      target: approval.toolName,
+      outcome,
+      data: { approvalId: approval.approvalId },
+    })
+    // resolved 帧（客户端靠它收起待办卡）。
+    eventBus.publishMux('approval/resolved', {
+      type: 'approval/resolved',
+      sessionId,
+      approvalId: approval.approvalId,
+      outcome,
+    })
+    // 等在 `waitForApproval` 上的会话工具循环（审批帧一到就放行 / 拒绝）。
+    this.approvalWaiters.get(approval.approvalId)?.resolve(outcome)
+    this.approvalWaiters.delete(approval.approvalId)
+  }
+
+  /**
+   * 等一次审批的结果（会话工具闸门用：工具需审批时挂起本轮，等人在
+   * `approval/requested` 卡上点允许 / 拒绝）。超时按拒绝处理。
+   */
+  async waitForApproval(approvalId: string, timeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS): Promise<ApprovalOutcome | 'timeout'> {
+    const approval = pending.get(approvalId)
+    if (approval === undefined) return 'timeout'
+    if (approval.outcome !== undefined) return approval.outcome
+    return await new Promise<ApprovalOutcome | 'timeout'>((resolve) => {
+      const timer = setTimeout(() => {
+        this.approvalWaiters.delete(approvalId)
+        resolve('timeout')
+      }, timeoutMs)
+      this.approvalWaiters.set(approvalId, {
+        resolve: (outcome) => {
+          clearTimeout(timer)
+          resolve(outcome)
+        },
+      })
+    })
+  }
+
+  // -------------------------------------------------------------- 内部
+
+  private assertOpen(proposal: PlanProposal): void {
+    if (proposal.status !== 'pending') {
+      throw new RpcFailure('bad-request', `plan "${proposal.id}" is ${proposal.status}; only a pending plan can be edited`, {
+        issues: [`plan "${proposal.id}" is ${proposal.status}`],
+      })
+    }
+  }
+}
+
+// ------------------------------------------------------------------ 投影
+
+function planProjection(sessionId: string): PlanProjection | null {
+  const rows = proposals.get(sessionId)
+  if (rows === undefined || rows.length === 0) return null
+  const proposal = rows.at(-1)!
+  return {
+    proposal: { ...proposal, items: proposal.items.map((item) => ({ ...item, dependsOn: [...item.dependsOn] })) },
+    items: proposal.items.map((item) => ({ ...item, dependsOn: [...item.dependsOn] })),
+  }
+}
+
+function requireContent(value: unknown): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new RpcFailure('bad-request', 'plan item content must be a non-empty string', { issues: ['plan item content must be a non-empty string'] })
+  }
+  return value.trim()
+}
+
+const ITEM_STATUSES: PlanItemStatus[] = ['pending', 'in_progress', 'completed', 'blocked']
+
+function requireItemStatus(value: unknown): PlanItemStatus {
+  if (typeof value !== 'string' || !ITEM_STATUSES.includes(value as PlanItemStatus)) {
+    throw new RpcFailure('bad-request', `plan item status must be one of ${ITEM_STATUSES.join(' | ')}`, {
+      issues: [`plan item status must be one of ${ITEM_STATUSES.join(' | ')}`],
+    })
+  }
+  return value as PlanItemStatus
+}
+
+/** 依赖必须是本提案内已存在的行，且不能自依赖（无环由 UI/调用方保证，这里只挡自引用）。 */
+function resolveDependencies(value: unknown, items: PlanItem[], selfId: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new RpcFailure('bad-request', 'plan item dependsOn must be an array of item ids', { issues: ['plan item dependsOn must be an array of item ids'] })
+  }
+  const ids = value.map((entry) => String(entry))
+  if (ids.includes(selfId)) {
+    throw new RpcFailure('bad-request', 'plan item cannot depend on itself', { issues: ['plan item cannot depend on itself'] })
+  }
+  return [...new Set(ids)]
+}
+
+function normalizeItem(
+  raw: { content: string; status?: PlanItemStatus; dependsOn?: string[]; note?: string },
+  existing: PlanItem[],
+): PlanItem {
+  const id = nextItemId()
+  const deps = resolveDependencies(raw.dependsOn ?? [], existing, id)
+  return {
+    id,
+    content: requireContent(raw.content),
+    status: raw.status === undefined ? 'pending' : requireItemStatus(raw.status),
+    dependsOn: deps,
+    ...(raw.note === undefined || raw.note.trim().length === 0 ? {} : { note: raw.note.trim() }),
+  }
+}
+
+// ------------------------------------------------------------------ rpcId
+
+/**
+ * 总线的 rpcId 是内部自增的，审批帧要求「requested 的 rpcId 就是回执的 id」。
+ * 这里给总线开一个可选的显式 rpcId，保证服务层能预先知道这一帧的 id。
+ */
+let explicitSeq = 0
+
+function nextRpcId(): string {
+  explicitSeq += 1
+  return `approval-${explicitSeq.toString(36)}`
+}
+
+export interface PlanItemRemovalData {
+  proposalId: string
+  itemId: string
+  removed: true
+}

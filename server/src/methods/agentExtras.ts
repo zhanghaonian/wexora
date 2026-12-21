@@ -1,0 +1,236 @@
+/**
+ * agent 增强域的方法装配：goal（复用）+ plan / task（Wexora 扩展）。
+ *
+ * 与 `methods.ts` 的分工：`methods.ts` 由主会话接线，本文件只导出
+ * `registerAgentExtrasMethods(deps)`，由 `index.ts` 在 `registerAllMethods`
+ * 之后调用一次。两组方法名不重叠（本文件不含 `goal.*` 的重复注册，
+ * 只暴露读面 `goal.current` —— 写接口仍在 methods.ts）。
+ *
+ * 形状约定：
+ *   - plan.* / task.* 不在框架的 `UNARY_VALUE_SCHEMAS` 里（客户端没有这两张表），
+ *     所以形状对齐的是 `muxFrameSchema` / `session/projection` 的载荷形状：
+ *     返回值里的 PlanItem / TaskItem 就是投影帧 `value` 里会出现的同一个对象。
+ *   - 错误码只用 `rpcErrorSchema` 里已有的 code（一律 `bad-request` + `{issues}`）。
+ */
+import type { GoalService, GoalRef } from '../services/goals.js'
+import type { PlanService, PlanItem, PlanProposal, PlanItemStatus, PlanStatus } from '../services/plans.js'
+import type { TaskService, TaskItem, TaskStatus } from '../services/tasks.js'
+import { registerMethods } from '../rpc/router.js'
+import { RpcFailure } from '../rpc/protocol.js'
+
+export interface AgentExtrasDeps {
+  goals: GoalService
+  plans: PlanService
+  tasks: TaskService
+}
+
+/** 从 payload 取 `{id, revision}`（与 methods.ts 的 refOf 同语义）。 */
+function refOf(value: unknown): GoalRef {
+  if (typeof value !== 'object' || value === null) {
+    throw new RpcFailure('bad-request', 'goal ref is required', { issues: ['goal ref is required'] })
+  }
+  const record = value as Record<string, unknown>
+  const id = record.id
+  const revision = record.revision
+  if (typeof id !== 'string' || id.length === 0 || typeof revision !== 'number') {
+    throw new RpcFailure('bad-request', 'goal ref must be { id, revision }', { issues: ['goal ref must be { id, revision }'] })
+  }
+  return { id, revision }
+}
+
+function sessionIdOf(payload: unknown): string {
+  const value = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>).sessionId : undefined
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new RpcFailure('bad-request', 'sessionId is required', { issues: ['sessionId is required'] })
+  }
+  return value
+}
+
+function optionalString(payload: unknown, key: string): string | undefined {
+  const value = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>)[key] : undefined
+  return value === undefined ? undefined : String(value)
+}
+
+function optionalNumber(payload: unknown, key: string): number | undefined {
+  const value = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>)[key] : undefined
+  return typeof value === 'number' ? value : undefined
+}
+
+function optionalStringArray(payload: unknown, key: string): string[] | undefined {
+  const value = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>)[key] : undefined
+  if (!Array.isArray(value)) return undefined
+  return value.map((entry) => String(entry))
+}
+
+function optionalItems(payload: unknown, key: string): unknown[] | undefined {
+  const value = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>)[key] : undefined
+  return Array.isArray(value) ? value : undefined
+}
+
+export function registerAgentExtrasMethods(deps: AgentExtrasDeps): void {
+  const { goals, plans, tasks } = deps
+
+  registerMethods({
+    // ---------------------------------------------------------- goal（读面）
+    // 写接口在 methods.ts（goal.create/edit/pause/resume/complete/clear）。
+    // 这里补读面：客户端重连后从投影拿不到历史，得有一次主动读。
+    'goal.current': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return { projection: goals.projection(sessionId) }
+    },
+    'goal.history': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return { events: goals.events(sessionId) }
+    },
+    'goal.block': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      const record = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>) : {}
+      return goals.block(sessionId, refOf(record.ref), record.reason)
+    },
+
+    // ---------------------------------------------------------- plan
+    'plan.start': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      const title = optionalString(payload, 'title') ?? ''
+      return plans.start(
+        sessionId,
+        title,
+        optionalString(payload, 'summary') ?? '',
+        (optionalItems(payload, 'items') ?? []) as Array<{ content: string; status?: PlanItemStatus; dependsOn?: string[]; note?: string }>,
+      )
+    },
+    'plan.get': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      const proposalId = optionalString(payload, 'proposalId') ?? ''
+      return { proposal: plans.get(sessionId, proposalId) }
+    },
+    'plan.current': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return { projection: plans.projection(sessionId) }
+    },
+    'plan.history': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return { events: plans.events(sessionId) }
+    },
+    'plan.addItem': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      const proposalId = optionalString(payload, 'proposalId') ?? ''
+      const raw = (typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>).item : undefined) ?? {}
+      return plans.addItem(sessionId, proposalId, {
+        content: String((raw as Record<string, unknown>).content ?? ''),
+        ...(typeof (raw as Record<string, unknown>).status === 'string' ? { status: (raw as Record<string, unknown>).status as PlanItemStatus } : {}),
+        ...(Array.isArray((raw as Record<string, unknown>).dependsOn) ? { dependsOn: ((raw as Record<string, unknown>).dependsOn as unknown[]).map((entry) => String(entry)) } : {}),
+        ...(typeof (raw as Record<string, unknown>).note === 'string' ? { note: String((raw as Record<string, unknown>).note) } : {}),
+      })
+    },
+    'plan.updateItem': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      const proposalId = optionalString(payload, 'proposalId') ?? ''
+      const itemId = optionalString(payload, 'itemId') ?? ''
+      const content = optionalString(payload, 'content')
+      const status = optionalString(payload, 'status')
+      const dependsOn = optionalStringArray(payload, 'dependsOn')
+      const note = optionalString(payload, 'note')
+      return plans.updateItem(sessionId, proposalId, itemId, {
+        ...(content === undefined ? {} : { content }),
+        ...(status === undefined ? {} : { status: status as PlanItemStatus }),
+        ...(dependsOn === undefined ? {} : { dependsOn }),
+        ...(note === undefined ? {} : { note }),
+      })
+    },
+    'plan.removeItem': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return plans.removeItem(sessionId, optionalString(payload, 'proposalId') ?? '', optionalString(payload, 'itemId') ?? '')
+    },
+    'plan.replaceItems': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      const proposalId = optionalString(payload, 'proposalId') ?? ''
+      return plans.replaceItems(
+        sessionId,
+        proposalId,
+        (optionalItems(payload, 'items') ?? []) as Array<{ content: string; status?: PlanItemStatus; dependsOn?: string[]; note?: string }>,
+      )
+    },
+    'plan.approve': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return plans.approve(sessionId, optionalString(payload, 'proposalId') ?? '', optionalString(payload, 'reason') ?? '')
+    },
+    'plan.reject': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return plans.reject(sessionId, optionalString(payload, 'proposalId') ?? '', optionalString(payload, 'reason') ?? '')
+    },
+    'plan.cancel': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return plans.cancel(sessionId, optionalString(payload, 'proposalId') ?? '', optionalString(payload, 'reason') ?? '')
+    },
+
+    // ---------------------------------------------------------- 工具审批
+    'approval.request': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      const approval = plans.requestApproval({
+        sessionId,
+        toolName: optionalString(payload, 'toolName') ?? '',
+        ...(optionalString(payload, 'callId') === undefined ? {} : { callId: optionalString(payload, 'callId') }),
+        ...(optionalString(payload, 'reason') === undefined ? {} : { reason: optionalString(payload, 'reason') }),
+      })
+      return { approval }
+    },
+    'approval.pending': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return { approvals: plans.pendingApprovals(sessionId) }
+    },
+    'approval.cancel': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return plans.cancelApproval(sessionId, optionalString(payload, 'approvalId') ?? '')
+    },
+
+    // ---------------------------------------------------------- task
+    'task.list': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return { tasks: tasks.projection(sessionId) }
+    },
+    'task.history': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return { events: tasks.events(sessionId) }
+    },
+    'task.create': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return tasks.create(sessionId, optionalString(payload, 'content') ?? '', {
+        ...(optionalString(payload, 'status') === undefined ? {} : { status: optionalString(payload, 'status') as TaskStatus }),
+        ...(optionalStringArray(payload, 'dependsOn') === undefined ? {} : { dependsOn: optionalStringArray(payload, 'dependsOn') }),
+        ...(optionalString(payload, 'note') === undefined ? {} : { note: optionalString(payload, 'note') }),
+      })
+    },
+    'task.update': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return tasks.update(sessionId, optionalString(payload, 'taskId') ?? '', {
+        ...(optionalString(payload, 'content') === undefined ? {} : { content: optionalString(payload, 'content') }),
+        ...(optionalString(payload, 'status') === undefined ? {} : { status: optionalString(payload, 'status') as TaskStatus }),
+        ...(optionalStringArray(payload, 'dependsOn') === undefined ? {} : { dependsOn: optionalStringArray(payload, 'dependsOn') }),
+        ...(optionalString(payload, 'note') === undefined ? {} : { note: optionalString(payload, 'note') }),
+      })
+    },
+    'task.setStatus': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      const status = optionalString(payload, 'status')
+      if (status === undefined) {
+        throw new RpcFailure('bad-request', 'status is required', { issues: ['status is required'] })
+      }
+      return tasks.setStatus(sessionId, optionalString(payload, 'taskId') ?? '', status as TaskStatus)
+    },
+    'task.remove': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return tasks.remove(sessionId, optionalString(payload, 'taskId') ?? '')
+    },
+    'task.replace': async (payload) => {
+      const sessionId = sessionIdOf(payload)
+      return tasks.replace(
+        sessionId,
+        (optionalItems(payload, 'tasks') ?? []) as Array<{ id?: string; content: string; status?: TaskStatus; dependsOn?: string[]; note?: string }>,
+      )
+    },
+  })
+}
+
+// 类型再导出：调用方（verify 脚本与 index.ts）用同一份类型描述。
+export type { PlanItem, PlanProposal, PlanItemStatus, PlanStatus, TaskItem, TaskStatus }

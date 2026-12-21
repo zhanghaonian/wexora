@@ -1,0 +1,73 @@
+/**
+ * subagent 域 RPC 方法装配。
+ *
+ * 形状对齐客户端的 UNARY_VALUE_SCHEMAS（client bundle）：
+ *   subagent.list     → { entries, parentAvailable }
+ *   subagent.history  → { events, hasMore }
+ *   subagent.prompt   → { messageId }
+ *   subagent.interrupt→ { accepted: true }
+ * 错误码只用 rpcErrorSchema 里已有的 subagent-* 分支，不发明新 code。
+ *
+ * 接线方式（由调用方在 methods.ts 里调用，本文件不自行注册到全局）：
+ *   registerSubagentMethods({ sessions })
+ */
+import type { SessionService } from '../services/sessions.js'
+import { SubagentService, type SubagentMode } from '../services/subagents.js'
+import { registerMethods } from '../rpc/router.js'
+import { RpcFailure } from '../rpc/protocol.js'
+
+export interface SubagentMethodDeps {
+  sessions: SessionService
+}
+
+function requireMode(value: unknown, allowed: SubagentMode[]): SubagentMode {
+  if (typeof value !== 'string' || !allowed.includes(value as SubagentMode)) {
+    throw new RpcFailure('bad-request', `mode must be one of ${allowed.map((mode) => `"${mode}"`).join(' / ')}`, {
+      issues: [`mode must be one of ${allowed.join(', ')}`],
+    })
+  }
+  return value as SubagentMode
+}
+
+export function registerSubagentMethods(deps: SubagentMethodDeps): SubagentService {
+  const service = new SubagentService(deps.sessions)
+
+  registerMethods({
+    'subagent.list': async (payload) => {
+      const parentSessionId = String(payload?.parentSessionId ?? '')
+      return service.list(parentSessionId)
+    },
+
+    'subagent.history': async (payload) => {
+      const parentSessionId = String(payload?.parentSessionId ?? '')
+      const childSessionId = String(payload?.childSessionId ?? '')
+      const mode = requireMode(payload?.mode, ['one-shot', 'continuable'])
+      return service.history(parentSessionId, childSessionId, mode, {
+        ...(typeof payload?.beforeSeq === 'number' ? { beforeSeq: payload.beforeSeq } : {}),
+        ...(typeof payload?.maxMessages === 'number' ? { maxMessages: payload.maxMessages } : {}),
+      })
+    },
+
+    'subagent.prompt': async (payload) => {
+      const parentSessionId = String(payload?.parentSessionId ?? '')
+      const childSessionId = String(payload?.childSessionId ?? '')
+      const mode = requireMode(payload?.mode, ['continuable'])
+      return service.prompt(
+        parentSessionId,
+        childSessionId,
+        mode,
+        Array.isArray(payload?.content) ? payload.content : [],
+        typeof payload?.clientTimeZone === 'string' ? payload.clientTimeZone : undefined,
+      )
+    },
+
+    'subagent.interrupt': async (payload) => {
+      const parentSessionId = String(payload?.parentSessionId ?? '')
+      const childSessionId = String(payload?.childSessionId ?? '')
+      requireMode(payload?.mode, ['continuable'])
+      return service.interrupt(parentSessionId, childSessionId)
+    },
+  })
+
+  return service
+}

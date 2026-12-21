@@ -1,0 +1,56 @@
+/**
+ * 顶部应用栏样式。
+ *
+ * 全部走 `--wx-*` token：色值桥接框架的 `--dsw-*` 动态主题变量，所以亮 / 暗 /
+ * 跟随系统由框架的 ThemePresenter 统一驱动，顶部栏不再自成一派。
+ * 与框架侧栏同为「窗口 chrome」，底色取 `--wx-sidebar-fill`（侧栏填充），
+ * 边框取 `--wx-border-l1`（与侧栏右缘一致）。
+ *
+ * 高度 `--wx-topbar-h` = 40，与 shell 的 titleBarOverlay.height /
+ * brand.TITLE_BAR_HEIGHT 保持一致。右侧留白避开 Windows 原生 caption 按钮。
+ */
+
+.wx-topbar {
+  box-sizing: border-box;
+  height: var(--wx-topbar-h);
+  display: flex;
+  align-items: center;
+  padding-left: var(--wx-space-5);
+  /* 右侧整段避开 Windows 原生最小化 / 最大化 / 关闭（与 titleBarOverlay 对齐）。 */
+  padding-right: var(--wx-topbar-caption-reserve, 138px);
+  gap: var(--wx-space-2);
+  background: var(--wx-sidebar-fill);
+  border-bottom: 1px solid var(--wx-border-l1);
+  user-select: none;
+  font-family: var(--wx-font-sans);
+}
+
+.wx-topbar__drag {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-3);
+  flex: 1;
+  min-width: 0;
+  -webkit-app-region: drag;
+}
+
+.wx-topbar__btn {
+  box-sizing: border-box;
+  height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--wx-radius-control);
+  background: transparent;
+  color: var(--wx-label-primary);
+  font-family: var(--wx-font-sans);
+  font-size: var(--wx-text-body);
+  line-height: 28px;
+  cursor: default;
+  -webkit-app-region: no-drag;
+}
+.wx-topbar__btn:hover {
+  background: var(--wx-interactive-bg-hover);
+}
+.wx-topbar__btn:active {
+  background: var(--wx-interactive-bg-active);
+}

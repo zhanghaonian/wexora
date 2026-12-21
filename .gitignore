@@ -1,0 +1,40 @@
+# 依赖
+node_modules/
+
+# 构建产物（根锚定：否则 `dist/` 会连 shell/dist 一起忽略，electron-builder 就打不进产物）
+/web/
+/dist/
+/server/dist/
+/shell/dist/
+*.tsbuildinfo
+
+# 壳的源码态旧产物（现在由 `npm run build:shell` 生成到 shell/dist）
+/shell/main.js
+/shell/preload.js
+/shell/assets/app.ico
+
+# 签名材料：含私钥，严禁入库；需要时本地自建 build/wexora-signing.pfx
+/build/
+/shell/launcher/wexora-launcher.exe
+/shell/launcher/*.pdb
+/package.json.bak-*
+
+# 截图类验证产物
+/shell/_*.png
+
+# 本地临时 / 探针 / 诊断目录
+/.tmp*
+/.build-*
+/.electest/
+/rustprobe_dir/
+/zx_dir/
+/rustprobe_top.txt
+/zx_top.txt
+/ns1234567.tmp
+/.exe-smoke.err
+# 诊断证据里只有 README 的结论值得留，产物（含整份 web 构建）不入库
+/src/client/_diag/*
+!/src/client/_diag/README.md
+
+*.log
+.DS_Store

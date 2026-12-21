@@ -1,0 +1,134 @@
+/**
+ * 「智能体」页（侧栏入口在「插件」上方）。
+ *
+ * 形态对齐桌面版的管理页：页标题 + 五个标签页（计划 / 任务 / 工具 /
+ * 工具权限 / 记忆），数据来自 Wexora 后端（`plan.*` / `task.*` / `tool.*` /
+ * `toolPermission.*` / `memory.*`，见 `host.ts`）。
+ *
+ * 视觉走 `--wx-*`（桥接框架的 `--dsw-*`），与「插件 / 插件市场 / MCP 与技能」
+ * 同一条流：卡片圆角 12、标题 15/22、说明 12.5/19、空态虚线框。
+ */
+
+import React from 'react'
+import { AGENT_NS } from './locales'
+import type { AgentKey } from './locales'
+import type { AgentHost } from './host'
+import { PlansTab } from './tabs/PlansTab'
+import { TasksTab } from './tabs/TasksTab'
+import { ToolsTab } from './tabs/ToolsTab'
+import { PermissionsTab } from './tabs/PermissionsTab'
+import { ApprovalsTab } from './tabs/ApprovalsTab'
+import { AuditTab } from './tabs/AuditTab'
+import { BackupTab } from './tabs/BackupTab'
+import { GoalTab } from './tabs/GoalTab'
+import { SubagentsTab } from './tabs/SubagentsTab'
+import { MemoryTab } from './tabs/MemoryTab'
+import {
+  AGENT_CSS,
+  AgentIcon,
+  Hint,
+  translateFactory,
+  type ProjectionFaceResolver,
+  type Translate,
+} from './tabs/shared'
+
+export interface AgentSectionInjected {
+  t: Translate
+  /** 当前 active locale（`zh` / `en`）。 */
+  getLocale: () => string
+  host: AgentHost
+  /** 当前会话 id（计划 / 任务 / 目标 / 会话态记忆要用）。 */
+  currentSessionId: () => string | undefined
+  subscribeSessions: (listener: () => void) => () => void
+  /** 当前工作区 id（工作区作用域记忆要用）。 */
+  currentWorkspaceId: () => string | undefined
+  /** 订阅框架会话投影（计划 / 任务 / 目标实时刷新）。 */
+  projectionFace: ProjectionFaceResolver
+}
+
+export interface AgentSectionProps extends Partial<AgentSectionInjected> {}
+
+type TabId = 'plans' | 'tasks' | 'goals' | 'subagents' | 'tools' | 'permissions' | 'approvals' | 'audit' | 'backup' | 'memory'
+
+const TABS: Array<{ id: TabId; key: AgentKey }> = [
+  { id: 'plans', key: 'tabPlans' },
+  { id: 'tasks', key: 'tabTasks' },
+  { id: 'goals', key: 'tabGoals' },
+  { id: 'subagents', key: 'tabSubagents' },
+  { id: 'tools', key: 'tabTools' },
+  { id: 'permissions', key: 'tabPermissions' },
+  { id: 'approvals', key: 'tabApprovals' },
+  { id: 'audit', key: 'tabAudit' },
+  { id: 'backup', key: 'tabBackup' },
+  { id: 'memory', key: 'tabMemory' },
+]
+
+const noopSubscribe = (): (() => void) => () => {}
+
+export function AgentSection(props: AgentSectionProps): React.ReactNode {
+  const locale = props.getLocale?.() ?? 'zh'
+  const t = props.t ?? translateFactory(locale)
+  const host = props.host
+  const subscribe = props.subscribeSessions ?? noopSubscribe
+  const getSessionId = props.currentSessionId ?? ((): string | undefined => undefined)
+  const getWorkspaceId = props.currentWorkspaceId ?? ((): string | undefined => undefined)
+  const projectionFace = props.projectionFace
+  const sessionId = React.useSyncExternalStore(subscribe, getSessionId, getSessionId)
+  const workspaceId = React.useSyncExternalStore(subscribe, getWorkspaceId, getWorkspaceId)
+  const [tab, setTab] = React.useState<TabId>('plans')
+
+  return (
+    <div className="wx-agent-page">
+      <style>{AGENT_CSS}</style>
+      <div className="wx-agent-title-row">
+        <span className="wx-agent-title-icon"><AgentIcon size={18} /></span>
+        <div>
+          <h1 className="wx-agent-title">{t('title')}</h1>
+          <p className="wx-agent-subtitle">{t('subtitle')}</p>
+        </div>
+      </div>
+
+      <div className="wx-agent-tabs">
+        {TABS.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className="wx-agent-tab"
+            data-active={tab === item.id}
+            onClick={() => setTab(item.id)}
+          >
+            {t(item.key)}
+          </button>
+        ))}
+      </div>
+
+      {host === undefined ? (
+        <section className="wx-agent-section">
+          <Hint text={t('unavailable')} />
+        </section>
+      ) : tab === 'plans' ? (
+        <PlansTab host={host} t={t} sessionId={sessionId} projectionFace={projectionFace} />
+      ) : tab === 'tasks' ? (
+        <TasksTab host={host} t={t} sessionId={sessionId} projectionFace={projectionFace} />
+      ) : tab === 'goals' ? (
+        <GoalTab host={host} t={t} sessionId={sessionId} projectionFace={projectionFace} />
+      ) : tab === 'subagents' ? (
+        <SubagentsTab host={host} t={t} sessionId={sessionId} />
+      ) : tab === 'tools' ? (
+        <ToolsTab host={host} t={t} />
+      ) : tab === 'permissions' ? (
+        <PermissionsTab host={host} t={t} />
+      ) : tab === 'approvals' ? (
+        <ApprovalsTab host={host} t={t} sessionId={sessionId} />
+      ) : tab === 'audit' ? (
+        <AuditTab host={host} t={t} />
+      ) : tab === 'backup' ? (
+        <BackupTab host={host} t={t} />
+      ) : (
+        <MemoryTab host={host} t={t} sessionId={sessionId} workspaceId={workspaceId} />
+      )}
+    </div>
+  )
+}
+
+export { AGENT_NS }

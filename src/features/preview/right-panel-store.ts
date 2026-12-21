@@ -1,0 +1,215 @@
+﻿/**
+ * 右侧面板状态（对齐 0.2.3 的 `sidebar-right`）。
+ *
+ * 面板采用「标签页」模型：
+ *   - `guide`（开始）：指南页，列出工作区文件 / 新建终端 / 浏览器 / 更多工具；
+ *   - `files`（工作区文件）：会话工作区文件列表，点击 → 预览；
+ *   - `preview`（预览）：文档预览（复用 `FilePreview`）。
+ *
+ * 状态挂在 window 上、全局唯一（与 `preview/store` 同策略，避免动态 import 拆包后
+ * 多实例）。文件链接 / 产出文件经 `workspaces.openPath` 的补丁打开预览标签页。
+ *
+ * `fullscreen` 也在这里（而不是 RightPanel 的局部 state）：会话头右上角的
+ * 「面板控制组」（见 chat/chrome-components.tsx）要能切换全屏，必须与面板共享
+ * 同一份状态。
+ */
+
+export type RightTabKind = 'guide' | 'files' | 'preview'
+
+export interface RightTab {
+  id: string
+  kind: RightTabKind
+  /** 标签标题。 */
+  title: string
+  /** 预览标签：文件路径。 */
+  path?: string
+  /** 预览标签：会话 id（解析相对路径）。 */
+  sessionId?: string
+}
+
+type Listener = () => void
+
+interface RightPanelState {
+  open: boolean
+  /** 全屏（铺满对话区）；由会话头 / 面板头的全屏按钮切换。 */
+  fullscreen: boolean
+  tabs: RightTab[]
+  activeId: string | null
+  listeners: Set<Listener>
+}
+
+const globalRef = window as unknown as { __wexoraRightPanelState?: RightPanelState }
+
+function ensureState(): RightPanelState {
+  if (globalRef.__wexoraRightPanelState === undefined) {
+    globalRef.__wexoraRightPanelState = {
+      open: false,
+      fullscreen: false,
+      tabs: [],
+      activeId: null,
+      listeners: new Set<Listener>(),
+    }
+  }
+  return globalRef.__wexoraRightPanelState
+}
+
+interface Snapshot {
+  open: boolean
+  fullscreen: boolean
+  tabs: RightTab[]
+  activeId: string | null
+}
+
+let snapshot: Snapshot = { open: false, fullscreen: false, tabs: [], activeId: null }
+
+function emit(): void {
+  const state = ensureState()
+  // 缓存快照：useSyncExternalStore 要求 getSnapshot 返回稳定引用，否则无限重渲染。
+  snapshot = {
+    open: state.open,
+    fullscreen: state.fullscreen,
+    tabs: state.tabs,
+    activeId: state.activeId,
+  }
+  for (const listener of [...state.listeners]) listener()
+}
+
+export function getRightPanel(): Snapshot {
+  return snapshot
+}
+
+export function subscribeRightPanel(listener: Listener): () => void {
+  const state = ensureState()
+  state.listeners.add(listener)
+  return () => {
+    state.listeners.delete(listener)
+  }
+}
+
+export function openRightPanel(): void {
+  const state = ensureState()
+  if (state.open) return
+  state.open = true
+  ensureGuideTab()
+  emit()
+}
+
+export function closeRightPanel(): void {
+  const state = ensureState()
+  if (!state.open) return
+  state.open = false
+  emit()
+}
+
+export function toggleRightPanel(): void {
+  if (ensureState().open) closeRightPanel()
+  else openRightPanel()
+}
+
+/** 设置全屏（铺满对话区）。 */
+export function setFullscreen(value: boolean): void {
+  const state = ensureState()
+  if (state.fullscreen === value) return
+  state.fullscreen = value
+  emit()
+}
+
+/** 切换全屏。 */
+export function toggleFullscreen(): void {
+  setFullscreen(!ensureState().fullscreen)
+}
+
+function ensureGuideTab(): void {
+  const state = ensureState()
+  const guide = state.tabs.find((tab) => tab.kind === 'guide')
+  if (guide === undefined) {
+    state.tabs.unshift({ id: 'guide', kind: 'guide', title: '开始' })
+    state.activeId = 'guide'
+  } else {
+    state.activeId = guide.id
+  }
+}
+
+function activate(tab: RightTab): void {
+  const state = ensureState()
+  state.activeId = tab.id
+  state.open = true
+  emit()
+}
+
+/** 打开「工作区文件」页。 */
+export function openFilesTab(sessionId?: string): void {
+  const state = ensureState()
+  const existing = state.tabs.find((tab) => tab.kind === 'files')
+  if (existing !== undefined) {
+    activate(existing)
+    return
+  }
+  const tab: RightTab = { id: 'files', kind: 'files', title: '工作区文件', sessionId }
+  state.tabs.push(tab)
+  activate(tab)
+}
+
+/** 打开一个文件预览标签页（已存在同路径则复用并前置）。 */
+export function openPreviewTab(path: string, sessionId?: string, title?: string): void {
+  const state = ensureState()
+  const existing = state.tabs.find((tab) => tab.kind === 'preview' && tab.path === path)
+  if (existing !== undefined) {
+    activate(existing)
+    return
+  }
+  const tab: RightTab = {
+    id: `preview:${path}`,
+    kind: 'preview',
+    title: title ?? baseName(path),
+    path,
+    sessionId,
+  }
+  state.tabs.push(tab)
+  activate(tab)
+}
+
+export function closeTab(id: string): void {
+  const state = ensureState()
+  const index = state.tabs.findIndex((tab) => tab.id === id)
+  if (index < 0) return
+  state.tabs.splice(index, 1)
+  if (state.activeId === id) {
+    const next = state.tabs[index] ?? state.tabs[index - 1] ?? state.tabs[0]
+    state.activeId = next?.id ?? null
+  }
+  emit()
+}
+
+export function setActiveTab(id: string): void {
+  const state = ensureState()
+  if (state.tabs.some((tab) => tab.id === id)) {
+    state.activeId = id
+    emit()
+  }
+}
+
+/** 当前激活标签。 */
+export function getActiveTab(): RightTab | null {
+  const state = ensureState()
+  return state.tabs.find((tab) => tab.id === state.activeId) ?? null
+}
+
+function baseName(path: string): string {
+  const parts = path.split(/[/\\]/)
+  return parts[parts.length - 1] || path
+}
+
+/** 供注入脚本 / 顶部菜单使用。 */
+;(window as unknown as { __wexoraRightPanel?: unknown }).__wexoraRightPanel = {
+  open: openRightPanel,
+  close: closeRightPanel,
+  toggle: toggleRightPanel,
+  setFullscreen,
+  toggleFullscreen,
+  openFiles: openFilesTab,
+  openPreview: openPreviewTab,
+  // 供会话头入口反映开合态（`chrome-components.tsx` 的 HeaderUtilities）。
+  getSnapshot: getRightPanel,
+  subscribe: subscribeRightPanel,
+}

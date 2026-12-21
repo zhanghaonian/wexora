@@ -1,0 +1,19 @@
+{
+  "name": "wexora-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Wexora 本地后端：RPC 服务（settings / credentials / llm / session / workspace …）",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "dev": "tsc -p tsconfig.json --watch",
+    "verify": "node scripts/verify.mjs",
+    "test:loop": "node scripts/test-loop.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "5.6.3"
+  }
+}

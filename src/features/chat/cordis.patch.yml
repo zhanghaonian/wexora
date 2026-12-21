@@ -1,0 +1,76 @@
+# Wexora 对话域浏览器名册（cordis patch 参考层）。
+#
+# 与 dsh-web-app/cordis.patch.yml 的 `dsh.client` 行同形：Host 的 client-modules
+# node half 扫描这些行，组成 window.__DSH_BOOT__ 图并下发 /plugins/<id>/client.js。
+# 当前 Wexora 没有宿主，浏览器一侧由 src/features/chat/roster.ts 直接装载；
+# 这份 patch 是给 Host 侧（或未来半宿主）对齐用的名册，不要单独喂给 cordis.yml。
+#
+# 顺序 = 包依赖拓扑；`immediately` 来自各包 dsh.client.immediately。
+- insert:
+    - id: chat-wexora-client-modules
+      name: "@deepseek-ai/dsh-client-modules"
+      # immediately: true
+    - id: chat-wexora-client-connection
+      name: "@deepseek-ai/dsh-client-connection"
+      # immediately: true
+    - id: chat-wexora-typert-registry
+      name: "@deepseek-ai/dsh-typert-registry"
+      # immediately: true
+    - id: chat-wexora-api-gateway
+      name: "@deepseek-ai/dsh-api-gateway"
+      # immediately: true
+    - id: chat-wexora-api-remotes
+      name: "@deepseek-ai/dsh-api-remotes"
+      # immediately: true
+    - id: chat-wexora-client-runtime
+      name: "@deepseek-ai/dsh-client-runtime"
+      # immediately: true
+    - id: chat-wexora-client-ui-settings
+      name: "@deepseek-ai/dsh-client-ui-settings"
+    - id: chat-wexora-client-locale
+      name: "@deepseek-ai/dsh-client-locale"
+      # immediately: true
+    - id: chat-wexora-client-ui-theme
+      name: "@deepseek-ai/dsh-client-ui-theme"
+      # immediately: true
+    - id: chat-wexora-client-ui-layout
+      name: "@deepseek-ai/dsh-client-ui-layout"
+    # dsh-web-app 浏览器名册里 ui-renderer 只有 id/name（无 inject），
+    # 且紧跟在 ui-layout 之后、其余 UI 插件之前。它的 cordis 服务依赖
+    # (slots/sessions) 由 bundle 自带，ctx.plugin() 会读取。
+    - id: chat-wexora-client-ui-renderer
+      name: "@deepseek-ai/dsh-client-ui-renderer"
+    - id: chat-wexora-client-ui-conversation
+      name: "@deepseek-ai/dsh-client-ui-conversation"
+    - id: chat-wexora-client-ui-tool
+      name: "@deepseek-ai/dsh-client-ui-tool"
+    - id: chat-wexora-client-ui-sidebar
+      name: "@deepseek-ai/dsh-client-ui-sidebar"
+    - id: chat-wexora-client-ui-workspace
+      name: "@deepseek-ai/dsh-client-ui-workspace"
+    - id: chat-wexora-client-ui-deliverables
+      name: "@deepseek-ai/dsh-client-ui-deliverables"
+    - id: chat-wexora-client-ui-plan
+      name: "@deepseek-ai/dsh-client-ui-plan"
+    - id: chat-wexora-client-ui-user-questions
+      name: "@deepseek-ai/dsh-client-ui-user-questions"
+    - id: chat-wexora-client-ui-jobs
+      name: "@deepseek-ai/dsh-client-ui-jobs"
+    - id: chat-wexora-client-ui-input-trigger
+      name: "@deepseek-ai/dsh-client-ui-input-trigger"
+    - id: chat-wexora-client-ui-subagent
+      name: "@deepseek-ai/dsh-client-ui-subagent"
+    - id: chat-wexora-client-ui-attachment
+      name: "@deepseek-ai/dsh-client-ui-attachment"
+    - id: chat-wexora-client-ui-message-feedback
+      name: "@deepseek-ai/dsh-client-ui-message-feedback"
+    - id: chat-wexora-client-ui-commands
+      name: "@deepseek-ai/dsh-client-ui-commands"
+    - id: chat-wexora-client-ui-model-selection
+      name: "@deepseek-ai/dsh-client-ui-model-selection"
+    - id: chat-wexora-client-ui-permission-presets
+      name: "@deepseek-ai/dsh-client-ui-permission-presets"
+    - id: chat-wexora-client-ui-reference
+      name: "@deepseek-ai/dsh-client-ui-reference"
+    - id: chat-wexora-client-ui-skill
+      name: "@deepseek-ai/dsh-client-ui-skill"

@@ -1,0 +1,471 @@
+﻿/**
+ * 对话页本地样式覆写（Wexora 壳专用）。
+ *
+ * 命中方式与 `shell/src/brand.ts` 的 brand CSS 一致：框架的 CSS Module 类名形如
+ * `<hash>_<语义键>`，哈希随构建变化，但语义键稳定，所以用 `[class*="语义键"]`
+ * 或框架组件自带的数据属性（`[data-phase]` / `[data-composer-card]`）命中。
+ *
+ * 注入位置：请在 `ChatDomain.tsx` 顶部 `import './wexora-tune.css'`（或在本文件
+ * 已 import 的 `boot.ts` / `brand.tsx` 里 import，效果相同）。
+ *
+ * 优先级：框架的 CSS Module 规则在运行时注入的 `style[data-plugin-css]` 里，
+ * 出现顺序不确定，所以每条规则都带 `!important`，与 brand CSS 同策略。
+ */
+
+/* ------------------------------------------------------------------ *
+ * 1. 内容列 / 输入卡宽度
+ *
+ * 0.1.1-rc.2 在 ConversationRoot 根节点写死：
+ *   --dsh-chat-content-width: 748px
+ *   --dsh-composer-card-max-width: calc(var(--dsh-chat-content-width) + 32px)
+ * 实测目标版（1.png，1x，侧栏 280px）：消息列右缘 ≈1188、输入卡左右边框
+ * 348 / 1205 → 卡宽 ≈858px，反推 --dsh-chat-content-width ≈826px。
+ * 本机 0.1.1-rc.2 实测卡宽 779px（=748+32），比目标版窄约 78px（~9%）。
+ * 这里把基础变量抬到 820px（取 1.png 卡宽/消息列两次测量的中间值），
+ * 输入卡、消息列、表格等共用同一变量，会一起对齐。
+ * 想还原成目标版实测值可改成 826px。
+ * ------------------------------------------------------------------ */
+[data-phase] {
+  --dsh-chat-content-width: 820px !important;
+}
+
+/* ------------------------------------------------------------------ *
+ * 2. 发送 / 停止按钮尺寸
+ *
+ * 0.1.1-rc.2 `.primary` 是 34x34；目标版实测 32x32（1.png 蓝色圆钮
+ * 外接框 1165–1196 = 32px）。改成 32 对齐。
+ * 选择器限定在输入卡内（`[data-composer-card]`），避免碰到其它含
+ * “primary” 的类名。
+ * ------------------------------------------------------------------ */
+[data-composer-card] button[class~='uV2eYG_primary'],
+[data-composer-card] [class*='_primary'] {
+  width: 32px !important;
+  height: 32px !important;
+}
+
+/* ------------------------------------------------------------------ *
+ * 3. 思考行移到回复上方（对齐 0.2.3 的过程行位置）
+ *
+ * 0.1.1-rc.2 的 AssistantMarkdown 把 reasoning 块按 content 原顺序渲染在
+ * 同一条助手消息的 flex 正文里（`.body` 是 flex column）。实测 LongCat 的
+ * content 多为 `text,reasoning` / `text,reasoning,tool-call`，于是 Think 行
+ * 落在回复下方。0.2.3 把推理放进回复上方的过程组。
+ *
+ * 现在推理块由过程组（见第 5 节）承载，不再由 AssistantMarkdown 直接渲染，
+ * 所以这条 order 规则在过程组启用后不再命中；保留它是为了让「无组可归」的
+ * 极少数助手内容（无推理 / 无工具）仍把推理排在文本之前。
+ * ------------------------------------------------------------------ */
+[data-variant='think'] {
+  order: -1;
+}
+
+/* ------------------------------------------------------------------ *
+ * 4. 会话头
+ *
+ * 4a. blank / 新会话：0.1.1 用 `headerHidden` 把整个 header 设成
+ *     display:none，于是 Hero 比 0.2.3 高 40px，也没有 leading / corner。
+ *     这里把这一行保留成 40px（10px 上留白 + 30px 标题行在 0.2.3 的等价
+ *     高度），左侧放品牌占位；标题 / tabs 仍按 0.1.1 的规则隐藏。
+ *     该类名形如 `<hash>_headerHidden`，语义键稳定，与 brand CSS 同策略。
+ * ------------------------------------------------------------------ */
+[class*='headerHidden'] {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  height: 40px !important;
+  padding: 0 20px !important;
+  background: var(--dsw-alias-bg-base, var(--wx-bg-base)) !important;
+  border-bottom: 1px solid var(--dsw-alias-border-l2) !important;
+}
+
+[class*='headerHidden']::before {
+  content: '' !important;
+  flex: none !important;
+  width: 18px !important;
+  height: 18px !important;
+  border-radius: 4px !important;
+  background: url('/static/logo.png') center / contain no-repeat !important;
+  opacity: 0.85 !important;
+}
+
+/* 基类 `.header:after` 是头部的那条分隔线；blank 行改用真正的 border-bottom，
+   `::after` 腾出来放产品名（静态占位，保持 40px 行的信息量）。 */
+[class*='headerHidden']::after {
+  content: '问境' !important;
+  position: static !important;
+  z-index: auto !important;
+  height: auto !important;
+  bottom: auto !important;
+  left: auto !important;
+  right: auto !important;
+  background: none !important;
+  pointer-events: auto !important;
+  color: var(--dsw-alias-label-tertiary) !important;
+  font-family: var(--wx-font-sans) !important;
+  font-size: 13px !important;
+  line-height: 1 !important;
+}
+
+
+/* 4b-1. 模式 chip 兜底（会话未记录 preset 时显示名册默认预设）。
+ * 形态对齐框架自带的 AgentPresetLabel。 */
+.wx-mode-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 180px;
+  height: 22px;
+  padding: 0 6px 0 2px;
+  border-radius: 6px;
+  background: var(--dsw-alias-fill-tsp-secondary);
+  color: var(--dsw-alias-label-secondary);
+  font-family: var(--wx-font-sans);
+  font-size: 12px;
+  line-height: 22px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wx-mode-chip svg {
+  flex: none;
+  opacity: 0.7;
+}
+/* 4b-2. 会话头右上角：右侧面板（「开始」）控制组。
+ *
+ * 对齐 0.2.3 `sidebar-right` 的 ExpandButton / PanelChrome：28x28 图标钮、
+ * 图标 15px、间距 2px、颜色 label-secondary、hover 走 interactive-bg-hover。
+ * 收起态只有一个展开钮（`.wx-hdr-panel`），展开态是三钮组（`.wx-hdr-panel-group`）。
+ */
+.wx-hdr-panel,
+.wx-hdr-panel__btn {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  color: var(--dsw-alias-label-secondary);
+  background: transparent;
+  border: none;
+  border-radius: var(--wx-radius-small);
+  cursor: pointer;
+}
+
+.wx-hdr-panel svg,
+.wx-hdr-panel__btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.wx-hdr-panel:hover,
+.wx-hdr-panel__btn:hover {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.wx-hdr-panel-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+/* 4c. Agent Bridge 占位视图。 */
+.wx-agent-bridge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 48px 16px;
+}
+
+.wx-agent-bridge__card {
+  max-width: 420px;
+  text-align: center;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.wx-agent-bridge__title {
+  margin-bottom: 6px;
+  color: var(--dsw-alias-label-secondary);
+  font-family: var(--wx-font-sans);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 22px;
+}
+
+.wx-agent-bridge__desc {
+  font-family: var(--wx-font-sans);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+/* ------------------------------------------------------------------ *
+ * 4d. 会话头标题渐隐截断（对齐 0.2.3 的 title-cluster fade mask）
+ *
+ * 0.2.3 的 titleCluster 用 `--title-cluster-fade:20px` + 负右 margin +
+ * mask-image 让标题在右缘渐隐，而不是 ellipsis。这里照同样手法命中 0.1.1
+ * 的 titleCluster（语义键稳定）。
+ * ------------------------------------------------------------------ */
+[class*='titleCluster'] {
+  --wx-title-fade: 20px !important;
+  min-width: 0 !important;
+  margin-right: calc(-1 * var(--wx-title-fade)) !important;
+  padding-right: var(--wx-title-fade) !important;
+  overflow: clip !important;
+  -webkit-mask-image: linear-gradient(
+    to left,
+    transparent calc(0.3 * var(--wx-title-fade)),
+    #000 var(--wx-title-fade)
+  ) !important;
+  mask-image: linear-gradient(
+    to left,
+    transparent calc(0.3 * var(--wx-title-fade)),
+    #000 var(--wx-title-fade)
+  ) !important;
+}
+
+/* ------------------------------------------------------------------ *
+ * 4e. 隐藏框架侧栏的插件宿主入口
+ *
+ * Wexora 用自研插件机制（pluginMarket + cordis + bundle 下发），不加载
+ * 框架的 Cordis 插件宿主面板。0.1.1 的 `sidebar.footer.action` 里只有
+ * ui-cordis 的「Cordis Plugin」badge（点开是宿主插件清单 / 审批面板）。
+ * 这里只隐藏 footerActions 里的 badge，不影响其它 footer action。
+ * ------------------------------------------------------------------ */
+[class*='footerActions'] [class*='badge'] {
+  display: none !important;
+}
+
+/* ------------------------------------------------------------------ *
+ * 5. 过程组（reasoning + tool-call）
+ *
+ * 0.1.1-rc.2 没有 0.2.3 的 Group Definition 引擎。这里用 node slot 遮蔽
+ * （assistant-step / tool-call）自绘组容器：组标题 + 推理行 + 工具行，
+ * 置于该轮助手回复上方；运行中展开，结束后可折叠。
+ *
+ * 组标题：图标 + chevron + 文案；运行中标题带 shimmer（与框架的
+ * TextShimmer 同形态，用 background-clip 实现）。
+ * ------------------------------------------------------------------ */
+.wx-process-group {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: 6px;
+}
+
+.wx-process-group__header {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 26px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+  font-family: var(--wx-font-sans);
+  font-size: 14px;
+  line-height: 24px;
+  text-align: left;
+}
+
+.wx-process-group__header:hover {
+  color: var(--dsw-alias-label-primary);
+}
+
+.wx-process-group__icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.wx-process-group__chevron {
+  display: inline-flex;
+  flex: none;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.wx-process-group__title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+/* 运行中：shimmer 扫光（对应 0.2.3 组标题的 shimmer）。 */
+.wx-process-group__title[data-running] {
+  background: linear-gradient(
+    90deg,
+    var(--dsw-static-deepseek-500) 0%,
+    var(--dsw-static-deepseek-500) 40%,
+    var(--dsw-static-deepseek-200) 50%,
+    var(--dsw-static-deepseek-500) 60%,
+    var(--dsw-static-deepseek-500) 100%
+  );
+  color: transparent;
+  background-clip: text;
+  -webkit-background-clip: text;
+  background-position: 100% 0;
+  background-size: 250% 100%;
+  animation: wx-process-group-shimmer 1.8s linear infinite;
+}
+
+@keyframes wx-process-group-shimmer {
+  to {
+    background-position: 0 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wx-process-group__title[data-running] {
+    animation: none;
+  }
+}
+
+.wx-process-group__body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  margin-left: 7px;
+  padding-left: 16px;
+  border-left: 1px solid var(--dsw-alias-border-l2);
+}
+
+/* 推理行（复刻 0.2.3 ReasoningRow 的极简形态）。 */
+.wx-group-reasoning__summary {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 14px;
+  line-height: 24px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wx-group-reasoning__body {
+  padding: 4px 0 4px 22px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 14px;
+  line-height: 24px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 组内工具行：去掉原始 flow item 之间的 16px 间隙，让它们读起来像一组。 */
+.wx-process-group__body > [data-slot] {
+  display: contents;
+}
+
+/* 框架侧栏底部「插件宿主侧没有加载 / 打开远程电脑」面板：Wexora 用自研插件机制
+   （pluginMarket + cordis + bundle 下发），没有框架的插件宿主，这条提示是噪音。 */
+[class*='footerActions'] {
+  display: none !important;
+}
+
+/* ------------------------------------------------------------------ *
+ * 6. 会话访问模式 chip（composer 三档菜单）
+ *
+ * 挂在 conversation.input.left（输入框底部工具行）。形态对齐 0.2.3 的
+ * PermissionSelect trigger：图标 + 文案 + chevron，portal 菜单由 primitives
+ * Menu 自身处理 Esc / 点外关闭。
+ * ------------------------------------------------------------------ */
+.wx-access-mode {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  min-width: 0;
+}
+
+.wx-access-mode__trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  max-width: 180px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 14px;
+  background: var(--dsw-alias-bg-module-platform, transparent);
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+  font-family: var(--wx-font-sans);
+  font-size: 13px;
+  line-height: 22px;
+}
+
+.wx-access-mode__trigger:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.wx-access-mode__trigger:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.wx-access-mode__icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.wx-access-mode__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wx-access-mode__chevron {
+  display: inline-flex;
+  flex: none;
+  color: var(--dsw-alias-label-caption);
+  transition: transform 0.12s;
+}
+
+.wx-access-mode__trigger[aria-expanded='true'] .wx-access-mode__chevron {
+  transform: rotate(180deg);
+}
+
+/* 窄输入框（<=460px）时只留图标，避免挤掉模型选择器。 */
+@container (width <= 460px) {
+  .wx-access-mode__label {
+    display: none;
+  }
+}
+
+
+/* 被过程组接管的空座位（工具/回复）：整个 flowItem 不参与布局，
+   否则 column 的 16px gap 会在组与正文之间累积出空白行。
+
+   注意 DOM 结构：框架的 renderSlot 会包一层
+   <div data-slot="conversation.chat.node" style="display:contents">，
+   空座位 span 是它的子节点，不是 flowItem 的直接子节点。
+   旧的 :has(> .wx-hidden-seat) 因此永远不命中，空白行就是从这里来的。 */
+[data-chat-flow-kind]:has(> [data-slot='conversation.chat.node'] > .wx-hidden-seat) {
+  display: none !important;
+}
+/* 兜底：某些框架版本可能少一层 data-slot 包装。 */
+[class*='flowItem']:has(> .wx-hidden-seat) {
+  display: none !important;
+}
+
+/* 助手正文（结论）排版对齐框架：收紧行高与段落间距 */
+[class*='AssistantMarkdown'] {
+  line-height: 1.55 !important;
+}
+[class*='AssistantMarkdown'] p {
+  margin: 0 0 6px !important;
+}
+[class*='AssistantMarkdown'] p:last-child {
+  margin-bottom: 0 !important;
+}

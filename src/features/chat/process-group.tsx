@@ -1,0 +1,664 @@
+/**
+ * Wexora「过程组」（reasoning + 工具调用）的 cordis 客户端插件。
+ *
+ * 背景：Wexora 装配的客户端是 0.1.1-rc.2，它的 chat 视图只有扁平的
+ * `conversation.chat.node` keyed 座位（无 0.2.3 的 Group Definition 引擎）。
+ * 0.2.3 会把**同一轮（turn）**的推理 + 工具调用收进一个可展开/折叠的过程组，
+ * 组标题带 shimmer，位于该轮回复上方。
+ *
+ * 分组键为什么是 turn 而不是 step：
+ *   node seat 的 key 里，`assistant-step` 的 id 是 `${turn}:${step}`，而
+ *   `tool-call` 的 id 是 callId（见 runtime `conversationContextKey`）。两者
+ *   唯一可靠的共同坐标是 `node.location` 的 turn/step（由事件 data.turn /
+ *   data.step 经 LocationIndex 解析）。若按 step 分组，同一轮多步工具调用会
+ *   拆成多个「已处理 N 项」组；且只有工具、没有可见 assistant-step 的步骤
+ *   会漏配而把工具行留在组外。按 turn 分组后：
+ *     - 一轮只有一个组（挂在该轮第一个可见 assistant-step 上）；
+ *     - 该轮所有 tool-call 行（无论 step）都收进组内；
+ *     - 没有可见 assistant-step 的轮次仍按原样渲染工具（兜底）。
+ *
+ * 实现路径（只用到框架自带的 slot 机制 + react）：
+ *   1. 用 `priority: -1` 的 keyed 登记**遮蔽** `assistant-step` 与 `tool-call`
+ *      两个 node 渲染器（slot 规则：同 cell 低 priority 先渲染，即胜出）。
+ *   2. 遮蔽条目在 `register` 时声明空 `children: {}`，登记后把 `tool.call.toolview`
+ *      补进条目的 `children`（运行期 `standardKit` 会据此给条目一个
+ *      `renderSlot` 绑定，授权它渲染 toolview 子 slot）。这样自绘组内工具行时
+ *      仍走官方 toolview keyed 分发，工具卡片 / 任务卡 / 问答卡全部保留。
+ *   3. `assistant-step` 座位渲染：若本节点是该轮第一个可见 assistant-step，
+ *      渲染组标题 + 该轮全部推理行 + 该轮全部工具行，下方仍是原始
+ *      AssistantNodeView（把 reasoning 块过滤后传入，避免推理重复）；同一轮的
+ *      其它 assistant-step 只渲染过滤后的回复。
+ *   4. `tool-call` 座位在「同 turn 存在可见 assistant-step」时返回 null，
+ *      否则回退渲染原始 ToolCallTree（例如只有工具、没有可见助手内容的轮次）。
+ *
+ * 折叠状态是模块级 mini store（按 session + turn），运行中默认展开，
+ * 结束后默认折叠，用户点击可覆盖。
+ */
+
+import React from 'react'
+import type { Context } from '@deepseek-ai/cordis'
+import * as P from '@deepseek-ai/dsh-client-ui-primitives'
+
+/** cordis 服务依赖（服务名，不是包名）。 */
+export const inject = ['slots', 'connection', 'locale', 'sessions'] as const
+
+/* ------------------------------------------------------------------ *
+ * 局部类型（框架内部 node / slot entry 的最小面）
+ * ------------------------------------------------------------------ */
+
+interface ChatNode {
+  key: string
+  kind: string
+  anchorSeq: number
+  location?: {
+    kind: string
+    turn?: { turn: number; status?: string }
+    step?: { step: number }
+  }
+  visibility?: string
+  data: any
+}
+
+type SlotEntry = {
+  component: React.ComponentType<any>
+  options: { key?: string; priority?: number; [key: string]: unknown }
+  children?: Record<string, unknown>
+  [key: string]: unknown
+}
+
+type SlotsService = {
+  entries(key: string): SlotEntry[]
+  register(options: Record<string, unknown>, component: React.ComponentType<any>): () => void
+  inject(key: string, callback: () => (() => void) | undefined): () => void
+  subscribe(key: string, listener: () => void): () => void
+}
+
+/**
+ * 遮蔽渲染器的「空输出」：必须返回一个真实元素，不能返回 null ——
+ * 框架的 `renderSlot` 在条目返回 null 时会回退到 fallback（JsonBox），
+ * 于是空座位仍渲染出占位块（表现为组与正文之间的空白行）。
+ */
+const HIDDEN: React.JSX.Element = <span aria-hidden="true" className="wx-hidden-seat" />
+
+/** node 渲染器的公共 owner + kit props（0.1.1 ChatNodeSeat 实际下发的子集）。 */
+interface NodeRendererProps {  node: ChatNode
+  sessionId?: string
+  useSession: (selector: (snapshot: any) => any, eq?: (a: any, b: any) => boolean) => any
+  useTurnData: (key: string) => any
+  t: (key: string, params?: Record<string, unknown>) => string
+  selectedCallId?: string
+  cwd?: string
+  openFile: (path: string) => Promise<unknown>
+  inspectCall: (callId: string) => void
+  renderMessageImages: (owner: any) => React.ReactNode
+  fileMentions: (owner: any) => any
+  renderSlot: (key: string, owner?: any, opts?: any) => React.ReactNode
+  /** 本插件注入的原始渲染器与 hook。 */
+  AssistantView?: React.ComponentType<any>
+  ToolCallTree?: React.ComponentType<any>
+  useHostDescription: (selector: (description: any) => any) => any
+}
+
+/* ------------------------------------------------------------------ *
+ * 折叠状态 store
+ * ------------------------------------------------------------------ */
+
+type Listener = () => void
+const collapseState = new Map<string, boolean>()
+const collapseListeners = new Set<Listener>()
+let collapseVersion = 0
+
+function subscribeCollapse(listener: Listener): () => void {
+  collapseListeners.add(listener)
+  return () => {
+    collapseListeners.delete(listener)
+  }
+}
+
+function collapseVersionSnapshot(): number {
+  return collapseVersion
+}
+
+function setCollapse(key: string, value: boolean): void {
+  if (collapseState.get(key) === value) return
+  collapseState.set(key, value)
+  collapseVersion += 1
+  for (const listener of [...collapseListeners]) listener()
+}
+
+function readCollapse(key: string): boolean | undefined {
+  return collapseState.get(key)
+}
+
+function useCollapse(key: string | null): boolean | undefined {
+  React.useSyncExternalStore(subscribeCollapse, collapseVersionSnapshot)
+  return key === null ? undefined : readCollapse(key)
+}
+
+/* ------------------------------------------------------------------ *
+ * hostDescription hook（ToolCallTree 需要；源来自 connection 服务）
+ * ------------------------------------------------------------------ */
+
+interface HostDescriptionSource {
+  subscribe: (listener: () => void) => () => void
+  getSnapshot: () => any
+}
+
+function makeHostDescriptionHook(
+  source: HostDescriptionSource | undefined,
+): (selector: (description: any) => any) => any {
+  return (selector: (description: any) => any): any => {
+    if (source === undefined) return undefined
+    return React.useSyncExternalStore(source.subscribe, () => selector(source.getSnapshot()))
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * 工具函数
+ * ------------------------------------------------------------------ */
+
+const EMPTY_ORDER: readonly string[] = []
+
+function readCoordinates(node: ChatNode): { turn?: number; step?: number } {
+  const location = node.location
+  if (location === undefined) return {}
+  if (location.kind === 'step') {
+    return { turn: location.turn?.turn, step: location.step?.step }
+  }
+  if (location.kind === 'turn') return { turn: location.turn?.turn }
+  return {}
+}
+
+function turnStatusOf(node: ChatNode): string | undefined {
+  const location = node.location
+  if (location === undefined) return undefined
+  if (location.kind === 'step' || location.kind === 'turn') return location.turn?.status
+  return undefined
+}
+
+function reasoningBlocks(blocks: unknown): { text: string }[] {
+  if (!Array.isArray(blocks)) return []
+  return blocks.filter(
+    (block: any) => block?.kind === 'reasoning' && typeof block?.text === 'string' && block.text.trim() !== '',
+  )
+}
+
+function firstLine(text: string): string {
+  // 模型输出的 reasoning 常以 "\n\n" 开头；直接取第一行会得到空摘要
+  // （截图里一排没有内容的「思考」行）。这里取第一个非空行。
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    if (trimmed !== '') return trimmed
+  }
+  return ''
+}
+
+function toolNameOf(node: ChatNode): string {
+  const root = node.data?.root
+  // 运行中的工具块把名字放在 root.name；已结束的工具结果节点（kind: "tool-result"）
+  // 把名字放在 root.call.name（见框架的 rootResult）。两者都要认，否则已结束会话
+  // 里的工具行永远匹配不到展示名映射。
+  return String(root?.name ?? root?.call?.name ?? '')
+}
+
+/**
+ * Wexora 内置工具名 → 0.2.3 的展示名。
+ *
+ * 框架的 TOOL_VARIANTS 只认识 bash / read / write / edit 等名字；Wexora 的
+ * run_command / read_file 会落到 others 变体，标题显示成「Tool call」，
+ * 与框架原生输出不一致。这里只改渲染用的 node 副本，不动会话数据。
+ */
+const DISPLAY_TOOL_NAMES: Record<string, string> = {
+  run_command: 'bash',
+  read_file: 'read',
+  write_file: 'write',
+  edit_file: 'edit',
+}
+
+function withDisplayToolName(node: ChatNode): ChatNode {
+  const root = node.data?.root
+  if (root === undefined) return node
+  const current = toolNameOf(node)
+  const display = DISPLAY_TOOL_NAMES[current]
+  if (display === undefined || current === display) return node
+  // 同时改写 root.name 与 root.call.name：运行中块读前者，已结束结果节点读后者。
+  const nextRoot =
+    root.call !== undefined && root.call !== null && typeof root.call === 'object'
+      ? { ...root, name: display, call: { ...root.call, name: display } }
+      : { ...root, name: display }
+  return { ...node, data: { ...node.data, root: nextRoot } }
+}
+
+/** 组标题图标：按工具名做最小映射，未知回退到思考图标。 */
+function GroupIcon({ name, running }: { name: string; running: boolean }): React.JSX.Element {
+  const lower = name.toLowerCase()
+  if (running && lower === '') return <P.IconThinkOutline14 size={14} />
+  if (lower.includes('read') || lower.includes('fetch') || lower.includes('browse')) {
+    return <P.IconBrowseOutline16 size={16} />
+  }
+  if (lower.includes('search') || lower.includes('grep')) return <P.IconSearchOutline16 size={16} />
+  if (lower.includes('edit') || lower.includes('write') || lower.includes('str')) {
+    return <P.IconEditOutline16 size={16} />
+  }
+  if (lower.includes('bash') || lower.includes('shell') || lower.includes('pwsh')) {
+    return <P.IconApiOutline14 size={14} />
+  }
+  if (lower.includes('web')) return <P.IconGlobeOutline14 size={14} />
+  if (lower.includes('agent') || lower.includes('subagent')) return <P.IconAgentPresetOutline16 size={16} />
+  if (lower.includes('question') || lower.includes('ask')) return <P.IconQuestionOutline14 size={14} />
+  if (lower.includes('todo') || lower.includes('task')) return <P.IconChecklistOutline14 size={14} />
+  return <P.IconThinkOutline14 size={14} />
+}
+
+/* ------------------------------------------------------------------ *
+ * 推理行（复刻 0.2.3 ReasoningRow 的极简形态）
+ * ------------------------------------------------------------------ */
+
+function GroupReasoning({ text, running }: { text: string; running: boolean }): React.JSX.Element {
+  const [expanded, setExpanded] = React.useState(false)
+  return (
+    <div className="wx-group-reasoning" data-state={running ? 'running' : 'ok'}>
+      <P.DisclosureRow
+        icon={<P.IconThinkOutline14 size={14} />}
+        title="思考"
+        open={expanded}
+        expandable
+        expandOnRowClick
+        onToggle={() => setExpanded((value) => !value)}
+        collapsedContent={
+          firstLine(text) === '' ? undefined : (
+            <span className="wx-group-reasoning__summary">{firstLine(text)}</span>
+          )
+        }
+      >
+        <div className="wx-group-reasoning__body">{text.trim()}</div>
+      </P.DisclosureRow>
+    </div>
+  )
+}
+
+function GroupToolRow(props: {
+  nodeKey: string
+  useSession: NodeRendererProps['useSession']
+  renderSlot: NodeRendererProps['renderSlot']
+  t: NodeRendererProps['t']
+  selectedCallId?: string
+  cwd?: string
+  openFile: NodeRendererProps['openFile']
+  inspectCall: NodeRendererProps['inspectCall']
+  ToolCallTree?: React.ComponentType<any>
+  useHostDescription: NodeRendererProps['useHostDescription']
+}): React.JSX.Element | null {
+  const { nodeKey, useSession, ToolCallTree } = props
+  // 与 ChatNodeSeat 一样按 key 订阅单个 node：工具结果流式更新时本行自行重渲染。
+  const node = useSession((snapshot: any): ChatNode | undefined => snapshot.chat.nodes?.get(nodeKey))
+  const displayNode = React.useMemo(
+    () => (node === undefined ? undefined : withDisplayToolName(node)),
+    [node],
+  )
+  const Tree = ToolCallTree
+  if (displayNode === undefined || Tree === undefined) return HIDDEN
+  return (
+    <Tree
+      node={displayNode}
+      renderSlot={props.renderSlot}
+      t={props.t}
+      selectedCallId={props.selectedCallId}
+      cwd={props.cwd}
+      openFile={props.openFile}
+      inspectCall={props.inspectCall}
+      useHostDescription={props.useHostDescription}
+    />
+  )
+}
+
+/* ------------------------------------------------------------------ *
+ * 组条目：按 order（已按 anchorSeq 升序）收集同一轮的推理 / 工具
+ * ------------------------------------------------------------------ */
+
+type TurnItem =
+  | { kind: 'reasoning'; text: string; anchorSeq: number; nodeKey: string; blockIndex: number }
+  | { kind: 'tool'; key: string; name: string; anchorSeq: number }
+
+function collectTurnItems(
+  order: readonly string[],
+  nodeStore: any,
+  turn: number,
+): TurnItem[] {
+  if (typeof nodeStore?.get !== 'function') return []
+  const items: TurnItem[] = []
+  for (const key of order) {
+    const candidate = nodeStore.get(key) as ChatNode | undefined
+    if (candidate === undefined) continue
+    if (readCoordinates(candidate).turn !== turn) continue
+    if (candidate.kind === 'assistant-step') {
+      const blocks = reasoningBlocks(candidate.data?.blocks)
+      for (let index = 0; index < blocks.length; index += 1) {
+        items.push({
+          kind: 'reasoning',
+          text: blocks[index].text,
+          anchorSeq: candidate.anchorSeq,
+          nodeKey: candidate.key,
+          blockIndex: index,
+        })
+      }
+    } else if (candidate.kind === 'tool-call') {
+      items.push({
+        kind: 'tool',
+        key: candidate.key,
+        name: toolNameOf(candidate),
+        anchorSeq: candidate.anchorSeq,
+      })
+    }
+  }
+  return items
+}
+
+/** 该轮是否存在可见的 assistant-step（即过程组的挂载点）。 */
+function turnHasAssistant(order: readonly string[], nodeStore: any, turn: number | undefined): boolean {
+  if (turn === undefined || typeof nodeStore?.get !== 'function') return false
+  for (const key of order) {
+    const candidate = nodeStore.get(key) as ChatNode | undefined
+    if (candidate === undefined || candidate.kind !== 'assistant-step') continue
+    if (readCoordinates(candidate).turn === turn) return true
+  }
+  return false
+}
+
+/** 本节点是否是该轮第一个可见 assistant-step（过程组挂载点）。 */
+function isTurnAnchor(order: readonly string[], nodeStore: any, node: ChatNode): boolean {
+  const turn = readCoordinates(node).turn
+  if (turn === undefined || typeof nodeStore?.get !== 'function') return false
+  for (const key of order) {
+    const candidate = nodeStore.get(key) as ChatNode | undefined
+    if (candidate === undefined) continue
+    if (readCoordinates(candidate).turn !== turn) continue
+    if (candidate.kind !== 'assistant-step') continue
+    return candidate.key === node.key
+  }
+  return false
+}
+
+/* ------------------------------------------------------------------ *
+ * assistant-step 遮蔽渲染器：过程组 + 原回复
+ * ------------------------------------------------------------------ */
+
+function AssistantGroupView(props: NodeRendererProps): React.JSX.Element | null {
+  const {
+    node,
+    sessionId,
+    useSession,
+    useTurnData,
+    t,
+    openFile,
+    renderMessageImages,
+    fileMentions,
+    renderSlot,
+    AssistantView,
+    ToolCallTree,
+    useHostDescription,
+  } = props
+  const data = (node.data ?? {}) as any
+  const coordinates = React.useMemo(() => readCoordinates(node), [node])
+  // 订阅整个 chat 快照对象：`chat.nodes` 是稳定引用的可变 Map，只订阅它 /
+  // `chat.order` 会在「仅内容更新」（推理文本流式增长）时漏掉重算。
+  const chat = useSession((snapshot: any) => snapshot.chat) as
+    | { order?: readonly string[]; nodes?: any }
+    | undefined
+  const order = chat?.order ?? EMPTY_ORDER
+  const nodeStore = chat?.nodes
+
+  const turn = coordinates.turn
+  const anchor = React.useMemo(
+    () => isTurnAnchor(order, nodeStore, node),
+    [order, nodeStore, node],
+  )
+
+  const items = React.useMemo(
+    () => (turn === undefined || !anchor ? [] : collectTurnItems(order, nodeStore, turn)),
+    [chat, order, nodeStore, turn, anchor],
+  )
+
+  // 只有能被官方 toolview 渲染的工具才算「组内工具」；否则工具行回退到原始渲染。
+  const canRenderTools = ToolCallTree !== undefined && typeof renderSlot === 'function'
+  const renderableTools = canRenderTools
+    ? items.filter((item): item is Extract<TurnItem, { kind: 'tool' }> => item.kind === 'tool')
+    : []
+  const reasoning = items.filter((item): item is Extract<TurnItem, { kind: 'reasoning' }> => item.kind === 'reasoning')
+  // 组内实际渲染的条目：工具不可渲染时不留给组（由 tool-call 座位兜底）。
+  const visibleItems: TurnItem[] = canRenderTools ? items : items.filter((item) => item.kind === 'reasoning')
+
+  // 该轮存在组（挂载点 + 至少一条推理或工具）时，所有 assistant-step 的回复
+  // 都过滤掉 reasoning，避免与组内推理重复。
+  const turnGrouped = React.useMemo(
+    () => turnHasAssistant(order, nodeStore, turn),
+    [order, nodeStore, turn],
+  )
+  const hasGroup = anchor && (reasoning.length > 0 || renderableTools.length > 0)
+
+  const running = turnStatusOf(node) === 'open' || data.status === 'running'
+  const interrupted = data.status === 'interrupted'
+  const groupKey =
+    sessionId !== undefined && turn !== undefined ? `${sessionId}:${turn}` : null
+  const explicitOpen = useCollapse(groupKey)
+  const open = groupKey === null ? true : explicitOpen ?? (running || interrupted)
+
+  const replyNode = React.useMemo(() => {
+    // 过程组已接管 reasoning 与 tool-call，回复块只保留正文（及其它非工具块）。
+    // 过滤后为空就返回 null —— 否则空回复块会占高度，在组与正文之间留出空白。
+    const blocks = (Array.isArray(data.blocks) ? data.blocks : []).filter(
+      (block: any) =>
+        block?.kind !== 'reasoning' &&
+        block?.kind !== 'tool-call' &&
+        // 空文本块（模型偶尔输出 text:""）也要丢弃，否则会渲染成空白段落。
+        !(block?.kind === 'text' && typeof block?.text === 'string' && block.text.trim() === ''),
+    )
+    if (blocks.length === 0) return null
+    return { ...node, data: { ...data, blocks } }
+  }, [node, data])
+
+  if (AssistantView === undefined) return HIDDEN
+
+  const reply = replyNode === null ? null : (
+    <AssistantView
+      node={replyNode}
+      useTurnData={useTurnData}
+      openFile={openFile}
+      renderMessageImages={renderMessageImages}
+      fileMentions={fileMentions}
+      t={t}
+    />
+  )
+
+  if (!hasGroup) return reply ?? HIDDEN
+
+  const count = renderableTools.length + reasoning.length
+  const title = running
+    ? renderableTools.length > 0
+      ? '正在处理…'
+      : '思考中…'
+    : '已完成'
+
+  return (
+    <div className="wx-process-group" data-open={open || undefined} data-running={running || undefined}>
+      <button
+        type="button"
+        className="wx-process-group__header"
+        aria-expanded={open}
+        onClick={() => {
+          if (groupKey !== null) setCollapse(groupKey, !open)
+        }}
+      >
+        <span className="wx-process-group__icon" aria-hidden="true">
+          <GroupIcon name={renderableTools[0]?.name ?? ''} running={running} />
+        </span>
+        <span className="wx-process-group__chevron" aria-hidden="true">
+          {open ? <P.IconChevronUpOutline14 size={14} /> : <P.IconChevronDownOutline14 size={14} />}
+        </span>
+        <span className="wx-process-group__title" data-running={running || undefined}>
+          {title}
+        </span>
+      </button>
+
+      {open && (
+        <div className="wx-process-group__body">
+          {visibleItems.map((item, index) =>
+            item.kind === 'reasoning' ? (
+              <GroupReasoning
+                key={`r:${item.nodeKey}:${item.blockIndex}`}
+                text={item.text}
+                running={running && index === visibleItems.length - 1}
+              />
+            ) : (
+              <GroupToolRow
+                key={`t:${item.key}`}
+                nodeKey={item.key}
+                useSession={useSession}
+                renderSlot={renderSlot}
+                t={t}
+                selectedCallId={props.selectedCallId}
+                cwd={props.cwd}
+                openFile={openFile}
+                inspectCall={props.inspectCall}
+                ToolCallTree={ToolCallTree}
+                useHostDescription={useHostDescription}
+              />
+            ),
+          )}
+        </div>
+      )}
+
+      {reply}
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ *
+ * tool-call 遮蔽渲染器：属于已渲染过程组的行不重复渲染
+ * ------------------------------------------------------------------ */
+
+function ToolCallProxy(props: NodeRendererProps): React.JSX.Element | null {
+  const {
+    node,
+    useSession,
+    t,
+    selectedCallId,
+    cwd,
+    openFile,
+    inspectCall,
+    renderSlot,
+    AssistantView,
+    ToolCallTree,
+    useHostDescription,
+  } = props
+  const coordinates = React.useMemo(() => readCoordinates(node), [node])
+  const canRenderTools = ToolCallTree !== undefined && typeof renderSlot === 'function'
+  const grouped = useSession((snapshot: any): boolean => {
+    if (!canRenderTools || AssistantView === undefined) return false
+    if (coordinates.turn === undefined) return false
+    const order: readonly string[] = snapshot.chat?.order ?? []
+    const store: any = snapshot.chat?.nodes
+    return turnHasAssistant(order, store, coordinates.turn)
+  })
+  const displayNode = React.useMemo(() => withDisplayToolName(node), [node])
+  const Tree = ToolCallTree
+  if (Tree === undefined || grouped) return HIDDEN
+  return (
+    <Tree
+      node={displayNode}
+      renderSlot={renderSlot}
+      t={t}
+      selectedCallId={selectedCallId}
+      cwd={cwd}
+      openFile={openFile}
+      inspectCall={inspectCall}
+      useHostDescription={useHostDescription}
+    />
+  )
+}
+
+/* ------------------------------------------------------------------ *
+ * 装配
+ * ------------------------------------------------------------------ */
+
+function mutateEntryChildren(
+  slots: SlotsService,
+  key: string,
+  children: Record<string, unknown>,
+): void {
+  const entry = slots
+    .entries('conversation.chat.node')
+    .find((candidate) => candidate.options?.key === key && (candidate.options?.priority ?? 0) === -1)
+  if (entry !== undefined) entry.children = children
+}
+
+export function apply(ctx: Context): void {
+  const slots = ctx.slots as unknown as SlotsService
+  const connection = ctx.get('connection') as { hostDescription?: HostDescriptionSource } | undefined
+  const useHostDescription = makeHostDescriptionHook(connection?.hostDescription)
+
+  // shared 对象按引用下发给两个遮蔽条目；ToolCallTree 晚到时就地补上。
+  const shared: {
+    AssistantView?: React.ComponentType<any>
+    ToolCallTree?: React.ComponentType<any>
+    useHostDescription: (selector: (description: any) => any) => any
+  } = { useHostDescription }
+
+  // 等 conversation.chat.node 声明就绪（ui-conversation 应用）再登记遮蔽，
+  // 避免插件并发应用时 register 命中「slot未声明」。
+  slots.inject('conversation.chat.node', () => {
+    const entryOf = (key: string): React.ComponentType<any> | undefined =>
+      slots.entries('conversation.chat.node').find((entry) => entry.options?.key === key)?.component
+
+    const AssistantView = entryOf('assistant-step')
+    if (AssistantView === undefined) return undefined
+    shared.AssistantView = AssistantView
+
+    // 1) 遮蔽 assistant-step：自绘过程组 + 原回复。
+    slots.register(
+      {
+        name: 'conversation.chat.node',
+        key: 'assistant-step',
+        priority: -1,
+        locale: 'conversation',
+        children: {},
+        inject: () => shared,
+      },
+      AssistantGroupView as never,
+    )
+    mutateEntryChildren(slots, 'assistant-step', {
+      'tool.call.toolview': { kind: 'keyed', scope: 'session' },
+    })
+
+    // 2) 遮蔽 tool-call：组内行由过程组渲染，这里只兜底未分组的情形。
+    //    ui-tool 可能晚于本插件应用：先试一次，未命中就订阅该 slot 的登记变化，
+    //    等 tool-call 条目出现再登记。
+    const tryTool = (): boolean => {
+      if (shared.ToolCallTree !== undefined) return true
+      const ToolCallTree = entryOf('tool-call')
+      if (ToolCallTree === undefined) return false
+      shared.ToolCallTree = ToolCallTree
+      slots.register(
+        {
+          name: 'conversation.chat.node',
+          key: 'tool-call',
+          priority: -1,
+          locale: 'conversation',
+          children: {},
+          inject: () => shared,
+        },
+        ToolCallProxy as never,
+      )
+      mutateEntryChildren(slots, 'tool-call', {
+        'tool.call.toolview': { kind: 'keyed', scope: 'session' },
+      })
+      return true
+    }
+
+    if (tryTool()) return undefined
+    const dispose = slots.subscribe('conversation.chat.node', () => {
+      if (tryTool()) dispose()
+    })
+    return dispose
+  })
+}

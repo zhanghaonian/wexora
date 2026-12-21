@@ -1,0 +1,146 @@
+{
+  "name": "wexora",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Wexora · 本地智能体工作台（Electron 壳 + React 前端 + cordis 客户端）",
+  "main": "shell/dist/main.js",
+  "author": "Wexora",
+  "license": "MIT",
+  "scripts": {
+    "dev": "concurrently -k -n web,shell \"npm:dev:web\" \"npm:dev:shell\"",
+    "dev:web": "vite",
+    "dev:shell": "cross-env WEXORA_DEV=1 electron .",
+    "dev:backend": "node scripts/run-alpha-backend.mjs",
+    "dev:server": "node scripts/run-wexora-server.mjs",
+    "server:verify": "node server/scripts/verify.mjs",
+    "sca": "node scripts/sca.mjs",
+    "sign": "powershell -ExecutionPolicy Bypass -File scripts/sign-exe.ps1",
+    "selfsign": "powershell -ExecutionPolicy Bypass -File scripts/selfsign.ps1",
+    "verify:signature": "powershell -ExecutionPolicy Bypass -File scripts/verify-signature.ps1",
+    "start": "npm run build && electron .",
+    "build": "npm run build:server && npm run build:web && npm run build:shell",
+    "build:server": "tsc -p server/tsconfig.json",
+    "build:web": "vite build",
+    "build:shell": "tsc -p shell/tsconfig.json && node -e \"require('fs').copyFileSync('shell/package.json','shell/dist/package.json')\"",
+    "icon": "node scripts/make-icon.mjs",
+    "build:launcher": "rustc -O --edition 2021 shell/launcher/main.rs -o shell/launcher/wexora-launcher.exe",
+    "pack": "npm run build && npm run build:launcher && electron-builder --win --dir",
+    "dist": "npm run build && npm run build:launcher && electron-builder --win nsis",
+    "alpha:smoke": "node scripts/run-alpha-backend.mjs --smoke"
+  },
+  "dependencies": {
+    "@deepseek-ai/cordis": "4.0.1",
+    "@deepseek-ai/dsh-api-gateway": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-api-remotes": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-base": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-attachment": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-brand": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-timeout": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-connection": "0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-hmr": "0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-locale": "0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-modules": "0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-runtime": "0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-agent-preset": "0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-attachment": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-commands": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-conversation": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-cordis": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-deliverables": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-input-trigger": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-jobs": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-layout": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-message-feedback": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-model-selection": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-permission-presets": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-plan": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-primitives": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-reference": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-renderer": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-settings": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-settings-general": "0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-settings-models": "0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-settings-plugin-inventory": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-settings-plugins": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-sidebar": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-skill": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-slots": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-subagent": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-theme": "0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-tool": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-user-questions": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-ui-workspace": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-client-web": "0.1.1-rc.2",
+    "@deepseek-ai/dsh-cordis-client-runner": "0.1.1-rc.2",
+    "@deepseek-ai/dsh-fs": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-fs-local": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-home-paths": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-invariants": "0.1.1-rc.2",
+    "@deepseek-ai/dsh-scope": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-skill": "^0.1.1-rc.2",
+    "@deepseek-ai/dsh-typert-registry": "^0.1.1-rc.2",
+    "@deepseek-ai/schemastery": "3.18.1",
+    "clsx": "2.1.1",
+    "docx-preview": "^0.4.1",
+    "exceljs": "^4.4.0",
+    "js-yaml": "^4.3.3",
+    "pptx-preview": "^1.0.7",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@rollup/rollup-win32-x64-msvc": "4.71.0",
+    "@types/node": "^22.10.2",
+    "@types/react": "~18.3.12",
+    "@types/react-dom": "~18.3.1",
+    "@vitejs/plugin-react": "^4.7.0",
+    "concurrently": "9.1.2",
+    "cross-env": "7.0.3",
+    "electron": "41.3.0",
+    "electron-builder": "25.1.8",
+    "typescript": "5.6.3",
+    "vite": "^6.4.6"
+  },
+  "build": {
+    "appId": "com.wexora.app",
+    "productName": "Wexora",
+    "copyright": "MIT",
+    "directories": {
+      "output": "dist"
+    },
+    "afterPack": "scripts/after-pack.cjs",
+    "files": [
+      "shell/dist/**",
+      "web/**",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "shell/assets",
+        "to": "assets"
+      },
+      {
+        "from": "server/dist",
+        "to": "server/dist"
+      },
+      {
+        "from": "server/package.json",
+        "to": "server/package.json"
+      }
+    ],
+    "win": {
+      "icon": "shell/assets/app.ico",
+      "publisherName": "Wexora",
+      "signAndEditExecutable": true,
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "Wexora"
+    }
+  }
+}
