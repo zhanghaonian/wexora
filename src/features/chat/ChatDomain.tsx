@@ -18,6 +18,12 @@ import { TopBar } from '@/features/topbar'
 import { Onboarding } from '@/features/onboarding'
 import { SidebarNav } from '@/features/sidebar-nav/SidebarNav'
 import { openWexoraSettings } from '@/features/sidebar-nav/bridge'
+import { openPage } from '@/features/pages/store'
+import { CommandPalette } from './command-palette'
+import { AppearanceControls } from './appearance'
+import { ExampleTasks } from './examples'
+import { SessionTabs } from './session-tabs'
+import { SessionHeader } from './session-header'
 
 type Status =
   | { phase: 'booting' }
@@ -182,15 +188,24 @@ export function ChatDomain(): React.JSX.Element {
 
       {/* 框架的 UI renderer 挂载点：占满顶栏以下的高度 */}
       <div style={{ position: 'relative', flex: 1, minHeight: 0 }}>
-        <div ref={hostRef} style={{ position: 'absolute', inset: 0 }} />
+        {status.phase === 'ready' && <SessionHeader ctx={status.session.ctx} />}
+        {status.phase === 'ready' && <SessionTabs ctx={status.session.ctx} />}
+        <div ref={hostRef} style={{ position: 'absolute', inset: 0, top: status.phase === 'ready' ? 66 : 0 }} />
         <SidebarNav />
         <HidePreviewBadge />
+        <CommandPalette />
+        <AppearanceControls />
+        <ExampleTasks />
       </div>
 
       {onboarding && (
         <Onboarding
           onClose={() => setOnboarding(false)}
           onOpenSettings={() => openWexoraSettings('模型')}
+          onBrowseThemes={() => {
+            setOnboarding(false)
+            openPage('plugins-market')
+          }}
         />
       )}
 

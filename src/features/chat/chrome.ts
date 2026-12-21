@@ -6,10 +6,9 @@
  *   1. `conversation.session.header.actions` 的模式 chip 兜底 —— Wexora host
  *      不回报会话的 `agentPreset`，框架自带的 AgentPresetLabel 因此不渲染；
  *      这里在缺失时读名册默认预设，按框架的 chip 形态显示（如「默认助手」）。
- *   2. `conversation.session.header.utilities` 的「右侧面板控制组」—— 对齐
- *      0.2.3 `sidebar-right` 的 ExpandButton（面板收起时只留一个展开钮）
- *      与 PanelChrome（面板展开时的全屏 / 收起 / 关闭），控制 `preview` 的
- *      「开始」面板。
+ *   2. `conversation.session.header.utilities` 的「布局控制组」—— 对齐
+ *      dsh 0.2.3「开始」页右上角的三钮组：左栏开关 / 专注模式（全屏）/
+ *      右侧面板开关，控制框架侧栏与 `preview` 的「开始」面板。
  *   3. `conversation.view` 的 `agent-bridge` —— 让头部出现「对话 / Agent Bridge」
  *      tabs（0.1.1 只在 View 多于一个时渲染 tabs 行）。
  *
@@ -29,8 +28,8 @@ export function apply(ctx: Context): void {
   const connection = ctx.get('connection') as { api?: AgentPresetApi } | undefined
   const t = ctx.locale.bind('settings.agentPreset')
 
-  // blank 态的 40px 头部行由 CSS 兜底（见 wexora-tune.css），里面要放一个
-  // 「展开侧栏」corner。SidebarNav 的 DOM 注入通过这个全局句柄拿到
+  // blank 态的 40px 头部行由 CSS 兜底（见 wexora-tune.css），里面要放一组
+  // 「布局控制」corner。SidebarNav 的 DOM 注入通过这个全局句柄拿到
   // `layout.toggleSidebar`，避免把框架服务面硬塞进 DOM 层。
   if (layout !== undefined) window.__wexoraLayout = layout
 
@@ -46,7 +45,7 @@ export function apply(ctx: Context): void {
     ),
   )
 
-  // 右上角「右侧面板（开始）控制组」：收起态一个展开钮，展开态全屏 / 收起 / 关闭。
+  // 右上角「布局控制组」：左栏开关 / 专注模式 / 右侧面板开关（始终三钮成组）。
   ctx.slots.inject('conversation.session.header.utilities', () =>
     ctx.slots.register(
       {

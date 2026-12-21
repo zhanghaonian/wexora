@@ -64,9 +64,20 @@ interface WexoraServerBridge {
   /** 首次运行引导是否已看过。 */
   getOnboardingSeen(): Promise<boolean>
   setOnboardingSeen(): void
+  /** 重置「已看过」标记，下次启动重新显示引导。 */
+  resetOnboardingSeen(): Promise<void>
   /** 插件市场账本（主进程 userData，静态端口变化不丢）。 */
   getMarketState(): Promise<unknown>
   setMarketState(state: unknown): void
+  /**
+   * 原生文件夹选择器。`title` 自定义标题，`multiSelections` 允许多选，
+   * `defaultPath` 指定初始目录。返回 `{ canceled, paths }`（绝对路径）。
+   */
+  pickDirectory(options?: {
+    title?: string
+    defaultPath?: string
+    multiSelections?: boolean
+  }): Promise<{ canceled: boolean; paths: string[] }>
 }
 
 /** `index.html` 内联启动页的句柄。 */
@@ -83,4 +94,14 @@ interface Window {
    * 供 SidebarNav 的纯 DOM 注入（blank 头部 corner）调用 `toggleSidebar`。
    */
   __wexoraLayout?: { toggleSidebar(): void }
+  /**
+   * 右侧面板（「开始」）store 的最小面（由 `preview/right-panel-store` 写入）。
+   * 供 SidebarNav 的纯 DOM 注入（blank 头部 corner）读开合态并打开面板。
+   */
+  __wexoraRightPanel?: {
+    open?(): void
+    close?(): void
+    toggle?(): void
+    getSnapshot?(): { open: boolean }
+  }
 }

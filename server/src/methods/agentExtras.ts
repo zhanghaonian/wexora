@@ -17,6 +17,7 @@ import type { PlanService, PlanItem, PlanProposal, PlanItemStatus, PlanStatus } 
 import type { TaskService, TaskItem, TaskStatus } from '../services/tasks.js'
 import { registerMethods } from '../rpc/router.js'
 import { RpcFailure } from '../rpc/protocol.js'
+import { auditLog } from '../services/audit.js'
 
 export interface AgentExtrasDeps {
   goals: GoalService
@@ -229,6 +230,59 @@ export function registerAgentExtrasMethods(deps: AgentExtrasDeps): void {
         (optionalItems(payload, 'tasks') ?? []) as Array<{ id?: string; content: string; status?: TaskStatus; dependsOn?: string[]; note?: string }>,
       )
     },
+
+    // ---------------------------------------------------------- 跨会话任务板
+    'taskBoard.list': async (payload) => {
+      const scope = optionalString(payload, 'scope')
+      return tasks.listCrossSession(
+        scope === 'workspace' || scope === 'global' || scope === 'session' ? scope : undefined,
+        optionalString(payload, 'workspaceId'),
+      )
+    },
+    'taskBoard.create': async (payload) => {
+      const scope = optionalString(payload, 'scope')
+      if (scope !== 'workspace' && scope !== 'global') {
+        throw new RpcFailure('bad-request', 'scope must be workspace | global', {
+          issues: ['scope must be workspace | global'],
+        })
+      }
+      const dueAt = (payload as { dueAt?: unknown } | null)?.dueAt
+      const priority = optionalString(payload, 'priority')
+      return tasks.createCrossSession({
+        content: optionalString(payload, 'content') ?? '',
+        scope,
+        ...(optionalString(payload, 'workspaceId') === undefined ? {} : { workspaceId: optionalString(payload, 'workspaceId') }),
+        ...(optionalString(payload, 'note') === undefined ? {} : { note: optionalString(payload, 'note') }),
+        ...(typeof dueAt === 'number' && Number.isFinite(dueAt) ? { dueAt } : {}),
+        ...(priority === 'low' || priority === 'high' ? { priority } : {}),
+        ...(optionalStringArray(payload, 'dependsOn') === undefined ? {} : { dependsOn: optionalStringArray(payload, 'dependsOn') }),
+      })
+    },
+    'taskBoard.update': async (payload) => {
+      const dueAt = (payload as { dueAt?: unknown } | null)?.dueAt
+      const priority = optionalString(payload, 'priority')
+      return tasks.updateCrossSession(optionalString(payload, 'taskId') ?? '', {
+        ...(optionalString(payload, 'content') === undefined ? {} : { content: optionalString(payload, 'content') }),
+        ...(optionalString(payload, 'status') === undefined ? {} : { status: optionalString(payload, 'status') as TaskStatus }),
+        ...(optionalString(payload, 'note') === undefined ? {} : { note: optionalString(payload, 'note') }),
+        ...(typeof dueAt === 'number' && Number.isFinite(dueAt) ? { dueAt } : {}),
+        ...(priority === 'low' || priority === 'high' ? { priority } : {}),
+        ...(optionalStringArray(payload, 'dependsOn') === undefined ? {} : { dependsOn: optionalStringArray(payload, 'dependsOn') }),
+      })
+    },
+    'taskBoard.remove': async (payload) => {
+      return tasks.removeCrossSession(optionalString(payload, 'taskId') ?? '')
+    },
+
+    // ---------------------------------------------------------- 审批历史
+    'approval.history': async (payload) => {
+      const sessionId = optionalString(payload, 'sessionId')
+      const entries = auditLog
+        .list(500, 'approval.')
+        .filter((entry) => sessionId === undefined || entry.sessionId === sessionId)
+      return { entries }
+    },
+    'approval.export': async () => ({ text: auditLog.export() }),
   })
 }
 

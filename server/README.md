@@ -171,6 +171,19 @@ node server/scripts/verify-redact.mjs                # 工具结果 / 入参脱�
 node server/scripts/verify-session-repair.mjs        # 崩溃后 running 状态修复（需先 build:server）
 node server/scripts/verify-session-sharding.mjs      # 会话分片 + 旧格式迁移（需先 build:server）
 node server/scripts/verify-backup.mjs                # 备份 / 恢复（需先 build:server）
+node server/scripts/verify-plugin-sandbox.mjs        # 插件 worker 沙箱（需先 build:server）
+node server/scripts/verify-plan-mode.mjs             # 计划模式门禁
+node server/scripts/verify-tool-stats.mjs            # 工具统计（需先 build:server）
+node server/scripts/verify-memory-hybrid.mjs         # 记忆混合检索 / 画像 / 文档 ingest（需先 build:server）
+node server/scripts/verify-tool-retry.mjs            # 工具重试 / 熔断（需先 build:server）
+node server/scripts/verify-document-text.mjs         # PDF / DOCX / XLSX / PPTX 文本抽取（需先 build:server）
+node server/scripts/verify-p3.mjs                    # P3 工具与权限（diff/风险/allowlist/宏/预检/模板）
+node server/scripts/verify-p4.mjs                    # P4 子智能体 / 多智能体（编排 / 模板）
+node server/scripts/verify-p5.mjs                    # P5 工作流与自动化（节点/恢复/调度/触发/模板/回滚）
+node server/scripts/verify-p6.mjs                    # P6 MCP / 技能 / 插件生态（resources/prompts/roots/渐进披露）
+node server/scripts/verify-p7.mjs                    # P7 办公与多模态（DOCX/CSV/SVG/ICS/EML/Notebook/OCR/IM）
+node server/scripts/verify-p8.mjs                    # P8 会话 / UX / 平台（搜索/置顶/导出/分享/分叉）
+node server/scripts/verify-p9.mjs                    # P9 可观测性 / 评估 / 运营（用量/指标/评估/反馈/崩溃/埋点）
 node server/scripts/verify-memory.mjs [baseUrl]      # 17 项：技能 / 记忆
 node server/scripts/verify-agent-extras.mjs          # 83 项：计划 / 审批 / 目标 / 任务板
 node server/scripts/verify-approval.mjs             # 工具审批链（闸门 → 帧 → 回执 → 放行）

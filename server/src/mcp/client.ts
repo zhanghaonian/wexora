@@ -51,6 +51,12 @@ class StdioTransport {
   private nextId = 0
   private stderrTail = ''
   private sendChain: Promise<void> = Promise.resolve()
+  /** 服务端 -> 客户端请求处理（roots/list / sampling…，P6-03）。 */
+  private requestHandler: ((method: string, params: Record<string, unknown>) => Promise<unknown>) | undefined
+
+  setRequestHandler(handler: ((method: string, params: Record<string, unknown>) => Promise<unknown>) | undefined): void {
+    this.requestHandler = handler
+  }
 
   constructor(
     private readonly command: string,
@@ -117,6 +123,23 @@ class StdioTransport {
           }
           const id = message.id
           if (typeof id !== 'number') continue
+          // 服务端主动请求（roots/list / sampling/createMessage）：先处理，
+          // 再回 result / error。
+          if (typeof message.method === 'string') {
+            void (async () => {
+              try {
+                const result = await this.requestHandler?.(message.method as string, (message.params ?? {}) as Record<string, unknown>)
+                this.send({ jsonrpc: '2.0', id, result: result ?? null })
+              } catch (error) {
+                this.send({
+                  jsonrpc: '2.0',
+                  id,
+                  error: { code: -32603, message: error instanceof Error ? error.message : String(error) },
+                })
+              }
+            })()
+            return
+          }
           const entry = this.pending.get(id)
           if (entry === undefined) continue
           this.pending.delete(id)
@@ -142,6 +165,21 @@ class StdioTransport {
   /** 子进程退出（或启动失败）后即视为失活，缓存层应重建会话。 */
   isAlive(): boolean {
     return this.proc !== null && this.proc.exitCode === null
+  }
+
+  /** 写一条 JSON-RPC 消息（服务端请求的响应，P6-03）。 */
+  private send(message: Record<string, unknown>): void {
+    this.sendChain = this.sendChain.then(
+      () =>
+        new Promise<void>((resolve) => {
+          const proc = this.proc
+          if (proc === null || proc.stdin === null) {
+            resolve()
+            return
+          }
+          proc.stdin.write(`${JSON.stringify(message)}\n`, () => resolve())
+        }),
+    )
   }
 
   async request(method: string, params: Record<string, unknown>, timeout: number): Promise<unknown> {
@@ -377,6 +415,11 @@ export class McpSession {
     return this.transport instanceof HttpTransport || this.transport.isAlive()
   }
 
+  /** 服务端 -> 客户端请求处理（roots/list / sampling，P6-03）。 */
+  setRequestHandler(handler: ((method: string, params: Record<string, unknown>) => Promise<unknown>) | undefined): void {
+    if (this.transport instanceof StdioTransport) this.transport.setRequestHandler(handler)
+  }
+
   /**
    * 请求包装：HTTP 会话过期（404/406/412）时清空 session 重新握手并重试一次，
    * 避免 tools/call 因服务端重建而随机失败。initialize 自身不递归重试。
@@ -450,6 +493,41 @@ export class McpSession {
 
   async callTool(name: string, args: Record<string, unknown>, timeout = DEFAULT_TIMEOUT): Promise<unknown> {
     return this.request('tools/call', { name, arguments: args }, timeout)
+  }
+
+  /** MCP resources（P6-02）。 */
+  async listResources(timeout = DEFAULT_TIMEOUT): Promise<Array<{ uri: string; name: string; mimeType?: string }>> {
+    const result = (await this.request('resources/list', {}, timeout)) as
+      | { resources?: Array<Record<string, unknown>> }
+      | undefined
+    return (result?.resources ?? [])
+      .filter((item) => typeof item.uri === 'string')
+      .map((item) => ({
+        uri: String(item.uri),
+        name: typeof item.name === 'string' ? item.name : String(item.uri),
+        ...(typeof item.mimeType === 'string' ? { mimeType: item.mimeType } : {}),
+      }))
+  }
+
+  async readResource(uri: string, timeout = DEFAULT_TIMEOUT): Promise<unknown> {
+    return this.request('resources/read', { uri }, timeout)
+  }
+
+  /** MCP prompts（P6-02）。 */
+  async listPrompts(timeout = DEFAULT_TIMEOUT): Promise<Array<{ name: string; description?: string }>> {
+    const result = (await this.request('prompts/list', {}, timeout)) as
+      | { prompts?: Array<Record<string, unknown>> }
+      | undefined
+    return (result?.prompts ?? [])
+      .filter((item) => typeof item.name === 'string')
+      .map((item) => ({
+        name: String(item.name),
+        ...(typeof item.description === 'string' ? { description: item.description } : {}),
+      }))
+  }
+
+  async getPrompt(name: string, args: Record<string, unknown> = {}, timeout = DEFAULT_TIMEOUT): Promise<unknown> {
+    return this.request('prompts/get', { name, arguments: args }, timeout)
   }
 
   async close(): Promise<void> {

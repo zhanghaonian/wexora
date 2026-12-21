@@ -395,6 +395,7 @@ export function PluginsSection(props: PluginsSectionProps): React.ReactNode {
                       ? ` · ${t('permissions')}: ${(row.permissions ?? []).join(', ')}`
                       : '')
                     + (row.integrity !== null ? ' · SHA-256 ✓' : '')
+                    + (row.sandbox === true ? ' · 沙箱' : '')
                     + (row.error ? ` · ${row.error}` : '')
                   }
                   glyph={undefined}

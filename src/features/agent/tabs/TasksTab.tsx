@@ -27,14 +27,18 @@ export interface TasksTabProps {
   host: AgentHost
   t: Translate
   sessionId: string | undefined
+  workspaceId?: string
   projectionFace?: ProjectionFaceResolver
 }
 
 const TASK_STATUSES: TaskStatus[] = ['pending', 'in_progress', 'completed', 'blocked']
 
 export function TasksTab(props: TasksTabProps): React.ReactNode {
-  const { host, t, sessionId, projectionFace } = props
+  const { host, t, sessionId, workspaceId, projectionFace } = props
   const [loadedTasks, setLoadedTasks] = React.useState<TaskItem[]>([])
+  const [boardTasks, setBoardTasks] = React.useState<TaskItem[]>([])
+  const [boardContent, setBoardContent] = React.useState('')
+  const [boardScope, setBoardScope] = React.useState<'workspace' | 'global'>('global')
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState('')
   const [busy, setBusy] = React.useState(false)
@@ -60,14 +64,6 @@ export function TasksTab(props: TasksTabProps): React.ReactNode {
     }
   }, [host, sessionId, t])
 
-  // 会话投影优先：agent 在对话里改任务时，这里即时跟着变。
-  const projected = useProjection<TaskItem[]>(projectionFace, sessionId, 'tasks')
-  const tasks = projected === undefined ? loadedTasks : projected
-
-  React.useEffect(() => {
-    void load()
-  }, [load])
-
   const run = React.useCallback(async (action: () => Promise<void>): Promise<void> => {
     if (busy) return
     setBusy(true)
@@ -80,6 +76,59 @@ export function TasksTab(props: TasksTabProps): React.ReactNode {
       setBusy(false)
     }
   }, [busy, load, t])
+
+  // 会话投影优先：agent 在对话里改任务时，这里即时跟着变。
+  const projected = useProjection<TaskItem[]>(projectionFace, sessionId, 'tasks')
+  const tasks = projected === undefined ? loadedTasks : projected
+
+  const loadBoard = React.useCallback(async (): Promise<void> => {
+    try {
+      setBoardTasks(
+        await host.taskBoardList(
+          boardScope,
+          boardScope === 'workspace' ? workspaceId : undefined,
+        ),
+      )
+    } catch (cause) {
+      setError(messageOf(cause, t))
+    }
+  }, [boardScope, host, t, workspaceId])
+
+  React.useEffect(() => {
+    void loadBoard()
+  }, [loadBoard])
+
+  const addBoardTask = (): void => {
+    const text = boardContent.trim()
+    if (text.length === 0) return
+    void run(async () => {
+      await host.taskBoardCreate({
+        content: text,
+        scope: boardScope,
+        ...(boardScope === 'workspace' && workspaceId !== undefined ? { workspaceId } : {}),
+      })
+      setBoardContent('')
+      await loadBoard()
+    })
+  }
+
+  const setBoardStatus = (taskId: string, status: TaskStatus): void => {
+    void run(async () => {
+      await host.taskBoardUpdate({ taskId, status })
+      await loadBoard()
+    })
+  }
+
+  const removeBoardTask = (taskId: string): void => {
+    void run(async () => {
+      await host.taskBoardRemove(taskId)
+      await loadBoard()
+    })
+  }
+
+  React.useEffect(() => {
+    void load()
+  }, [load])
 
   if (sessionId === undefined) {
     return (
@@ -203,6 +252,61 @@ export function TasksTab(props: TasksTabProps): React.ReactNode {
               </div>
             ),
           )}
+        </div>
+      )}
+
+      <div className="wx-agent-section-head" style={{ marginTop: 18 }}>
+        <div className="wx-agent-toolbar" style={{ flex: 1 }}>
+          <input
+            className="wx-agent-search"
+            style={{ flex: 1, width: 'auto' }}
+            placeholder={t('taskBoardContent')}
+            value={boardContent}
+            onChange={(event) => setBoardContent(event.target.value)}
+          />
+          <select
+            className="wx-agent-select"
+            value={boardScope}
+            onChange={(event) => setBoardScope(event.target.value as 'workspace' | 'global')}
+          >
+            <option value="global">{t('taskBoardGlobal')}</option>
+            <option value="workspace">{t('taskBoardWorkspace')}</option>
+          </select>
+          <AgentButton label={t('taskBoardAdd')} variant="primary" disabled={busy} onClick={addBoardTask} />
+          <AgentButton label={t('refresh')} disabled={busy} onClick={() => void loadBoard()} />
+        </div>
+      </div>
+      <Hint text={t('taskBoardHint')} />
+
+      {boardTasks.length === 0 ? (
+        <EmptyState text={t('taskBoardEmpty')} />
+      ) : (
+        <div className="wx-agent-card">
+          {boardTasks.map((task) => (
+            <div key={task.id} className="wx-agent-row">
+              <div className="wx-agent-row-main">
+                <span className="wx-agent-row-title">{task.content}</span>
+                <span className="wx-agent-row-meta">
+                  {task.scope === 'workspace' ? t('taskBoardWorkspace') : t('taskBoardGlobal')}
+                  {task.priority !== undefined && task.priority !== 'normal' ? ` · ${task.priority}` : ''}
+                  {task.dueAt !== undefined ? ` · ${new Date(task.dueAt).toLocaleString()}` : ''}
+                  {task.note !== undefined && task.note.length > 0 ? ` · ${task.note}` : ''}
+                </span>
+              </div>
+              <select
+                className="wx-agent-select"
+                value={task.status}
+                disabled={busy}
+                onChange={(event) => setBoardStatus(task.id, event.target.value as TaskStatus)}
+              >
+                {TASK_STATUSES.map((status) => (
+                  <option key={status} value={status}>{taskStatusLabel(t, status)}</option>
+                ))}
+              </select>
+              <StatusChip label={taskStatusLabel(t, task.status)} color={taskStatusColor(task.status)} />
+              <IconButton label={t('taskDelete')} disabled={busy} onClick={() => removeBoardTask(task.id)} />
+            </div>
+          ))}
         </div>
       )}
     </section>

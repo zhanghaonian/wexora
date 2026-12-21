@@ -25,6 +25,7 @@ import { eventBus } from './events.js'
 import { questionService } from './questions.js'
 import { redactValue } from '../utils/redact.js'
 import { auditLog } from './audit.js'
+import { setPlanMode } from './toolPermissions.js'
 
 // ------------------------------------------------------------------ 词汇
 
@@ -257,6 +258,8 @@ export class PlanService {
     } satisfies PlanStartData)
     for (const raw of items) this.addItem(id, proposal.id, raw)
     publishProjection(id)
+    // 计划提案建立即进入计划模式：写 / 执行类工具被闸门拦下，直到批准。
+    setPlanMode(id, true)
     return { proposal: this.get(id, proposal.id) }
   }
 
@@ -386,6 +389,8 @@ export class PlanService {
       items: proposal.items.map((item) => ({ ...item, dependsOn: [...item.dependsOn] })),
     } satisfies PlanEndData)
     publishProjection(id)
+    // 批准 / 拒绝 / 取消都退出计划模式；批准后才允许写 / 执行。
+    setPlanMode(id, false)
     return { proposal: this.get(id, proposalId) }
   }
 

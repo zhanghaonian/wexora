@@ -27,6 +27,8 @@ import type { ToolCall } from '../services/sessions.js'
 export type LlmMessage = {
   role: string
   content: string
+  /** 多模态图片（P7-01）：base64 + mimeType。 */
+  images?: Array<{ data: string; mimeType: string }>
   tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>
   tool_call_id?: string
 }
@@ -46,6 +48,10 @@ export interface ChatRequest {
   tools?: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>
   /** 推理强度（上游支持时透传）。 */
   reasoningEffort?: string
+  /** JSON 输出模式（OpenAI 兼容协议加 response_format=json_object）。 */
+  jsonMode?: boolean
+  /** Anthropic prompt caching：system 块带 cache_control=ephemeral。 */
+  cacheControl?: boolean
 }
 
 export interface ChatReply {
@@ -192,7 +198,7 @@ export async function chat(request: ChatRequest): Promise<ChatReply> {
     .join('')
   const toolCalls = blocks
     .filter((block) => block.type === 'tool-call')
-    .map((block) => {
+    .map((block): ToolCall | undefined => {
       if (block.type !== 'tool-call') return undefined
       return {
         id: block.id || `call-${Math.random().toString(36).slice(2, 10)}`,
@@ -217,11 +223,25 @@ async function* openAICompletionsStream(request: ChatRequest): AsyncGenerator<Ll
   const url = `${chatBaseURL('openai-completions', baseURL)}/chat/completions`
   const payload = {
     model: request.model,
-    messages: request.messages,
+    // 多模态（P7-01）：带图片的用户消息转成 OpenAI content 数组。
+    messages: request.messages.map((message) => {
+      if (message.images === undefined || message.images.length === 0) return message
+      return {
+        ...message,
+        content: [
+          { type: 'text', text: message.content },
+          ...message.images.map((image) => ({
+            type: 'image_url',
+            image_url: { url: `data:${image.mimeType};base64,${image.data}` },
+          })),
+        ],
+      }
+    }),
     stream: true,
     // 上游默认不在流式里回 usage；显式要，否则 token 统计全为 0。
     stream_options: { include_usage: true },
     ...(request.reasoningEffort === undefined ? {} : { reasoning_effort: request.reasoningEffort }),
+    ...(request.jsonMode === true ? { response_format: { type: 'json_object' } } : {}),
     ...(request.tools === undefined || request.tools.length === 0
       ? {}
       : {
@@ -434,7 +454,7 @@ async function* openAIResponsesStream(request: ChatRequest): AsyncGenerator<LlmC
 async function* anthropicMessagesStream(request: ChatRequest): AsyncGenerator<LlmChunk> {
   const { baseURL, apiKey } = request.route
   const url = `${chatBaseURL('anthropic-messages', baseURL)}/messages`
-  const { system, messages } = toAnthropicMessages(request.messages)
+  const { system, messages } = toAnthropicMessages(request.messages, request.cacheControl === true)
   const payload = {
     model: request.model,
     max_tokens: 4096,
@@ -924,11 +944,18 @@ function partialTagLen(text: string, tags: readonly string[]): number {
  * Anthropic 消息映射：tool_calls → `tool_use` 内容块，tool 结果 → `tool_result`
  * 内容块。直接丢这两个字段会让 Anthropic 的工具循环在第二步就「忘记」工具返回。
  */
-function toAnthropicMessages(messages: LlmMessage[]): {
-  system: string
+function toAnthropicMessages(
+  messages: LlmMessage[],
+  cacheControl = false,
+): {
+  system: string | Array<{ type: 'text'; text: string; cache_control?: { type: 'ephemeral' } }>
   messages: Array<{ role: 'assistant' | 'user'; content: unknown }>
 } {
-  const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n')
+  const systemText = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n')
+  const system =
+    cacheControl && systemText.length > 0
+      ? [{ type: 'text' as const, text: systemText, cache_control: { type: 'ephemeral' as const } }]
+      : systemText
   const out: Array<{ role: 'assistant' | 'user'; content: unknown }> = []
   for (const message of messages) {
     if (message.role === 'system') continue
@@ -950,6 +977,19 @@ function toAnthropicMessages(messages: LlmMessage[]): {
       out.push({
         role: 'user',
         content: [{ type: 'tool_result', tool_use_id: message.tool_call_id, content: message.content }],
+      })
+      continue
+    }
+    if (message.images !== undefined && message.images.length > 0) {
+      out.push({
+        role: message.role === 'assistant' ? 'assistant' : 'user',
+        content: [
+          { type: 'text', text: message.content },
+          ...message.images.map((image) => ({
+            type: 'image',
+            source: { type: 'base64', media_type: image.mimeType, data: image.data },
+          })),
+        ],
       })
       continue
     }

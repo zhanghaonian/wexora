@@ -52,10 +52,17 @@ export class JobService {
   private readonly logDir = path.join(ensureDataDir(), 'job-logs')
   private records: JobRecord[] = []
   private readonly runtime = new Map<string, Runtime>()
+  /** 后台任务完成通知（P5-10）。 */
+  private finishListener: ((record: JobRecord) => void) | undefined
 
   constructor(private readonly maxConcurrent = 4) {
     this.load()
     fs.mkdirSync(this.logDir, { recursive: true })
+  }
+
+  /** 注册完成回调（index.ts 用来发 host/job-finished）。 */
+  setFinishListener(listener: ((record: JobRecord) => void) | undefined): void {
+    this.finishListener = listener
   }
 
   private load(): void {
@@ -160,6 +167,7 @@ export class JobService {
       this.persist()
       runtime.proc = null
       runtime.onFinish?.()
+      this.finishListener?.(record)
     })
     proc.on('error', (error) => {
       record.error = String(error)
@@ -169,6 +177,7 @@ export class JobService {
       this.persist()
       runtime.proc = null
       runtime.onFinish?.()
+      this.finishListener?.(record)
     })
     this.records.push(record)
     this.persist()

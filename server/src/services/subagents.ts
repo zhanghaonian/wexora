@@ -22,6 +22,8 @@ import { RpcFailure } from '../rpc/protocol.js'
 import { eventBus } from './events.js'
 import type { SessionService } from './sessions.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
+import { setAgentDepth } from './toolPermissions.js'
+import { createWorktree } from './worktree.js'
 
 export type SubagentMode = 'one-shot' | 'continuable'
 export type SubagentActivity = 'running' | 'inactive'
@@ -85,6 +87,17 @@ export class SubagentService {
   /** childSessionId -> entry，事件流按子会话 id 过滤。 */
   private readonly byChild = new Map<string, SubagentEntry>()
   private unsubscribe: (() => void) | undefined
+  /** `runAndWait` 的等待者：childSessionId → resolve/reject/timer。 */
+  private readonly waiters = new Map<
+    string,
+    {
+      resolve: (value: { childSessionId: string; text: string; status: SubagentStatus }) => void
+      reject: (error: Error) => void
+      timer: ReturnType<typeof setTimeout>
+    }
+  >()
+  /** 并发上限：同时运行的子智能体数量。 */
+  private readonly semaphore = new Semaphore(4)
 
   constructor(private readonly sessions: SessionService) {
     this.load()
@@ -147,6 +160,24 @@ export class SubagentService {
     entry.finalText = this.finalTextOf(entry.childSessionId)
     entry.updatedAt = Date.now()
     this.persist()
+    const waiter = this.waiters.get(entry.childSessionId)
+    if (waiter !== undefined) {
+      clearTimeout(waiter.timer)
+      this.waiters.delete(entry.childSessionId)
+      waiter.resolve({ childSessionId: entry.childSessionId, text: entry.finalText ?? '', status: entry.status })
+    }
+    // 进度帧（P4-06）：每个子回合结束都向父会话推一条 subagent/progress，
+    // 父会话 / UI 可以看到中间结果，而不是只等最终 result。
+    const progress = this.sessions.appendExternal(entry.parentSessionId, 'subagent/progress', {
+      childSessionId: entry.childSessionId,
+      status: entry.status,
+      text: (entry.finalText ?? '').slice(0, 2_000),
+    })
+    eventBus.publishMux('session/event', {
+      type: 'session/event',
+      sessionId: entry.parentSessionId,
+      event: progress,
+    })
     this.emitParentResult(entry)
   }
 
@@ -273,6 +304,7 @@ export class SubagentService {
     mode: SubagentMode,
     content: unknown,
     clientTimeZone?: string,
+    selection?: { provider: string; model: string; reasoningEffort?: string },
   ): { messageId: string } {
     this.requireParent(parentSessionId)
     if (mode !== 'continuable') {
@@ -298,6 +330,13 @@ export class SubagentService {
         mode: 'queue',
         content: [{ type: 'text', text }],
         ...(clientTimeZone === undefined ? {} : { clientTimeZone }),
+        ...(selection === undefined
+          ? {}
+          : {
+              provider: selection.provider,
+              model: selection.model,
+              ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+            }),
       })
       .catch((error: unknown) => {
         console.error(`[wexora-server] subagent "${childSessionId}" 回合失败：`, error)
@@ -306,6 +345,136 @@ export class SubagentService {
     entry.updatedAt = Date.now()
     this.persist()
     return { messageId }
+  }
+
+  /**
+   * 派发一个子任务并等待它结束（模型可调用的 `task` 工具用）。
+   *
+   * 与 `prompt` 的区别：返回 Promise，子会话 `turn/end` 时 resolve，
+   * 带超时；超时后取消子会话，避免孤儿回合。
+   */
+  async runAndWait(
+    parentSessionId: string,
+    prompt: string,
+    options: {
+      selection?: { provider: string; model: string; reasoningEffort?: string }
+      timeoutMs?: number
+      depth?: number
+      /** 子智能体工具面裁剪；undefined = 不限制。 */
+      toolAllowlist?: string[]
+      /** 额外上下文（父任务摘要 / 约束），拼在任务前。 */
+      context?: string
+      /** 角色名，用于子会话标题 / 标签。 */
+      role?: string
+      /** 失败重试次数（不含首次）。 */
+      retry?: number
+      /** 输出 token 配额；超过按失败返回。 */
+      maxTokens?: number
+      /** 文件系统隔离：shared（默认）/ worktree。 */
+      isolation?: 'shared' | 'worktree'
+    } = {},
+  ): Promise<{ childSessionId: string; text: string; status: SubagentStatus; worktree?: string }> {
+    const attempts = Math.max(1, (options.retry ?? 0) + 1)
+    let lastError: unknown
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      await this.semaphore.acquire()
+      try {
+        return await this.runOnce(parentSessionId, prompt, options)
+      } catch (error) {
+        lastError = error
+        if (attempt >= attempts - 1) throw error
+      } finally {
+        this.semaphore.release()
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError))
+  }
+
+  private async runOnce(
+    parentSessionId: string,
+    prompt: string,
+    options: {
+      selection?: { provider: string; model: string; reasoningEffort?: string }
+      timeoutMs?: number
+      depth?: number
+      toolAllowlist?: string[]
+      context?: string
+      role?: string
+      maxTokens?: number
+      isolation?: 'shared' | 'worktree'
+    },
+  ): Promise<{ childSessionId: string; text: string; status: SubagentStatus; worktree?: string }> {
+    const childSessionId = `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    const timeoutMs = options.timeoutMs ?? 120_000
+    if (options.depth !== undefined) setAgentDepth(childSessionId, options.depth)
+
+    // worktree 隔离：子会话的 cwd 指向独立工作树。
+    let worktree: string | undefined
+    if (options.isolation === 'worktree') {
+      const parent = this.sessions.list().items.find((item) => item.sessionId === parentSessionId)
+      if (parent?.cwd) worktree = createWorktree(parent.cwd, childSessionId)
+    }
+
+    const header: string[] = []
+    if (options.role !== undefined && options.role.trim().length > 0) {
+      header.push(`# 角色\n你是「${options.role.trim()}」。`)
+    }
+    if (options.context !== undefined && options.context.trim().length > 0) {
+      header.push(`# 上下文\n${options.context.trim().slice(0, 8_000)}`)
+    }
+    header.push(`# 任务\n${prompt.trim()}`)
+    const fullPrompt = header.join('\n\n')
+
+    const waited = new Promise<{ childSessionId: string; text: string; status: SubagentStatus }>(
+      (resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.waiters.delete(childSessionId)
+          void this.sessions.cancel(childSessionId)
+          reject(new Error(`子智能体超时（${Math.round(timeoutMs / 1000)}s）`))
+        }, timeoutMs)
+        if (typeof timer.unref === 'function') timer.unref()
+        this.waiters.set(childSessionId, { resolve, reject, timer })
+      },
+    )
+    try {
+      this.prompt(
+        parentSessionId,
+        childSessionId,
+        'continuable',
+        [{ type: 'text', text: fullPrompt }],
+        undefined,
+        options.selection,
+      )
+      // 子会话已由 prompt 同步创建，这里再设置工具面 / cwd。
+      if (options.toolAllowlist !== undefined) {
+        this.sessions.setToolAllowlist(childSessionId, options.toolAllowlist)
+      }
+      if (worktree !== undefined) this.sessions.setCwd(childSessionId, worktree)
+      const result = await waited
+      if (options.role !== undefined && options.role.trim().length > 0) {
+        try {
+          this.sessions.rename(childSessionId, `${options.role.trim()} · ${result.text.slice(0, 24) || '子任务'}`)
+        } catch {
+          /* 重命名失败不影响结果 */
+        }
+      }
+      if (options.maxTokens !== undefined && this.sessions.tokenUsageOf(childSessionId) > options.maxTokens) {
+        return {
+          childSessionId,
+          text: `${result.text}\n（子智能体超出 token 配额 ${options.maxTokens}）`,
+          status: 'error',
+          ...(worktree === undefined ? {} : { worktree }),
+        }
+      }
+      return { ...result, ...(worktree === undefined ? {} : { worktree }) }
+    } catch (error) {
+      const waiter = this.waiters.get(childSessionId)
+      if (waiter !== undefined) {
+        clearTimeout(waiter.timer)
+        this.waiters.delete(childSessionId)
+      }
+      throw error
+    }
   }
 
   /** 建子会话：写父子关系目录 + 广播带 origin 的 host/session-added。 */
@@ -350,6 +519,54 @@ export class SubagentService {
     return entry
   }
 
+  /** 子智能体调试视图（P4-11）：条目 + 事件 + 工具调用 + token。 */
+  trace(childSessionId: string): {
+    entry: SubagentEntry
+    events: unknown[]
+    toolCalls: Array<{ callId: string; name: string; arguments: unknown }>
+    tokens: number
+  } {
+    const entry = this.byChild.get(childSessionId)
+    if (entry === undefined) {
+      throw new RpcFailure('subagent-not-found', `subagent "${childSessionId}" not found`, { childSessionId })
+    }
+    const { events } = this.sessions.history(childSessionId)
+    const toolCalls: Array<{ callId: string; name: string; arguments: unknown }> = []
+    for (const item of events) {
+      if (item.event.type !== 'tool/call') continue
+      const data = item.event.data as { callId?: unknown; name?: unknown; arguments?: unknown }
+      toolCalls.push({
+        callId: String(data.callId ?? ''),
+        name: String(data.name ?? ''),
+        arguments: data.arguments ?? {},
+      })
+    }
+    return {
+      entry: { ...entry },
+      events: events.map((item) => item.event),
+      toolCalls,
+      tokens: this.sessions.tokenUsageOf(childSessionId),
+    }
+  }
+
+  /** 把子会话提升为独立会话（P4-13）：解除父子关系，保留会话本身。 */
+  promote(childSessionId: string): { promoted: true } {
+    const entry = this.byChild.get(childSessionId)
+    if (entry === undefined) {
+      throw new RpcFailure('subagent-not-found', `subagent "${childSessionId}" not found`, { childSessionId })
+    }
+    this.entries = this.entries.filter((item) => item.childSessionId !== childSessionId)
+    this.byChild.delete(childSessionId)
+    this.persist()
+    eventBus.publishHost('host/session-added', {
+      type: 'host/session-added',
+      sessionId: childSessionId,
+      blank: false,
+      origin: 'promoted',
+    })
+    return { promoted: true }
+  }
+
   interrupt(parentSessionId: string, childSessionId: string): { accepted: true } {
     this.requireParent(parentSessionId)
     const entry = this.requireChild(parentSessionId, childSessionId)
@@ -360,9 +577,31 @@ export class SubagentService {
   }
 }
 
+/** 简单并发信号量（P4-08）。 */
+class Semaphore {
+  private active = 0
+  private readonly queue: Array<() => void> = []
+
+  constructor(private readonly max: number) {}
+
+  async acquire(): Promise<void> {
+    if (this.active < this.max) {
+      this.active += 1
+      return
+    }
+    await new Promise<void>((resolve) => this.queue.push(resolve))
+    this.active += 1
+  }
+
+  release(): void {
+    this.active = Math.max(0, this.active - 1)
+    const next = this.queue.shift()
+    if (next !== undefined) next()
+  }
+}
+
 /** 从 content block 数组里取正文（与 session.prompt 的文本提取同语义）。 */
-function extractText(content: unknown): string {
-  if (!Array.isArray(content)) return ''
+function extractText(content: unknown): string {  if (!Array.isArray(content)) return ''
   return content
     .filter(
       (part) =>

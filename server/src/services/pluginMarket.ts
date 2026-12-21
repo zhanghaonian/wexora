@@ -28,6 +28,8 @@ import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 import { auditLog } from './audit.js'
 import type { PluginWebServerService } from './pluginWebServer.js'
 import { HostEntryTable, evaluateValue, parsePluginPatch, type LoaderRow } from './pluginPatch.js'
+import { PluginSandboxHost } from '../sandbox/PluginSandboxHost.js'
+import type { ToolDefinition } from '../tools/registry.js'
 
 export type PluginSource = 'npm' | 'github' | 'url' | 'local'
 
@@ -75,8 +77,15 @@ export interface InstalledPluginRecord {
    * host 端只注入对应服务，静态扫描发现的未声明能力会拒绝安装。
    */
   permissions: string[]
+  /** 是否在 worker 沙箱里运行 host 入口（`wexora.sandbox`）。 */
+  sandbox: boolean
   /** 插件目录绝对路径。 */
   path: string
+  /** 更新前的备份目录（P6-17 回滚用）。 */
+  backupPath?: string
+  /** 签名 / 公钥（P6-18）。 */
+  signature?: string | null
+  publicKey?: string | null
 }
 
 /** 宿主暴露给 host 插件的服务面（由 index.ts 注入）。 */
@@ -113,6 +122,9 @@ export interface PluginInstallPayload {
    * 不匹配直接拒绝（防供应链投毒 / 下载损坏）。
    */
   integrity?: string
+  /** 签名（base64）与公钥（PEM）；提供时安装前验签（P6-18）。 */
+  signature?: string
+  publicKey?: string
 }
 
 const MANIFEST_VERSION = 1
@@ -208,6 +220,8 @@ interface PackageManifest {
   wexoraBundlePatch: string | null
   /** 插件声明的能力（`wexora.permissions` / `dsh.permissions`）。 */
   wexoraPermissions: string[]
+  /** 是否在 worker 沙箱里运行 host 入口（`wexora.sandbox`）。 */
+  wexoraSandbox: boolean
   topClient: string | null
   topHost: string | null
   main: string | null
@@ -237,6 +251,7 @@ function readPackageManifest(pkg: Record<string, unknown>): PackageManifest {
     wexoraClientPath: asString(clientSection.path),
     wexoraBundlePatch: asString(bundleSection.patch),
     wexoraPermissions: asStringArray(wexora.permissions ?? pkgDsh.permissions),
+    wexoraSandbox: wexora.sandbox === true || pkgDsh.sandbox === true,
     topClient: asString(pkg.client),
     topHost: asString(pkg.host),
     main: asString(pkg.main),
@@ -313,6 +328,20 @@ const PERMISSION_SERVICES: Readonly<Record<string, readonly string[]>> = {
   host: ['settings', 'llm', 'sessions', 'workspace', 'credentials', 'tools', 'events', 'webServer', 'fs'],
 }
 
+/** 沙箱里可注入的宿主服务全集（`*` / `host` 权限时使用）。 */
+const SANDBOX_SERVICES = [
+  'settings',
+  'llm',
+  'sessions',
+  'workspace',
+  'credentials',
+  'fs',
+  'loader',
+  'tools',
+  'events',
+  'webServer',
+] as const
+
 /** 返回允许注入的服务集合；null 表示不限制（旧插件 / `*`）。 */
 function allowedServices(permissions: readonly string[]): Set<string> | null {
   if (permissions.includes('*')) return null
@@ -377,6 +406,8 @@ function buildRecord(
   sourceRef: string | null,
   enabled: boolean,
   integrity: string,
+  signature?: string | null,
+  publicKey?: string | null,
 ): InstalledPluginRecord {
   const name = manifest.name
   const id = sanitizeId(name)
@@ -438,8 +469,11 @@ function buildRecord(
     status: enabled ? 'pending' : 'disabled',
     error: null,
     integrity,
+    ...(signature === undefined || signature === null ? {} : { signature }),
+    ...(publicKey === undefined || publicKey === null ? {} : { publicKey }),
     // 旧插件没有 permissions：按 `['*']` 迁移，但安装时会告警。
     permissions: manifest.wexoraPermissions.length > 0 ? manifest.wexoraPermissions : ['*'],
+    sandbox: manifest.wexoraSandbox,
     path: pkgDir,
   }
 }
@@ -474,7 +508,10 @@ function normalizeRecord(value: unknown): InstalledPluginRecord | null {
     ) as PluginStatus,
     error: asString(value.error),
     integrity: asString(value.integrity),
+    signature: asString(value.signature),
+    publicKey: asString(value.publicKey),
     permissions: asStringArray(value.permissions).length > 0 ? asStringArray(value.permissions) : ['*'],
+    sandbox: value.sandbox === true,
     path: asString(value.path) ?? '',
   }
 }
@@ -768,6 +805,8 @@ export class PluginMarketService {
   private readonly hostServices: PluginHostServices
   private readonly records = new Map<string, InstalledPluginRecord>()
   private readonly fibers = new Map<string, { dispose?: () => Promise<void> }[]>()
+  /** 沙箱插件：plugin id → worker 宿主。 */
+  private readonly sandboxes = new Map<string, PluginSandboxHost>()
   /** patch 行表（含 `dsh-base` 底层）与其逐行加载结果。 */
   private readonly table = new HostEntryTable()
   /** 最近一次 rebuildTable 的冲突/忽略项，供 UI 提示。 */
@@ -1035,7 +1074,35 @@ export class PluginMarketService {
           actual: integrity,
         })
       }
-      const record = buildRecord(manifest, pkgDir, source, sourceRef, enabled, integrity)
+      // 签名校验（P6-18）：提供 signature + publicKey 时验签。
+      if (payload.signature !== undefined && payload.publicKey !== undefined) {
+        let valid = false
+        try {
+          valid = crypto.verify(
+            'sha256',
+            Buffer.from(integrity),
+            payload.publicKey,
+            Buffer.from(payload.signature, 'base64'),
+          )
+        } catch {
+          valid = false
+        }
+        if (!valid) {
+          throw new RpcFailure('signature-invalid', '插件签名校验失败', {
+            signature: payload.signature.slice(0, 16),
+          })
+        }
+      }
+      const record = buildRecord(
+        manifest,
+        pkgDir,
+        source,
+        sourceRef,
+        enabled,
+        integrity,
+        payload.signature ?? null,
+        payload.publicKey ?? null,
+      )
 
       // 静态能力扫描：声明了具体权限的插件，不能用到未声明的高危能力。
       // 旧插件（`['*']`）只告警，避免破坏已有安装。
@@ -1174,6 +1241,106 @@ export class PluginMarketService {
     return { ok: record.integrity === actual, expected: record.integrity, actual }
   }
 
+  /** 更新插件（P6-17）：先备份旧目录，失败自动恢复。 */
+  async update(id: string, version?: string): Promise<InstalledPluginRecord> {
+    const record = this.records.get(id)
+    if (record === undefined) throw new RpcFailure('not-found', `插件未安装：${id}`)
+    const backup = `${record.path}.backup-${Date.now().toString(36)}`
+    if (!isSafePluginPath(this.root, record.path) || !fs.existsSync(record.path)) {
+      throw new RpcFailure('not-found', `插件目录不存在：${id}`)
+    }
+    fs.renameSync(record.path, backup)
+    record.backupPath = backup
+    this.persist()
+    try {
+      const entry = await this.install({
+        source: record.source,
+        name: record.sourceRef ?? record.name,
+        ...(version === undefined ? {} : { version }),
+        overwrite: true,
+        enabled: record.enabled,
+      })
+      fs.rmSync(backup, { recursive: true, force: true })
+      const updated = this.records.get(id)
+      if (updated !== undefined) {
+        updated.backupPath = undefined
+        this.persist()
+      }
+      return entry
+    } catch (error) {
+      // 恢复旧目录。
+      try {
+        const current = this.records.get(id)
+        if (current !== undefined && fs.existsSync(current.path)) {
+          fs.rmSync(current.path, { recursive: true, force: true })
+        }
+        if (fs.existsSync(backup)) fs.renameSync(backup, record.path)
+        record.backupPath = undefined
+        this.persist()
+        this.rebuildTable()
+        await this.reloadAll().catch(() => undefined)
+      } catch {
+        /* 恢复失败时保留 backup 目录，便于人工处理 */
+      }
+      throw error
+    }
+  }
+
+  /** 回滚到更新前的版本（P6-17）。 */
+  async rollback(id: string): Promise<InstalledPluginRecord> {
+    const record = this.records.get(id)
+    if (record === undefined) throw new RpcFailure('not-found', `插件未安装：${id}`)
+    const backup = record.backupPath
+    if (backup === undefined || !fs.existsSync(backup)) {
+      throw new RpcFailure('not-found', `插件 ${id} 没有可回滚的备份`)
+    }
+    if (fs.existsSync(record.path)) fs.rmSync(record.path, { recursive: true, force: true })
+    fs.renameSync(backup, record.path)
+    record.backupPath = undefined
+    this.persist()
+    this.rebuildTable()
+    await this.reloadAll()
+    return cloneRecord(record)
+  }
+
+  /** 插件安全审计（P6-18）：权限声明 / 静态扫描 / 签名。 */
+  audit(id: string): {
+    ok: boolean
+    missing: string[]
+    permissions: string[]
+    integrity: string | null
+    signatureValid: boolean | null
+    required: string[]
+  } {
+    const record = this.records.get(id)
+    if (record === undefined) throw new RpcFailure('not-found', `插件未安装：${id}`)
+    const required = [...scanPluginSource(record.path, record.host ?? record.client)]
+    const missing = required.filter(
+      (permission) => !record.permissions.includes(permission) && !record.permissions.includes('host') && !record.permissions.includes('*'),
+    )
+    let signatureValid: boolean | null = null
+    if (record.signature !== undefined && record.signature !== null && record.publicKey !== undefined && record.publicKey !== null) {
+      try {
+        signatureValid = crypto.verify(
+          'sha256',
+          Buffer.from(record.integrity ?? ''),
+          record.publicKey,
+          Buffer.from(record.signature, 'base64'),
+        )
+      } catch {
+        signatureValid = false
+      }
+    }
+    return {
+      ok: missing.length === 0 && signatureValid !== false,
+      missing,
+      permissions: [...record.permissions],
+      integrity: record.integrity,
+      signatureValid,
+      required,
+    }
+  }
+
   bundle(id: string): { id: string; rev: string; code: string } {
     const record = this.records.get(id)
     if (record === undefined) throw new RpcFailure('not-found', `插件未安装：${id}`)
@@ -1206,6 +1373,7 @@ export class PluginMarketService {
   async dispose(): Promise<void> {
     await this.opening
     for (const id of [...this.fibers.keys()]) await this.unloadHost(id)
+    for (const id of [...this.sandboxes.keys()]) await this.unloadHost(id)
     const ctx = this.hostContext
     this.hostContext = null
     if (ctx !== null) await ctx.fiber.dispose().catch(() => undefined)
@@ -1296,6 +1464,53 @@ export class PluginMarketService {
     }
   }
 
+  /** 沙箱插件：在 worker 里加载 host 入口，工具/路由/事件转发回主进程。 */
+  private async loadSandboxHost(record: InstalledPluginRecord): Promise<void> {
+    const entry = record.host === null ? null : safeEntryPath(record.path, record.host)
+    if (entry === null || !fs.existsSync(entry)) {
+      record.status = 'failed'
+      record.error = `沙箱 host 入口不存在或越界：${record.host ?? ''}`
+      return
+    }
+    const allowed = allowedServices(record.permissions)
+    const services =
+      allowed === null
+        ? [...SANDBOX_SERVICES]
+        : [...allowed].filter((service) => (SANDBOX_SERVICES as readonly string[]).includes(service))
+    const host = new PluginSandboxHost({
+      entry,
+      config: record.config,
+      permissions: record.permissions,
+      services,
+      callService: (service, method, args) => this.callHostService(service, method, args),
+      tools: this.hostServices.tools as unknown as { register(tool: ToolDefinition): void } | undefined,
+      webServer: this.hostServices.webServer,
+      events: this.hostServices.events,
+      dataDir: ensureDataDir(),
+      pluginDir: record.path,
+    })
+    try {
+      await host.ready
+      this.sandboxes.set(record.id, host)
+      record.status = 'loaded'
+      record.error = null
+    } catch (error) {
+      record.status = 'failed'
+      record.error = `沙箱插件加载失败：${messageOf(error)}`
+      await host.dispose().catch(() => undefined)
+    }
+  }
+
+  /** 沙箱 worker 的服务 RPC：从 host context 取真实服务并调用。 */
+  private async callHostService(service: string, method: string, args: unknown[]): Promise<unknown> {
+    const ctx = this.ensureHostContext()
+    const value = ctx.get(service)
+    if (value === undefined) throw new Error(`沙箱服务不可用：${service}`)
+    const fn = (value as Record<string, unknown>)[method]
+    if (typeof fn !== 'function') throw new Error(`沙箱服务方法不存在：${service}.${method}`)
+    return await (fn as (...input: unknown[]) => unknown).apply(value, args)
+  }
+
   private async loadHost(record: InstalledPluginRecord): Promise<void> {
     // 有 patch 的包由行表（loadRow）驱动，这里只处理「包自带插件入口」形态。
     if (record.patch !== null) return
@@ -1303,10 +1518,15 @@ export class PluginMarketService {
       record.status = record.client !== null ? 'client-only' : 'failed'
       return
     }
-    if (this.fibers.has(record.id)) return
+    if (this.fibers.has(record.id) || this.sandboxes.has(record.id)) return
     if (!isSafePluginPath(this.root, record.path)) {
       record.status = 'missing'
       record.error = '插件目录缺失或越界'
+      return
+    }
+    // 沙箱插件：worker 里加载，工具/路由/事件转发回主进程。
+    if (record.sandbox || process.env.WEXORA_PLUGIN_SANDBOX === '1') {
+      await this.loadSandboxHost(record)
       return
     }
     const file = safeEntryPath(record.path, record.host)
@@ -1563,8 +1783,17 @@ export class PluginMarketService {
   }
 
   private async unloadHost(id: string): Promise<void> {
+    const sandbox = this.sandboxes.get(id)
+    if (sandbox !== undefined) {
+      this.sandboxes.delete(id)
+      await sandbox.dispose().catch(() => undefined)
+    }
     const fibers = this.fibers.get(id)
-    if (fibers === undefined) return
+    if (fibers === undefined) {
+      const record = this.records.get(id)
+      if (record !== undefined && record.status === 'loaded') record.status = 'disabled'
+      return
+    }
     this.fibers.delete(id)
     for (const fiber of fibers) {
       try {

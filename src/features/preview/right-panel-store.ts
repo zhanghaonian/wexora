@@ -14,6 +14,8 @@
  * 同一份状态。
  */
 
+import { setFocusMode } from '@/features/layout/focus-mode'
+
 export type RightTabKind = 'guide' | 'files' | 'preview'
 
 export interface RightTab {
@@ -71,6 +73,13 @@ function emit(): void {
     tabs: state.tabs,
     activeId: state.activeId,
   }
+  // 停靠：面板打开时给对话列让出宽度（对齐 0.2.3 的右侧停靠列），会话头因此
+  // 不被遮挡，右上角控制组始终可点。属性挂在 body 上，避开框架对 frame 的重渲染。
+  if (typeof document !== 'undefined') {
+    if (state.open) document.body.setAttribute('data-wexora-right-panel-open', '')
+    else document.body.removeAttribute('data-wexora-right-panel-open')
+  }
+
   for (const listener of [...state.listeners]) listener()
 }
 
@@ -90,6 +99,8 @@ export function openRightPanel(): void {
   const state = ensureState()
   if (state.open) return
   state.open = true
+  // 专注模式会隐藏右栏，打开面板时自动退出，避免「点了没反应」。
+  setFocusMode(false)
   ensureGuideTab()
   emit()
 }

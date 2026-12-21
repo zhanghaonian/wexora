@@ -27,6 +27,8 @@ export interface PluginFailure {
 }
 
 export interface ChatDomainSession {
+  /** 对话域 cordis 上下文；会话头 / 会话标签等需要它读服务。 */
+  ctx: Context
   /** 已应用成功的 entry id。 */
   loaded: string[]
   /** 加载或应用失败的 entry。 */
@@ -134,6 +136,7 @@ async function doBoot(): Promise<ChatDomainSession> {
   }
 
   return {
+    ctx,
     loaded,
     failed,
     connection: base.connection,

@@ -70,6 +70,7 @@
  * ------------------------------------------------------------------ */
 [class*='headerHidden'] {
   display: flex !important;
+  position: relative !important;
   align-items: center !important;
   gap: 8px !important;
   height: 40px !important;
@@ -131,14 +132,20 @@
   flex: none;
   opacity: 0.7;
 }
-/* 4b-2. 会话头右上角：右侧面板（「开始」）控制组。
+/* 4b-2. 会话头右上角：布局控制组（左栏 / 专注模式 / 右栏）。
  *
- * 对齐 0.2.3 `sidebar-right` 的 ExpandButton / PanelChrome：28x28 图标钮、
- * 图标 15px、间距 2px、颜色 label-secondary、hover 走 interactive-bg-hover。
- * 收起态只有一个展开钮（`.wx-hdr-panel`），展开态是三钮组（`.wx-hdr-panel-group`）。
+ * 对齐 dsh 0.2.3「开始」页右上角的三钮组：28x28 图标钮、图标 15px、
+ * 间距 2px、颜色 label-secondary、hover 走 interactive-bg-hover；
+ * 激活态（左栏展开 / 专注模式 / 右栏展开）用 fill-tsp-secondary 底 +
+ * label-primary。三个钮始终成组渲染，状态由 `data-active` 表达。
  */
-.wx-hdr-panel,
-.wx-hdr-panel__btn {
+.wx-hdr-layout {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.wx-hdr-layout__btn {
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -153,22 +160,55 @@
   cursor: pointer;
 }
 
-.wx-hdr-panel svg,
-.wx-hdr-panel__btn svg {
+.wx-hdr-layout__btn svg {
   width: 15px;
   height: 15px;
 }
 
-.wx-hdr-panel:hover,
-.wx-hdr-panel__btn:hover {
+.wx-hdr-layout__btn:hover {
   color: var(--dsw-alias-label-primary);
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
-.wx-hdr-panel-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
+.wx-hdr-layout__btn[data-active='true'] {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-fill-tsp-secondary);
+}
+
+/* 4b-3. 专注模式（右上角「全屏」钮）。
+ *
+ * 隐藏左栏与右侧面板，对话列占满窗口 —— 对齐 dsh 的 pane fullscreen。
+ * 框架 frame 的列宽写在行内 style 上，这里用 !important 覆盖，并把
+ * sidebarCol / detailsCol 整列 display:none（列宽归零仍会画 1px 边框）。
+ *
+ * 选择器必须**只**命中框架的 AppFrame（`pI_x6G_frame`），不能用
+ * `[class*='frame']` 这类子串匹配 —— `R_Yw7q_frame`（图片框）、
+ * `LVzXQa_frame` / `Mbwy4a_frame`（计划 / 提问编辑器行）等同名片段会被
+ * 一起命中，专注模式一开就把它们也压成 0 宽。这里用 `:has(> [class*='sidebarCol'])`
+ * 把范围锁死到三栏 frame 本体。
+ */
+html body[data-wexora-focus] [class*='frame']:has(> [class*='sidebarCol']) {
+  grid-template-columns: 0 minmax(0, 1fr) 0 !important;
+}
+
+html body[data-wexora-focus] [class*='frame']:has(> [class*='sidebarCol']) > [class*='handle'] {
+  display: none !important;
+}
+
+/* 列宽归零后 sidebarCol 仍会画 1px 右边框 / detailsCol 画左边框，
+ * 在对话列边缘留一道竖线；专注模式下直接整列隐藏。 */
+html body[data-wexora-focus] [class*='frame']:has(> [class*='sidebarCol']) > [class*='sidebarCol'],
+html body[data-wexora-focus] [class*='frame']:has(> [class*='sidebarCol']) > [class*='detailsCol'] {
+  display: none !important;
+}
+
+html body[data-wexora-focus] .wxrp-panel {
+  display: none !important;
+}
+
+html body[data-wexora-focus][data-wexora-right-panel-open]
+  [class*='frame']:has(> [class*='sidebarCol']) > [class*='centerCol'] {
+  margin-right: 0 !important;
 }
 
 /* 4c. Agent Bridge 占位视图。 */

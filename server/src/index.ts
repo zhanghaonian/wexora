@@ -23,14 +23,40 @@ import { AgentPresetService } from './services/agent-presets.js'
 import { GoalService, setGoalSessionEventSink } from './services/goals.js'
 import { SkillService } from './services/skills.js'
 import { McpService } from './services/mcp.js'
+import { SubagentService } from './services/subagents.js'
+import { customToolDefinitions } from './services/customTools.js'
+import { runOrchestration } from './services/orchestrator.js'
+import { SchedulerService } from './services/scheduler.js'
+import { TriggerService } from './services/triggers.js'
+import { writeDocx, writeCsv, chartSvg, writeSvg, appendIcs, writeEml } from './services/officeWrite.js'
+import { runNotebook } from './services/notebook.js'
+import { runOcr } from './services/ocr.js'
+import { readClipboard, writeClipboard } from './services/clipboard.js'
+import { captureScreen } from './services/screenshot.js'
+import { openBrowser } from './services/browser.js'
+import { sendImWebhook } from './services/im.js'
+import { installCrashHandlers } from './services/crash.js'
+import { mouseClick, typeText, pressKey } from './services/computer.js'
+import { parseCsv, evaluateSheet, sheetToCsv } from './services/sheet.js'
+import { speak } from './services/tts.js'
+import { withBrowser, closeBrowser } from './services/browserCdp.js'
+import { listWindows, clickWindow } from './services/windows.js'
+import { recordScreen } from './services/screenshot.js'
+import { generateImage } from './services/imageGen.js'
+import { openTunnel, closeTunnel, listTunnels } from './services/tunnel.js'
+import { findSubagentTemplate } from './services/subagentTemplates.js'
 import { JobService } from './services/jobs.js'
 import { WorkflowService } from './services/workflows.js'
 import { ToolRegistry, runWithToolRoot } from './tools/registry.js'
 import {
   checkExecutionGate,
+  currentToolSession,
+  getAgentDepth,
   grantApproval,
   restoreSessionAccessModes,
   runWithAccessModeSession,
+  setJsonMode,
+  setPlanMode,
 } from './services/toolPermissions.js'
 import { filterTools } from './services/memory.js'
 import { setPlanSessionEventSink } from './services/plans.js'
@@ -44,7 +70,7 @@ import { eventBus } from './services/events.js'
 import { auditLog } from './services/audit.js'
 import { compileSchema, objectNode } from './settings/schema.js'
 import type { ClientResponse } from './rpc/protocol.js'
-import { chat, chatStream } from './llm/executor.js'
+import { chat, chatStream, type LlmChunk } from './llm/executor.js'
 
 function envNumber(name: string, fallback: number): number {
   const raw = process.env[name]
@@ -152,6 +178,28 @@ async function main(): Promise<void> {
     applies: 'live',
   })
 
+  // 模型路由：短任务用快模型，长/复杂任务用强模型；未配置时沿用会话选择。
+  for (const ns of ['agent-fast-model', 'agent-strong-model']) {
+    settings.register({
+      ns,
+      schema: compileSchema(
+        objectNode({
+          provider: { type: 'string', meta: {} },
+          model: { type: 'string', meta: {} },
+        }),
+      ),
+      base: { provider: 'deepseek', model: 'deepseek-chat' },
+      applies: 'live',
+    })
+  }
+  // 模型回退链：逗号分隔的 `provider/model`，首包前失败时依次尝试。
+  settings.register({
+    ns: 'agent-fallback-models',
+    schema: compileSchema(objectNode({ models: { type: 'string', meta: {} } })),
+    base: { models: '' },
+    applies: 'live',
+  })
+
   // 客户端各域写入的偏好命名空间。缺一个，对应界面就会「写了但存不上」——
   // 例如 ui-onboarding 缺失会让模型页的内测声明永远确认不了。
   for (const ns of [
@@ -185,6 +233,28 @@ async function main(): Promise<void> {
     base: { preference: 'system' },
     applies: 'live',
   })
+  // 首次引导的偏好：默认称呼 / 提示音 / 默认工作区 / 默认角色。
+  // 引导弹框只写这里；会话创建与系统提示词按这里的值生效。
+  settings.register({
+    ns: 'wexora-onboarding',
+    schema: compileSchema(
+      objectNode({
+        address: { type: 'string', meta: {} },
+        sound: { type: 'string', meta: {} },
+        soundEnabled: { type: 'boolean', meta: {} },
+        defaultWorkspaceId: { type: 'string', meta: {} },
+        defaultAgentPreset: { type: 'string', meta: {} },
+      }),
+    ),
+    base: {
+      address: '你',
+      sound: 'ethereal',
+      soundEnabled: true,
+      defaultWorkspaceId: '',
+      defaultAgentPreset: '',
+    },
+    applies: 'live',
+  })
   // 工作流 LLM 选择（engine.ts 的 llm 节点用）；未配置时回退 deepseek。
   settings.register({
     ns: 'workflow',
@@ -195,17 +265,45 @@ async function main(): Promise<void> {
     base: { provider: 'deepseek', model: 'deepseek-chat' },
     applies: 'live',
   })
+  // 工作流变量 / secret（P5-06）：节点里用 `{{secrets.KEY}}` 引用。
+  settings.register({
+    ns: 'workflow-secrets',
+    schema: compileSchema(objectNode({
+      secrets: { type: 'object', meta: {} },
+    })),
+    base: { secrets: {} },
+    applies: 'live',
+  })
+  // 工作流允许清单（P5-13）：逗号分隔的工作流 id；空 = 不限制。
+  settings.register({
+    ns: 'workflow-allowlist',
+    schema: compileSchema(objectNode({
+      allowed: { type: 'string', meta: {} },
+    })),
+    base: { allowed: '' },
+    applies: 'live',
+  })
 
   const workspace = new WorkspaceService()
   const agentPresets = new AgentPresetService()
   const goals = new GoalService()
   const skills = new SkillService()
+  skills.startWatcher()
   // registryRef 提前声明：MCP 工具面变化时要重新注册到 agent 工具表。
   let registryRef!: ToolRegistry
   const mcp = new McpService(() => {
     void registryRef?.registerMcpTools()
-  })
+  }, credentials)
   const jobs = new JobService()
+  // 后台任务完成通知（P5-10）：host 面事件，前端 / 托盘可订阅。
+  jobs.setFinishListener((job) => {
+    eventBus.publishHost('host/job-finished', {
+      type: 'host/job-finished',
+      jobId: job.id,
+      status: job.status,
+      name: job.name,
+    })
+  })
 
   // 统一的 LLM 调用入口（会话与工作流共用）。
   const runLlm = (provider: string, model: string, messages: Array<{ role: string; content: string }>, system?: string) => {
@@ -240,8 +338,29 @@ async function main(): Promise<void> {
   // 工具注册中心与工作流互相引用，用延迟绑定打破循环。
   // plans 也在之后构造，checkpoint 的审批等待同样延迟绑定。
   let plansRef: import('./services/plans.js').PlanService | undefined
-  const workflows = new WorkflowService({
+  let subagentsRef: SubagentService | undefined
+  // 显式标注类型：构造参数里通过延迟绑定引用了 workflows 自身，
+  // 不标注会让 TS 把类型推断成 any（TS7022/TS7023）。
+  const workflows: WorkflowService = new WorkflowService({
     tools: { run: (name, args) => registryRef.run(name, args) },
+    secrets: (() => {
+      const value = settings.value<{ secrets?: Record<string, unknown> }>('workflow-secrets')
+      const secrets = value?.secrets ?? {}
+      return Object.fromEntries(
+        Object.entries(secrets)
+          .filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+          .map(([key, item]) => [key, item]),
+      )
+    })(),
+    isAllowed: (workflowId) => {
+      const value = settings.value<{ allowed?: string }>('workflow-allowlist')
+      const raw = typeof value?.allowed === 'string' ? value.allowed : ''
+      const allowed = raw
+        .split(',')
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0)
+      return allowed.length === 0 || allowed.includes(workflowId)
+    },
     llm: {
       chat: async (messages, system) => {
         // 工作流 LLM 可配置：settings 里 workflow.provider / workflow.model
@@ -268,14 +387,1240 @@ async function main(): Promise<void> {
       const outcome = await plansRef.waitForApproval(approval.approvalId)
       return outcome === 'allowed-once' && approve !== undefined ? approve : node.default_decision
     },
+    runSubagent: async ({ runId, prompt, role, tools }) => {
+      if (subagentsRef === undefined) return { skipped: true, reason: '子智能体服务未就绪' }
+      let sessionId = ''
+      try {
+        sessionId = workflows.getRun(runId).sessionId
+      } catch {
+        /* run 记录尚未落库 */
+      }
+      const result = await subagentsRef.runAndWait(sessionId, prompt, {
+        ...(role === undefined ? {} : { role }),
+        ...(tools === undefined ? {} : { toolAllowlist: tools }),
+      })
+      return { childSessionId: result.childSessionId, status: result.status, text: result.text }
+    },
+    runSubworkflow: async ({ id, inputs }) => {
+      let sessionId = ''
+      try {
+        sessionId = workflows.getRun(id).sessionId
+      } catch {
+        /* 子工作流没有父 run 记录 */
+      }
+      const run = await workflows.run(id, inputs, sessionId)
+      return { runId: run.runId, status: run.status, outputs: run.outputs }
+    },
   })
   const registry = new ToolRegistry(skills, mcp, jobs, workflows)
   registryRef = registry
+  // 定时调度（P5-08）：每 30s 检查到期任务。
+  const scheduler = new SchedulerService({
+    run: (workflowId, inputs) => workflows.run(workflowId, inputs, ''),
+  })
+  scheduler.start()
+  // 事件触发（P5-09）：文件 / 消息 / webhook。
+  const triggers = new TriggerService({
+    run: (workflowId, inputs) => workflows.run(workflowId, inputs, ''),
+  })
+  triggers.start()
   void registry.registerMcpTools().catch(() => undefined)
   // 任务板与问答：todo_write / ask_user_question。
   // register 内部会 allowTool（两者都无需审批）。
   registry.register(TODO_TOOL)
   registry.register(QUESTION_TOOL)
+  // 自定义 HTTP 工具（P3-13）：启动时注册，创建 / 删除后下次启动生效。
+  for (const definition of customToolDefinitions()) registry.register(definition)
+
+  // 技能沉淀（P6-12）：把成功做法写成可复用技能。
+  registry.register({
+    name: 'skill_capture',
+    description:
+      '把本次任务中验证有效的做法沉淀为可复用技能（名称 + 说明 + 步骤 + 触发词）。只在确有复用价值时使用。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '技能名（小写短横线）' },
+        description: { type: 'string', description: '一句话说明' },
+        instruction: { type: 'string', description: '完整步骤 / 注意事项' },
+        triggers: { type: 'array', items: { type: 'string' }, description: '触发词' },
+        allowed_tools: { type: 'array', items: { type: 'string' }, description: '需要的工具' },
+      },
+      required: ['name', 'description', 'instruction'],
+    },
+    run: async (args) => {
+      const name = typeof args.name === 'string' ? args.name.trim() : ''
+      const description = typeof args.description === 'string' ? args.description.trim() : ''
+      const instruction = typeof args.instruction === 'string' ? args.instruction.trim() : ''
+      if (name.length === 0 || description.length === 0 || instruction.length === 0) {
+        return { content: 'name / description / instruction 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'required fields' } }
+      }
+      try {
+        const skill = skills.create({
+          name,
+          description,
+          instruction,
+          ...(Array.isArray(args.triggers) ? { triggers: args.triggers.filter((item): item is string => typeof item === 'string') } : {}),
+          ...(Array.isArray(args.allowed_tools) ? { allowed_tools: args.allowed_tools.filter((item): item is string => typeof item === 'string') } : {}),
+        })
+        return { output: { id: skill.id, name: skill.name }, content: `已创建技能：${skill.name}` }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'SKILL_CAPTURE_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  // 计划模式：模型先提交计划，用户批准后才允许写 / 执行。
+  // 与 PlanService 共用 `setPlanMode` 状态；批准 / 拒绝 / 取消由 plans.ts 清状态。
+  registry.register({
+    name: 'plan_mode',
+    description:
+      '进入或退出计划模式。进入时提交一份计划提案（title + summary + items），用户批准后才能执行写文件 / 编辑 / shell 等工具；退出前必须已有批准的计划。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        active: { type: 'boolean', description: 'true = 进入计划模式并提交提案；false = 退出计划模式' },
+        title: { type: 'string', description: '计划标题（active=true 时必填）' },
+        summary: { type: 'string', description: '计划摘要' },
+        items: {
+          type: 'array',
+          description: '计划事项',
+          items: {
+            type: 'object',
+            properties: {
+              content: { type: 'string' },
+              note: { type: 'string' },
+            },
+            required: ['content'],
+          },
+        },
+      },
+      required: ['active'],
+    },
+    run: async (args) => {
+      const sessionId = currentToolSession()
+      if (sessionId === undefined) {
+        return { content: 'plan_mode 需要所属会话', isError: true, error: { code: 'NO_SESSION', message: 'no session' } }
+      }
+      if (args.active !== true) {
+        const current = plansRef?.projection(sessionId)
+        if (current?.proposal.status !== 'approved') {
+          return {
+            content: '计划尚未批准，不能退出计划模式',
+            isError: true,
+            error: { code: 'PLAN_NOT_APPROVED', message: 'plan not approved' },
+          }
+        }
+        setPlanMode(sessionId, false)
+        return { output: { active: false }, content: '已退出计划模式' }
+      }
+      const title = typeof args.title === 'string' ? args.title.trim() : ''
+      if (title.length === 0) {
+        return { content: '进入计划模式需要 title', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'title required' } }
+      }
+      if (plansRef === undefined) {
+        return { content: '计划服务不可用', isError: true, error: { code: 'PLAN_UNAVAILABLE', message: 'plans unavailable' } }
+      }
+      const items = Array.isArray(args.items)
+        ? args.items
+            .filter((item): item is { content: string; note?: string } => {
+              return item !== null && typeof item === 'object' && typeof (item as { content?: unknown }).content === 'string'
+            })
+            .map((item) => ({
+              content: item.content,
+              ...(typeof item.note === 'string' ? { note: item.note } : {}),
+            }))
+        : []
+      const result = plansRef.start(
+        sessionId,
+        title,
+        typeof args.summary === 'string' ? args.summary : '',
+        items,
+      )
+      setPlanMode(sessionId, true)
+      return {
+        output: result.proposal,
+        content: `计划已提交，等待批准：${title}`,
+      }
+    },
+  })
+
+  // 模型可调用的子任务：派发一个子会话，等它结束后把最终文本回给父模型。
+  // 深度限制 2，避免 task → task → task 无限递归。
+  registry.register({
+    name: 'task',
+    description:
+      '派发一个子任务给子智能体（独立会话、独立上下文），等待它完成后返回最终文本。适合把可并行的调研 / 实现 / 审查工作拆出去；不要用它做简单的一步操作。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        description: { type: 'string', description: '子任务的一句话说明' },
+        prompt: { type: 'string', description: '交给子智能体的完整任务说明' },
+        context: { type: 'string', description: '可选：父任务摘要 / 约束，拼在任务前' },
+        role: { type: 'string', description: '可选：子智能体角色名（如「审查员」「实现者」）' },
+        template: { type: 'string', description: '可选：子智能体模板名（researcher / implementer / reviewer / planner 或自定义）' },
+        tools: {
+          type: 'array',
+          description: '可选：子智能体工具面裁剪，只允许这些工具名',
+          items: { type: 'string' },
+        },
+        retry: { type: 'integer', minimum: 0, maximum: 3, description: '失败重试次数（默认 0）' },
+        maxTokens: { type: 'integer', minimum: 1, description: '子智能体输出 token 配额' },
+        isolation: {
+          type: 'string',
+          enum: ['shared', 'worktree'],
+          description: 'shared = 共享工作区；worktree = git worktree 隔离（非 git 工作区自动回退）',
+        },
+      },
+      required: ['description', 'prompt'],
+    },
+    run: async (args) => {
+      const parentSessionId = currentToolSession()
+      if (parentSessionId === undefined) {
+        return { content: 'task 需要所属会话', isError: true, error: { code: 'NO_SESSION', message: 'no session' } }
+      }
+      const depth = getAgentDepth(parentSessionId)
+      if (depth >= 2) {
+        return {
+          content: '子智能体嵌套过深（最多 2 层）',
+          isError: true,
+          error: { code: 'TASK_DEPTH_LIMIT', message: 'depth limit' },
+        }
+      }
+      const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
+      if (prompt.length === 0) {
+        return { content: 'task 需要 prompt', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'prompt required' } }
+      }
+      const selection = sessions.currentSelection(parentSessionId)
+      const template = typeof args.template === 'string' ? findSubagentTemplate(args.template) : undefined
+      const tools =
+        Array.isArray(args.tools) && args.tools.length > 0
+          ? args.tools.filter((item): item is string => typeof item === 'string')
+          : template?.tools
+      try {
+        const result = await subagents.runAndWait(parentSessionId, prompt, {
+          selection,
+          depth: depth + 1,
+          ...(typeof args.context === 'string'
+            ? { context: args.context }
+            : template === undefined
+              ? {}
+              : { context: template.prompt }),
+          ...(typeof args.role === 'string'
+            ? { role: args.role }
+            : template === undefined
+              ? {}
+              : { role: template.name }),
+          ...(tools === undefined ? {} : { toolAllowlist: tools }),
+          ...(typeof args.retry === 'number' ? { retry: args.retry } : {}),
+          ...(typeof args.maxTokens === 'number' ? { maxTokens: args.maxTokens } : {}),
+          ...(args.isolation === 'worktree' ? { isolation: 'worktree' as const } : {}),
+        })
+        const failed = result.status === 'error' || result.status === 'aborted'
+        return {
+          output: result,
+          content:
+            result.text.length > 0
+              ? result.text
+              : `子任务结束（${result.status}），没有返回正文`,
+          ...(failed
+            ? { isError: true, error: { code: 'SUBAGENT_FAILED', message: result.status } }
+            : {}),
+        }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'TASK_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  // 并行子任务（P4-02）：一次派发多个子智能体，最多 4 个并发。
+  registry.register({
+    name: 'task_parallel',
+    description:
+      '并行派发多个子任务给子智能体，最多 4 个并发；所有子任务结束后按输入顺序返回结果。适合互不依赖的调研 / 多文件实现 / 多方案评审。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tasks: {
+          type: 'array',
+          description: '子任务列表',
+          items: {
+            type: 'object',
+            properties: {
+              description: { type: 'string' },
+              prompt: { type: 'string' },
+              role: { type: 'string' },
+              context: { type: 'string' },
+            },
+            required: ['description', 'prompt'],
+          },
+        },
+        maxConcurrency: { type: 'integer', minimum: 1, maximum: 4, description: '并发上限，默认 4' },
+      },
+      required: ['tasks'],
+    },
+    run: async (args) => {
+      const parentSessionId = currentToolSession()
+      if (parentSessionId === undefined) {
+        return { content: 'task_parallel 需要所属会话', isError: true, error: { code: 'NO_SESSION', message: 'no session' } }
+      }
+      const depth = getAgentDepth(parentSessionId)
+      if (depth >= 2) {
+        return { content: '子智能体嵌套过深（最多 2 层）', isError: true, error: { code: 'TASK_DEPTH_LIMIT', message: 'depth limit' } }
+      }
+      const rawTasks = Array.isArray(args.tasks) ? args.tasks : []
+      const tasks = rawTasks
+        .filter((item): item is { description: string; prompt: string; role?: string; context?: string } => {
+          return (
+            item !== null &&
+            typeof item === 'object' &&
+            typeof (item as { prompt?: unknown }).prompt === 'string' &&
+            (item as { prompt: string }).prompt.trim().length > 0
+          )
+        })
+        .slice(0, 8)
+      if (tasks.length === 0) {
+        return { content: 'task_parallel 需要至少一个任务', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'tasks required' } }
+      }
+      const limit = Math.max(1, Math.min(4, typeof args.maxConcurrency === 'number' ? args.maxConcurrency : 4))
+      const selection = sessions.currentSelection(parentSessionId)
+      const results: Array<{ description: string; childSessionId: string; text: string; status: string; error?: string }> = []
+      let cursor = 0
+      const workers = Array.from({ length: Math.min(limit, tasks.length) }, async () => {
+        for (;;) {
+          const index = cursor
+          cursor += 1
+          if (index >= tasks.length) return
+          const task = tasks[index] as { description: string; prompt: string; role?: string; context?: string }
+          try {
+            const result = await subagents.runAndWait(parentSessionId, task.prompt, {
+              selection,
+              depth: depth + 1,
+              ...(task.role === undefined ? {} : { role: task.role }),
+              ...(task.context === undefined ? {} : { context: task.context }),
+            })
+            results[index] = {
+              description: task.description,
+              childSessionId: result.childSessionId,
+              text: result.text,
+              status: result.status,
+            }
+          } catch (error) {
+            results[index] = {
+              description: task.description,
+              childSessionId: '',
+              text: '',
+              status: 'error',
+              error: error instanceof Error ? error.message : String(error),
+            }
+          }
+        }
+      })
+      await Promise.all(workers)
+      const failed = results.filter((item) => item.status === 'error' || item.status === 'aborted').length
+      return {
+        output: { results },
+        content: results
+          .map((item, index) => `[${index + 1}] ${item.description}（${item.status}）\n${item.text || item.error || ''}`)
+          .join('\n\n'),
+        ...(failed > 0 ? { isError: true, error: { code: 'SUBAGENT_PARTIAL_FAILED', message: `${failed}/${results.length} 失败` } } : {}),
+      }
+    },
+  })
+
+  // 多智能体编排（P4-14）：角色轮转，直到 [done] 或达到轮次上限。
+  registry.register({
+    name: 'orchestrate',
+    description:
+      '多智能体协作：给定任务和若干角色（如研究员 / 实现者 / 审查员），按顺序轮转，每个角色看到之前的讨论，直到某个角色输出 [done] 或达到轮次上限。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: '要协作完成的任务' },
+        roles: {
+          type: 'array',
+          description: '角色列表',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string', description: '角色名' },
+              prompt: { type: 'string', description: '角色职责 / 人设' },
+            },
+            required: ['name', 'prompt'],
+          },
+        },
+        maxRounds: { type: 'integer', minimum: 1, maximum: 10, description: '最大轮次，默认 3' },
+      },
+      required: ['task', 'roles'],
+    },
+    run: async (args) => {
+      const parentSessionId = currentToolSession()
+      if (parentSessionId === undefined) {
+        return { content: 'orchestrate 需要所属会话', isError: true, error: { code: 'NO_SESSION', message: 'no session' } }
+      }
+      const depth = getAgentDepth(parentSessionId)
+      if (depth >= 2) {
+        return { content: '子智能体嵌套过深（最多 2 层）', isError: true, error: { code: 'TASK_DEPTH_LIMIT', message: 'depth limit' } }
+      }
+      const task = typeof args.task === 'string' ? args.task.trim() : ''
+      const roles = Array.isArray(args.roles)
+        ? args.roles
+            .filter((item): item is { name: string; prompt: string } => {
+              return (
+                item !== null &&
+                typeof item === 'object' &&
+                typeof (item as { name?: unknown }).name === 'string' &&
+                typeof (item as { prompt?: unknown }).prompt === 'string'
+              )
+            })
+            .slice(0, 6)
+        : []
+      if (task.length === 0 || roles.length === 0) {
+        return { content: 'orchestrate 需要 task 和 roles', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'task/roles required' } }
+      }
+      const selection = sessions.currentSelection(parentSessionId)
+      try {
+        const result = await runOrchestration({
+          task,
+          roles,
+          ...(typeof args.maxRounds === 'number' ? { maxRounds: args.maxRounds } : {}),
+          runner: async ({ role, transcript }) => {
+            const response = await subagents.runAndWait(parentSessionId, `${role.prompt}\n\n请基于上面的讨论继续。`, {
+              selection,
+              depth: depth + 1,
+              role: role.name,
+              context: transcript,
+            })
+            return response.text
+          },
+        })
+        return {
+          output: result,
+          content: result.transcript,
+          ...(result.status === 'failed' ? { isError: true, error: { code: 'ORCHESTRATION_FAILED', message: result.error ?? 'failed' } } : {}),
+        }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'ORCHESTRATION_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  registry.register({
+    name: 'goal',
+    description: '更新当前会话的目标状态：complete（完成并停止自动续跑）、pause（暂停）、resume（继续）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['complete', 'pause', 'resume'] },
+        reason: { type: 'string', description: '可选说明' },
+      },
+      required: ['action'],
+    },
+    run: async (args) => {
+      const sessionId = currentToolSession()
+      if (sessionId === undefined) {
+        return { content: 'goal 需要所属会话', isError: true, error: { code: 'NO_SESSION', message: 'no session' } }
+      }
+      const projection = goals.projection(sessionId)
+      if (projection === null) {
+        return { content: '当前会话没有目标', isError: true, error: { code: 'NO_GOAL', message: 'no goal' } }
+      }
+      const ref = { id: projection.goal.id, revision: projection.goal.revision }
+      try {
+        if (args.action === 'complete') goals.complete(sessionId, ref)
+        else if (args.action === 'pause') goals.pause(sessionId, ref)
+        else goals.resume(sessionId, ref)
+        return { output: { action: args.action }, content: `目标已 ${String(args.action)}` }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'GOAL_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  // JSON 输出模式：OpenAI 兼容协议会带 response_format=json_object。
+  registry.register({
+    name: 'json_mode',
+    description: '切换 JSON 输出模式。开启后模型应只输出合法 JSON；用于需要程序解析的结构化结果。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        active: { type: 'boolean', description: 'true = 开启 JSON 输出；false = 关闭' },
+      },
+      required: ['active'],
+    },
+    run: async (args) => {
+      const sessionId = currentToolSession()
+      if (sessionId === undefined) {
+        return { content: 'json_mode 需要所属会话', isError: true, error: { code: 'NO_SESSION', message: 'no session' } }
+      }
+      setJsonMode(sessionId, args.active === true)
+      return { output: { active: args.active === true }, content: args.active === true ? '已开启 JSON 输出' : '已关闭 JSON 输出' }
+    },
+  })
+
+  // ---------------------------------------------------------- 办公 / 多模态工具（P7）
+  registry.register({
+    name: 'document_ingest',
+    description: '把 PDF / DOCX / XLSX / PPTX / 文本文件解析成文本并写入知识库，之后可用 memory_search 检索。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '文件路径' },
+        workspace_id: { type: 'string', description: '可选：工作区 id；不传则存全局' },
+      },
+      required: ['path'],
+    },
+    run: async (args) => {
+      if (memory === undefined) {
+        return { content: '记忆服务不可用', isError: true, error: { code: 'MEMORY_UNAVAILABLE', message: 'memory unavailable' } }
+      }
+      const target = typeof args.path === 'string' ? args.path : ''
+      if (target.trim().length === 0) {
+        return { content: 'path 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'path required' } }
+      }
+      try {
+        const result = memory.ingestFile(target, typeof args.workspace_id === 'string' ? args.workspace_id : undefined)
+        return { output: result, content: `已解析 ${result.kind}：${result.chunks} 个片段` }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'DOCUMENT_INGEST_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  registry.register({
+    name: 'office_write',
+    description: '生成办公文件：docx（段落 / 标题）或 csv（二维表）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        format: { type: 'string', enum: ['docx', 'csv'] },
+        paragraphs: {
+          type: 'array',
+          description: 'docx 段落',
+          items: {
+            type: 'object',
+            properties: {
+              text: { type: 'string' },
+              heading: { type: 'boolean' },
+            },
+            required: ['text'],
+          },
+        },
+        rows: { type: 'array', description: 'csv 二维表', items: { type: 'array', items: {} } },
+      },
+      required: ['path', 'format'],
+    },
+    run: async (args) => {
+      const target = typeof args.path === 'string' ? args.path : ''
+      const format = args.format === 'csv' ? 'csv' : 'docx'
+      try {
+        if (format === 'docx') {
+          const paragraphs = Array.isArray(args.paragraphs)
+            ? args.paragraphs
+                .filter((item): item is { text: string; heading?: boolean } => {
+                  return item !== null && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string'
+                })
+                .map((item) => ({ text: item.text, ...(item.heading === true ? { heading: true } : {}) }))
+            : []
+          writeDocx(target, paragraphs)
+          return { output: { path: target, format, paragraphs: paragraphs.length }, content: `已生成 DOCX：${target}` }
+        }
+        const rows = Array.isArray(args.rows)
+          ? args.rows.map((row) => (Array.isArray(row) ? row.map((cell) => String(cell ?? '')) : [String(row ?? '')]))
+          : []
+        writeCsv(target, rows)
+        return { output: { path: target, format, rows: rows.length }, content: `已生成 CSV：${target}` }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'OFFICE_WRITE_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  registry.register({
+    name: 'chart_svg',
+    description: '生成柱状图 / 折线图的 SVG 文件。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        type: { type: 'string', enum: ['bar', 'line'] },
+        title: { type: 'string' },
+        labels: { type: 'array', items: { type: 'string' } },
+        values: { type: 'array', items: { type: 'number' } },
+      },
+      required: ['path', 'labels', 'values'],
+    },
+    run: async (args) => {
+      const target = typeof args.path === 'string' ? args.path : ''
+      const labels = Array.isArray(args.labels) ? args.labels.map((item) => String(item)) : []
+      const values = Array.isArray(args.values) ? args.values.map((item) => Number(item)).filter((item) => Number.isFinite(item)) : []
+      if (labels.length === 0 || values.length === 0) {
+        return { content: 'labels / values 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'labels/values required' } }
+      }
+      try {
+        const svg = chartSvg({
+          type: args.type === 'line' ? 'line' : 'bar',
+          title: typeof args.title === 'string' ? args.title : '图表',
+          labels,
+          values,
+        })
+        writeSvg(target, svg)
+        return { output: { path: target, type: args.type === 'line' ? 'line' : 'bar' }, content: `已生成图表：${target}` }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'CHART_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  registry.register({
+    name: 'notebook_exec',
+    description: '在临时目录执行 Python / Node 代码，返回 stdout / stderr / 退出码。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        language: { type: 'string', enum: ['python', 'node'] },
+        code: { type: 'string' },
+        timeout_ms: { type: 'integer', minimum: 1000, maximum: 120000 },
+      },
+      required: ['language', 'code'],
+    },
+    run: async (args) => {
+      const language = args.language === 'node' ? 'node' : 'python'
+      const code = typeof args.code === 'string' ? args.code : ''
+      if (code.trim().length === 0) {
+        return { content: 'code 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'code required' } }
+      }
+      try {
+        const result = await runNotebook({
+          language,
+          code,
+          ...(typeof args.timeout_ms === 'number' ? { timeoutMs: args.timeout_ms } : {}),
+        })
+        return {
+          output: result,
+          content: `退出码 ${result.exitCode ?? 'null'}${result.timedOut ? '（超时）' : ''}\nSTDOUT:\n${result.stdout}\nSTDERR:\n${result.stderr}`,
+          ...(result.exitCode !== 0 || result.timedOut
+            ? { isError: true, error: { code: 'NOTEBOOK_FAILED', message: result.stderr.slice(0, 300) } }
+            : {}),
+        }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'NOTEBOOK_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  registry.register({
+    name: 'ocr',
+    description: '用系统 tesseract 识别图片文字（需要本机安装 tesseract）。',
+    inputSchema: {
+      type: 'object',
+      properties: { path: { type: 'string' } },
+      required: ['path'],
+    },
+    run: async (args) => {
+      const target = typeof args.path === 'string' ? args.path : ''
+      if (target.trim().length === 0) {
+        return { content: 'path 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'path required' } }
+      }
+      const result = await runOcr(target)
+      return {
+        output: result,
+        content: result.available ? result.text : `OCR 不可用：${result.error ?? ''}`,
+        ...(result.available ? {} : { isError: true, error: { code: 'OCR_UNAVAILABLE', message: result.error ?? 'tesseract unavailable' } }),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'calendar_add',
+    description: '把事件追加到 ICS 日历文件（可被 Outlook / 系统日历导入）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        title: { type: 'string' },
+        start: { type: 'string', description: 'ISO 时间' },
+        end: { type: 'string', description: 'ISO 时间' },
+        description: { type: 'string' },
+        location: { type: 'string' },
+      },
+      required: ['path', 'title', 'start', 'end'],
+    },
+    run: async (args) => {
+      const target = typeof args.path === 'string' ? args.path : ''
+      const title = typeof args.title === 'string' ? args.title : ''
+      const start = typeof args.start === 'string' ? args.start : ''
+      const end = typeof args.end === 'string' ? args.end : ''
+      if (target.length === 0 || title.length === 0 || start.length === 0 || end.length === 0) {
+        return { content: 'path / title / start / end 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'required' } }
+      }
+      try {
+        appendIcs(target, {
+          title,
+          start,
+          end,
+          ...(typeof args.description === 'string' ? { description: args.description } : {}),
+          ...(typeof args.location === 'string' ? { location: args.location } : {}),
+        })
+        return { output: { path: target }, content: `已写入日历：${target}` }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'CALENDAR_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  registry.register({
+    name: 'email_draft',
+    description: '生成 .eml 邮件草稿（不发送）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        to: { type: 'string' },
+        subject: { type: 'string' },
+        body: { type: 'string' },
+        cc: { type: 'string' },
+      },
+      required: ['path', 'to', 'subject', 'body'],
+    },
+    run: async (args) => {
+      const target = typeof args.path === 'string' ? args.path : ''
+      const to = typeof args.to === 'string' ? args.to : ''
+      const subject = typeof args.subject === 'string' ? args.subject : ''
+      const body = typeof args.body === 'string' ? args.body : ''
+      if (target.length === 0 || to.length === 0 || subject.length === 0 || body.length === 0) {
+        return { content: 'path / to / subject / body 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'required' } }
+      }
+      try {
+        writeEml(target, { to, subject, body, ...(typeof args.cc === 'string' ? { cc: args.cc } : {}) })
+        return { output: { path: target }, content: `已生成邮件草稿：${target}` }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'EMAIL_DRAFT_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  registry.register({
+    name: 'image_svg',
+    description: '生成简单 SVG 图片（矩形 / 圆 / 文本 / 线条）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        width: { type: 'integer', minimum: 16, maximum: 4096 },
+        height: { type: 'integer', minimum: 16, maximum: 4096 },
+        elements: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', enum: ['rect', 'circle', 'text', 'line'] },
+              x: { type: 'number' },
+              y: { type: 'number' },
+              width: { type: 'number' },
+              height: { type: 'number' },
+              r: { type: 'number' },
+              x2: { type: 'number' },
+              y2: { type: 'number' },
+              text: { type: 'string' },
+              fill: { type: 'string' },
+              stroke: { type: 'string' },
+            },
+            required: ['type'],
+          },
+        },
+      },
+      required: ['path', 'elements'],
+    },
+    run: async (args) => {
+      const target = typeof args.path === 'string' ? args.path : ''
+      const width = typeof args.width === 'number' ? args.width : 800
+      const height = typeof args.height === 'number' ? args.height : 600
+      const elements = Array.isArray(args.elements) ? args.elements : []
+      if (elements.length === 0) {
+        return { content: 'elements 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'elements required' } }
+      }
+      const parts = [`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">`, `<rect width="${width}" height="${height}" fill="#fff"/>`]
+      for (const raw of elements) {
+        if (raw === null || typeof raw !== 'object') continue
+        const item = raw as Record<string, unknown>
+        const fill = typeof item.fill === 'string' ? item.fill : '#4f7cff'
+        const stroke = typeof item.stroke === 'string' ? item.stroke : 'none'
+        if (item.type === 'rect') {
+          parts.push(`<rect x="${Number(item.x ?? 0)}" y="${Number(item.y ?? 0)}" width="${Number(item.width ?? 10)}" height="${Number(item.height ?? 10)}" fill="${fill}" stroke="${stroke}"/>`)
+        } else if (item.type === 'circle') {
+          parts.push(`<circle cx="${Number(item.x ?? 0)}" cy="${Number(item.y ?? 0)}" r="${Number(item.r ?? 10)}" fill="${fill}" stroke="${stroke}"/>`)
+        } else if (item.type === 'line') {
+          parts.push(`<line x1="${Number(item.x ?? 0)}" y1="${Number(item.y ?? 0)}" x2="${Number(item.x2 ?? 0)}" y2="${Number(item.y2 ?? 0)}" stroke="${fill}" stroke-width="2"/>`)
+        } else if (item.type === 'text') {
+          parts.push(`<text x="${Number(item.x ?? 0)}" y="${Number(item.y ?? 0)}" font-family="sans-serif" font-size="16" fill="${fill}">${String(item.text ?? '').replace(/[<&]/g, '')}</text>`)
+        }
+      }
+      parts.push('</svg>')
+      try {
+        writeSvg(target, parts.join('\n'))
+        return { output: { path: target }, content: `已生成 SVG：${target}` }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'IMAGE_SVG_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  registry.register({
+    name: 'clipboard_read',
+    description: '读取 Windows 剪贴板文本（仅 Windows）。',
+    inputSchema: { type: 'object', properties: {} },
+    run: async () => {
+      const result = await readClipboard()
+      return {
+        output: result,
+        content: result.ok ? result.text : `剪贴板不可用：${result.error ?? ''}`,
+        ...(result.ok ? {} : { isError: true, error: { code: 'CLIPBOARD_UNAVAILABLE', message: result.error ?? '' } }),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'clipboard_write',
+    description: '把文本写入 Windows 剪贴板（仅 Windows）。',
+    inputSchema: {
+      type: 'object',
+      properties: { text: { type: 'string' } },
+      required: ['text'],
+    },
+    run: async (args) => {
+      const text = typeof args.text === 'string' ? args.text : ''
+      if (text.length === 0) {
+        return { content: 'text 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'text required' } }
+      }
+      const result = await writeClipboard(text)
+      return {
+        output: result,
+        content: result.ok ? '已写入剪贴板' : `剪贴板不可用：${result.error ?? ''}`,
+        ...(result.ok ? {} : { isError: true, error: { code: 'CLIPBOARD_UNAVAILABLE', message: result.error ?? '' } }),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'screenshot',
+    description: '截取 Windows 主屏幕并保存为 PNG（仅 Windows）。',
+    inputSchema: {
+      type: 'object',
+      properties: { path: { type: 'string', description: '输出 PNG 路径' } },
+      required: ['path'],
+    },
+    run: async (args) => {
+      const target = typeof args.path === 'string' ? args.path : ''
+      if (target.trim().length === 0) {
+        return { content: 'path 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'path required' } }
+      }
+      const result = await captureScreen(target)
+      return {
+        output: result,
+        content: result.ok ? `已截图：${target}` : `截图失败：${result.error ?? ''}`,
+        ...(result.ok ? {} : { isError: true, error: { code: 'SCREENSHOT_FAILED', message: result.error ?? '' } }),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'browser_open',
+    description: '用系统默认浏览器打开一个 http(s) URL（最小版浏览器自动化）。',
+    inputSchema: {
+      type: 'object',
+      properties: { url: { type: 'string' } },
+      required: ['url'],
+    },
+    run: async (args) => {
+      const url = typeof args.url === 'string' ? args.url : ''
+      const result = openBrowser(url)
+      return {
+        output: result,
+        content: result.ok ? `已打开浏览器：${url}` : `打开失败：${result.error ?? ''}`,
+        ...(result.ok ? {} : { isError: true, error: { code: 'BROWSER_OPEN_FAILED', message: result.error ?? '' } }),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'im_send',
+    description: '向飞书 / 钉钉 / 企微等 IM webhook 发送一条文本消息。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'webhook URL' },
+        text: { type: 'string', description: '消息文本' },
+      },
+      required: ['url', 'text'],
+    },
+    run: async (args) => {
+      const url = typeof args.url === 'string' ? args.url : ''
+      const text = typeof args.text === 'string' ? args.text : ''
+      if (url.length === 0 || text.length === 0) {
+        return { content: 'url / text 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'required' } }
+      }
+      const result = await sendImWebhook(url, text)
+      return {
+        output: result,
+        content: result.ok ? '已发送 IM 消息' : `发送失败：${result.error ?? `HTTP ${result.status ?? ''}`}`,
+        ...(result.ok ? {} : { isError: true, error: { code: 'IM_SEND_FAILED', message: result.error ?? 'failed' } }),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'mouse_click',
+    description: '在屏幕坐标 (x, y) 模拟鼠标左键点击（仅 Windows）。',
+    inputSchema: {
+      type: 'object',
+      properties: { x: { type: 'number' }, y: { type: 'number' } },
+      required: ['x', 'y'],
+    },
+    run: async (args) => {
+      const x = Number(args.x)
+      const y = Number(args.y)
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return { content: 'x / y 必须是数字', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'x/y required' } }
+      }
+      const result = await mouseClick(x, y)
+      return {
+        output: result,
+        content: result.ok ? `已点击 (${x}, ${y})` : `点击失败：${result.error ?? ''}`,
+        ...(result.ok ? {} : { isError: true, error: { code: 'MOUSE_FAILED', message: result.error ?? '' } }),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'type_text',
+    description: '向当前焦点窗口模拟键盘输入文本（仅 Windows）。',
+    inputSchema: {
+      type: 'object',
+      properties: { text: { type: 'string' } },
+      required: ['text'],
+    },
+    run: async (args) => {
+      const text = typeof args.text === 'string' ? args.text : ''
+      if (text.length === 0) {
+        return { content: 'text 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'text required' } }
+      }
+      const result = await typeText(text)
+      return {
+        output: result,
+        content: result.ok ? '已输入文本' : `输入失败：${result.error ?? ''}`,
+        ...(result.ok ? {} : { isError: true, error: { code: 'TYPE_FAILED', message: result.error ?? '' } }),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'key_press',
+    description: '模拟单个按键，如 {ENTER} / {TAB} / {ESC}（仅 Windows）。',
+    inputSchema: {
+      type: 'object',
+      properties: { key: { type: 'string' } },
+      required: ['key'],
+    },
+    run: async (args) => {
+      const key = typeof args.key === 'string' ? args.key : ''
+      const result = await pressKey(key)
+      return {
+        output: result,
+        content: result.ok ? `已按键：${key}` : `按键失败：${result.error ?? ''}`,
+        ...(result.ok ? {} : { isError: true, error: { code: 'KEY_FAILED', message: result.error ?? '' } }),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'sheet_calc',
+    description: '读取 CSV，求值公式（SUM/AVG/MIN/MAX/COUNT/IF/ROUND/ABS/四则运算），写回计算结果 CSV。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '输入 CSV 路径' },
+        output: { type: 'string', description: '可选：输出 CSV 路径；默认覆盖输入' },
+      },
+      required: ['path'],
+    },
+    run: async (args) => {
+      const target = typeof args.path === 'string' ? args.path : ''
+      const output = typeof args.output === 'string' && args.output.length > 0 ? args.output : target
+      if (target.length === 0) {
+        return { content: 'path 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'path required' } }
+      }
+      try {
+        const text = fs.readFileSync(target, 'utf8')
+        const result = evaluateSheet(parseCsv(text))
+        fs.mkdirSync(path.dirname(output), { recursive: true })
+        fs.writeFileSync(output, sheetToCsv(result.grid), 'utf8')
+        return {
+          output: result,
+          content: `已求值 ${result.formulas} 个公式，写入 ${output}${result.errors.length > 0 ? `；${result.errors.length} 个错误：${result.errors.map((item) => `${item.cell}=${item.error}`).join(', ')}` : ''}`,
+          ...(result.errors.length > 0 ? { isError: true, error: { code: 'SHEET_FORMULA_ERROR', message: result.errors[0]?.error ?? '' } } : {}),
+        }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'SHEET_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  registry.register({
+    name: 'tts',
+    description: '用 Windows SAPI 朗读文本（仅 Windows）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string' },
+        rate: { type: 'integer', minimum: -10, maximum: 10 },
+        volume: { type: 'integer', minimum: 0, maximum: 100 },
+      },
+      required: ['text'],
+    },
+    run: async (args) => {
+      const text = typeof args.text === 'string' ? args.text : ''
+      const result = await speak(text, {
+        ...(typeof args.rate === 'number' ? { rate: args.rate } : {}),
+        ...(typeof args.volume === 'number' ? { volume: args.volume } : {}),
+      })
+      return {
+        output: result,
+        content: result.ok ? '已开始朗读' : `朗读失败：${result.error ?? ''}`,
+        ...(result.ok ? {} : { isError: true, error: { code: 'TTS_FAILED', message: result.error ?? '' } }),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'browser_cdp',
+    description: '驱动 Chrome / Edge：open（打开 URL）、click（点击坐标）、type（输入文本）、eval（执行 JS）、text（读取页面文本）、close。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['open', 'click', 'type', 'eval', 'text', 'close'] },
+        url: { type: 'string' },
+        x: { type: 'number' },
+        y: { type: 'number' },
+        text: { type: 'string' },
+        expression: { type: 'string' },
+      },
+      required: ['action'],
+    },
+    run: async (args) => {
+      const action = typeof args.action === 'string' ? args.action : ''
+      try {
+        if (action === 'close') {
+          closeBrowser()
+          return { output: { closed: true }, content: '已关闭浏览器' }
+        }
+        const result = await withBrowser(async (browser) => {
+          if (action === 'open') {
+            await browser.navigate(String(args.url ?? ''))
+            return { url: String(args.url ?? '') }
+          }
+          if (action === 'click') {
+            await browser.click(Number(args.x ?? 0), Number(args.y ?? 0))
+            return { clicked: [Number(args.x ?? 0), Number(args.y ?? 0)] }
+          }
+          if (action === 'type') {
+            await browser.typeText(String(args.text ?? ''))
+            return { typed: String(args.text ?? '').length }
+          }
+          if (action === 'eval') {
+            return { value: await browser.evaluate(String(args.expression ?? '')) }
+          }
+          if (action === 'text') {
+            return { text: await browser.pageText() }
+          }
+          throw new Error(`unknown action: ${action}`)
+        })
+        return { output: result, content: JSON.stringify(result).slice(0, 4_000) }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'BROWSER_CDP_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  registry.register({
+    name: 'window_list',
+    description: '列出当前 Windows 可见窗口（标题 / PID / 位置 / 大小）。',
+    inputSchema: { type: 'object', properties: {} },
+    run: async () => {
+      const result = await listWindows()
+      return {
+        output: result,
+        content: result.ok ? JSON.stringify(result.windows) : `枚举失败：${result.error ?? ''}`,
+        ...(result.ok ? {} : { isError: true, error: { code: 'WINDOW_LIST_FAILED', message: result.error ?? '' } }),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'window_click',
+    description: '按窗口标题激活并点击窗口中心（仅 Windows）。',
+    inputSchema: {
+      type: 'object',
+      properties: { title: { type: 'string' } },
+      required: ['title'],
+    },
+    run: async (args) => {
+      const title = typeof args.title === 'string' ? args.title : ''
+      const result = await clickWindow(title)
+      return {
+        output: result,
+        content: result.ok ? `已点击窗口：${title}` : `点击失败：${result.error ?? ''}`,
+        ...(result.ok ? {} : { isError: true, error: { code: 'WINDOW_CLICK_FAILED', message: result.error ?? '' } }),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'screen_record',
+    description: '按 fps 截取屏幕帧到目录（仅 Windows），返回帧数。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dir: { type: 'string' },
+        duration_ms: { type: 'integer', minimum: 500, maximum: 300_000 },
+        fps: { type: 'integer', minimum: 1, maximum: 10 },
+      },
+      required: ['dir'],
+    },
+    run: async (args) => {
+      const dir = typeof args.dir === 'string' ? args.dir : ''
+      const result = await recordScreen(dir, typeof args.duration_ms === 'number' ? args.duration_ms : 5_000, typeof args.fps === 'number' ? args.fps : 2)
+      return {
+        output: result,
+        content: result.ok ? `已录制 ${result.frames} 帧到 ${dir}` : `录制失败：${result.error ?? ''}`,
+        ...(result.ok ? {} : { isError: true, error: { code: 'SCREEN_RECORD_FAILED', message: result.error ?? '' } }),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'image_generate',
+    description: '调用文生图 API 生成图片（需要 WEXORA_IMAGE_API_KEY / OPENAI_API_KEY）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string' },
+        path: { type: 'string' },
+        model: { type: 'string' },
+        size: { type: 'string' },
+      },
+      required: ['prompt', 'path'],
+    },
+    run: async (args) => {
+      const result = await generateImage({
+        prompt: typeof args.prompt === 'string' ? args.prompt : '',
+        path: typeof args.path === 'string' ? args.path : '',
+        ...(typeof args.model === 'string' ? { model: args.model } : {}),
+        ...(typeof args.size === 'string' ? { size: args.size } : {}),
+      })
+      return {
+        output: result,
+        content: result.ok ? `已生成图片：${result.path}` : `生成失败：${result.error ?? ''}`,
+        ...(result.ok ? {} : { isError: true, error: { code: 'IMAGE_GENERATE_FAILED', message: result.error ?? '' } }),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'ssh_tunnel',
+    description: '建立 / 关闭 / 列出 SSH 端口转发（open / close / list）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['open', 'close', 'list'] },
+        host: { type: 'string' },
+        port: { type: 'number' },
+        user: { type: 'string' },
+        local_port: { type: 'number' },
+        id: { type: 'string' },
+      },
+      required: ['action'],
+    },
+    run: async (args) => {
+      const action = typeof args.action === 'string' ? args.action : ''
+      try {
+        if (action === 'list') return { output: listTunnels(), content: JSON.stringify(listTunnels()) }
+        if (action === 'close') {
+          const removed = closeTunnel(String(args.id ?? ''))
+          return { output: { removed }, content: removed ? '已关闭隧道' : '隧道不存在' }
+        }
+        if (action === 'open') {
+          const tunnel = await openTunnel({
+            host: String(args.host ?? ''),
+            port: Number(args.port ?? 0),
+            ...(typeof args.user === 'string' ? { user: args.user } : {}),
+            ...(typeof args.local_port === 'number' ? { localPort: args.local_port } : {}),
+          })
+          return { output: tunnel, content: `隧道已建立：127.0.0.1:${tunnel.localPort} -> ${tunnel.host}:${tunnel.port}` }
+        }
+        return { content: `unknown action: ${action}`, isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'action' } }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'SSH_TUNNEL_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
 
   // ---------------------------------------------------------- 插件市场（真实安装）
   // 下载 / 解压到 <dataDir>/plugins/<id>/，host 端用 cordis Context 加载，
@@ -336,18 +1681,80 @@ async function main(): Promise<void> {
     })
   }
 
+  /** 回退链：`agent-fallback-models` 的 `provider/model` 列表 + 默认模型。 */
+  const fallbackModels = (): Array<{ provider: string; model: string }> => {
+    const value = settings.value<{ models?: string }>('agent-fallback-models')
+    const raw = typeof value?.models === 'string' ? value.models : ''
+    const out: Array<{ provider: string; model: string }> = []
+    for (const entry of raw.split(',')) {
+      const item = entry.trim()
+      if (item.length === 0) continue
+      const slash = item.indexOf('/')
+      if (slash <= 0 || slash >= item.length - 1) continue
+      const provider = item.slice(0, slash)
+      const model = item.slice(slash + 1)
+      if (!llm.registered(provider)) continue
+      out.push({ provider, model })
+    }
+    return out
+  }
+
   const executor: LlmExecutor = {
     chatStream: async function* (request) {
-      const route = llm.resolveRoute(request.provider)
-      yield* chatStream({
-        provider: request.provider,
-        model: request.model,
-        messages: request.messages,
-        signal: request.signal,
-        route: { api: route.api, baseURL: route.baseURL, apiKey: route.apiKey },
-        ...(request.tools === undefined ? {} : { tools: request.tools }),
-        ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }),
+      const run = (provider: string, model: string) => {
+        const route = llm.resolveRoute(provider)
+        return chatStream({
+          provider,
+          model,
+          messages: request.messages,
+          signal: request.signal,
+          route: { api: route.api, baseURL: route.baseURL, apiKey: route.apiKey },
+          ...(request.tools === undefined ? {} : { tools: request.tools }),
+          ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }),
+          ...(request.jsonMode === undefined ? {} : { jsonMode: request.jsonMode }),
+          cacheControl: route.api === 'anthropic-messages',
+        })
+      }
+      const chain: Array<{ provider: string; model: string }> = [
+        { provider: request.provider, model: request.model },
+        ...fallbackModels(),
+      ]
+      const fallback = llm.defaultSelection()
+      if (fallback !== undefined) chain.push({ provider: fallback.provider, model: fallback.model })
+      const seen = new Set<string>()
+      const unique = chain.filter((item) => {
+        const key = `${item.provider}/${item.model}`
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
       })
+
+      let lastFinish: LlmChunk | undefined
+      let lastError: unknown
+      for (const selection of unique) {
+        let yielded = false
+        let failed = false
+        try {
+          for await (const chunk of run(selection.provider, selection.model)) {
+            // 首包前失败才允许切备用模型；已经吐过正文就不再重试，避免重复副作用。
+            if (chunk.type === 'finish' && chunk.reason.kind === 'error' && !yielded) {
+              failed = true
+              lastFinish = chunk
+              break
+            }
+            if (chunk.type !== 'usage' && chunk.type !== 'finish') yielded = true
+            yield chunk
+          }
+        } catch (error) {
+          if (yielded) throw error
+          failed = true
+          lastError = error
+        }
+        if (yielded) return
+        if (!failed) return
+      }
+      if (lastFinish !== undefined) yield lastFinish
+      else if (lastError !== undefined) throw lastError
     },
   }
 
@@ -374,8 +1781,10 @@ async function main(): Promise<void> {
         if (!gate.ok) {
           if (gate.code === 'TOOL_APPROVAL_REQUIRED' && plans !== undefined) {
             const reason = typeof gate.details?.reason === 'string' ? gate.details.reason : undefined
+            sessionsRef?.setState(sessionId, 'waiting-approval')
             const approval = plans.requestApproval({ sessionId, toolName: name, reason, arguments: args })
             const outcome = await plans.waitForApproval(approval.approvalId)
+            sessionsRef?.setState(sessionId, 'running')
             if (outcome === 'timeout') {
               // 超时后审批帧还挂着：主动撤销，否则待办卡一直留到会话结束。
               plans.cancelApproval(sessionId, approval.approvalId)
@@ -430,6 +1839,88 @@ async function main(): Promise<void> {
       questionService.cancel(sessionId)
       plansRef?.cancelAllForSession?.(sessionId)
     },
+    // 目标循环：目标 active 且未到 maxGoalRounds 时，自动发起下一轮。
+    goalLoop: (sessionId) => {
+      const projection = goals.projection(sessionId)
+      if (projection === null) return undefined
+      const { goal, roundsStarted } = projection
+      if (goal.phase !== 'active') return undefined
+      if (roundsStarted >= goal.maxGoalRounds) return undefined
+      try {
+        goals.markRoundStarted(sessionId, { id: goal.id, revision: goal.revision })
+      } catch {
+        return undefined
+      }
+      return `继续完成目标：${goal.objective}\n（第 ${roundsStarted + 1}/${goal.maxGoalRounds} 轮；完成后调用 goal 工具结束，或明确说明已完成。）`
+    },
+    // 上下文压缩：把被裁剪的旧消息交给 LLM 生成短摘要。
+    summarize: async (sessionId, messages) => {
+      const selection =
+        sessionsRef?.currentSelection(sessionId) ??
+        llm.defaultSelection() ??
+        { provider: 'deepseek', model: 'deepseek-chat' }
+      const text = messages
+        .map((message) => `${message.role}: ${message.content}`)
+        .join('\n')
+        .slice(0, 12_000)
+      const reply = await runLlm(selection.provider, selection.model, [
+        {
+          role: 'user',
+          content: [
+            '请把下面的对话历史压缩成不超过 300 字的中文摘要。',
+            '保留：关键事实、用户决定、文件路径、已完成 / 未完成事项、失败原因。',
+            '不要解释你在做什么，只输出摘要本身。',
+            '',
+            text,
+          ].join('\n'),
+        },
+      ])
+      return reply.text
+    },
+    // 模型路由：短任务走快模型，长/复杂任务走强模型。
+    routeSelection: ({ content, tools, primary }) => {
+      const pick = (ns: string): { provider: string; model: string } | undefined => {
+        const value = settings.value<{ provider?: string; model?: string }>(ns)
+        if (
+          value !== undefined &&
+          typeof value.provider === 'string' &&
+          typeof value.model === 'string' &&
+          value.model.length > 0 &&
+          llm.registered(value.provider)
+        ) {
+          return { provider: value.provider, model: value.model }
+        }
+        return undefined
+      }
+      const complex = content.length > 8_000 || /代码|重构|架构|设计|review|调试/i.test(content)
+      if (complex) return pick('agent-strong-model') ?? primary
+      if (content.length < 80 && tools.length === 0) return pick('agent-fast-model') ?? primary
+      return primary
+    },
+    // 完成后自评：检查任务是否真正完成，结果落 session/reflection。
+    reflect: async (sessionId, transcript) => {
+      const selection =
+        sessionsRef?.currentSelection(sessionId) ??
+        llm.defaultSelection() ??
+        { provider: 'deepseek', model: 'deepseek-chat' }
+      const reply = await runLlm(selection.provider, selection.model, [
+        {
+          role: 'user',
+          content: [
+            '你是任务审查员。请检查下面的执行记录，判断任务是否真正完成。',
+            '只输出不超过 200 字的中文结论：已完成什么、还缺什么、下一步建议。',
+            '不要复述过程，不要输出 Markdown 标题。',
+            '',
+            transcript,
+          ].join('\n'),
+        },
+      ])
+      return reply.text
+    },
+    // 自动记忆抽取：启发式，不调用 LLM；只挑带信号的短句。
+    memoryExtract: (_sessionId, messages) => {
+      memory?.extractFromTranscript(messages)
+    },
   }
   if (memory !== undefined) {
     // 记忆提示注入：sessions.ts 需要 `memoryPrompt(sessionId, text, workspaceId)`
@@ -437,8 +1928,20 @@ async function main(): Promise<void> {
     // 不影响现有行为。见交付说明里的待办。
     ;(enhancements as SessionEnhancements & {
       memoryPrompt?: (sessionId: string, text: string, workspaceId?: string) => string
-    }).memoryPrompt = (sessionId, text, workspaceId) =>
-      memory.buildPrompt({ sessionId, text, ...(workspaceId === undefined ? {} : { workspaceId }) })
+    }).memoryPrompt = (sessionId, text, workspaceId) => {
+      // 首次引导设置的默认称呼：每轮都注入，保证「用你喜欢的称呼」稳定生效。
+      const address = settings.value<{ address?: string }>('wexora-onboarding').address
+      const addressPrompt =
+        typeof address === 'string' && address.trim().length > 0
+          ? `# 用户称呼\n在回复中用「${address.trim()}」称呼用户。`
+          : ''
+      const memoryPrompt = memory.buildPrompt({
+        sessionId,
+        text,
+        ...(workspaceId === undefined ? {} : { workspaceId }),
+      })
+      return [addressPrompt, memoryPrompt].filter((part) => part.length > 0).join('\n\n')
+    }
   }
 
   // 计划 / 审批事件同步落进会话事件流（session.history 才看得到审计对）。
@@ -470,6 +1973,10 @@ async function main(): Promise<void> {
     generateSessionTitle,
   )
   sessionsRef = sessions
+  // 子智能体服务：subagent RPC 与模型可调用的 task 工具共用同一份，
+  // 避免两个实例各自订阅事件流 / 维护父子目录。
+  const subagents = new SubagentService(sessions)
+  subagentsRef = subagents
   // 侧栏工作区分组按「最近活跃」倒序：workspace 输出前用会话 updatedAt 排序。
   workspace.setSessionOrderSource((sessionId) => sessions.updatedAtOf(sessionId))
 
@@ -508,6 +2015,9 @@ async function main(): Promise<void> {
     plans,
     tasks,
     memory,
+    subagents,
+    scheduler,
+    triggers,
     tools: registry,
   })
 
@@ -525,10 +2035,13 @@ async function main(): Promise<void> {
       console.warn('[wexora-server] 写入 server-token 失败：', error)
     }
   }
+  const disposeCrashHandlers = installCrashHandlers()
   const server = createServer({
     host,
     port,
     webServer: pluginWebServer,
+    triggers: { fire: (id, inputs) => triggers.fire(id, inputs) },
+    shares: { get: (token) => sessions.shared(token) },
     ...(serverToken === undefined || serverToken.length === 0 ? {} : { token: serverToken }),
     ...(plans === undefined
       ? {}
@@ -550,6 +2063,11 @@ async function main(): Promise<void> {
     console.log(`[wexora-server] 收到 ${signal}，关闭中…`)
     void mcp.closeAll()
     void jobs.shutdown()
+    scheduler.stop()
+    triggers.stop()
+    skills.stopWatcher()
+    disposeCrashHandlers()
+    subagents.dispose()
     void pluginMarket?.dispose()
     server.close(() => process.exit(0))
     setTimeout(() => process.exit(0), 3000).unref()

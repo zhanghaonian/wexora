@@ -21,8 +21,13 @@ import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 import { RpcFailure } from '../rpc/protocol.js'
 import { eventBus } from './events.js'
 import { parseArguments } from '../llm/executor.js'
-import { clearSessionApprovals, runWithToolSignal } from './toolPermissions.js'
+import { clearSessionApprovals, isJsonMode, permissionOf, runWithToolSignal } from './toolPermissions.js'
 import { redactSecrets, redactValue } from '../utils/redact.js'
+import { recordToolCall } from './toolStats.js'
+import { estimateCost } from '../llm/pricing.js'
+import { recordUsage } from './usage.js'
+import { recordTurn, recordError } from './metrics.js'
+import { delay as retryDelay, isCircuitOpen, recordToolOutcome, retryDecision } from './toolRetry.js'
 
 export interface SessionEvent {
   type: string
@@ -64,6 +69,39 @@ export interface SessionRecord {
    * 避免把「tool_calls 没有对应 tool 结果」的半截上下文喂给下一轮。
    */
   llmMessages?: LlmMessage[]
+  /**
+   * 上下文压缩摘要：旧回合被裁剪时由 LLM 生成的摘要，下一轮作为
+   * system 片段注入。与 `llmMessages` 分开存，避免摘要被再次裁剪。
+   */
+  historySummary?: string
+  /** 创建该会话时的系统提示版本（审计 / 回归用）。 */
+  promptVersion?: string
+  /** 会话状态机：idle / running / waiting-approval / error。 */
+  state?: 'idle' | 'running' | 'waiting-approval' | 'error'
+  /** 回合检查点（最近 10 个），用于回滚到某次用户输入之前。 */
+  checkpoints?: SessionCheckpoint[]
+  /** 子智能体工具面裁剪：非空时只允许这些工具。 */
+  toolAllowlist?: string[]
+  /** 最近一个回合累计的输出 token（子智能体配额用）。 */
+  turnTokens?: number
+  /** 附件（P7-01 / P7-02）。 */
+  attachments?: Array<{ id: string; name: string; mimeType: string; size: number; path: string }>
+  /** 会话管理（P8-02）。 */
+  pinned?: boolean
+  starred?: boolean
+  tags?: string[]
+  /** 分享（P8-04）。 */
+  share?: { token: string; createdAt: number; expiresAt?: number }
+}
+
+export interface SessionCheckpoint {
+  id: string
+  createdAt: number
+  turn: number
+  messagesLength: number
+  seq: number
+  llmMessages: LlmMessage[]
+  historySummary?: string
 }
 
 export interface SessionSummary {
@@ -91,7 +129,16 @@ export interface SessionTitleGenerator {
 export interface ToolCall {
   id: string
   name: string
-  arguments: Record<string, unknown>
+  /** 原始 JSON 字符串（模型直出）或已解析的对象（executor 归一化后）。 */
+  arguments: string | Record<string, unknown>
+}
+
+/** 工具执行结果（流式执行时先缓存，等 assistant/message 后按顺序回灌）。 */
+interface ToolExecResult {
+  call: ToolCall
+  callEvent: SessionEvent
+  toolContent: string
+  isError: boolean
 }
 
 /** 助手内容块（与框架 content block 同形；tool-call 的 arguments 是原始 JSON 字符串）。 */
@@ -117,6 +164,8 @@ export type LlmChunk =
 export interface LlmMessage {
   role: string
   content: string
+  /** 多模态图片（P7-01）：base64 + mimeType。 */
+  images?: Array<{ data: string; mimeType: string }>
   tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>
   tool_call_id?: string
 }
@@ -128,6 +177,8 @@ export interface SessionLlmRequest {
   signal?: AbortSignal
   tools?: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>
   reasoningEffort?: string
+  /** JSON 输出模式（OpenAI 兼容协议的 response_format=json_object）。 */
+  jsonMode?: boolean
 }
 
 /** LLM 执行器：由上层注入（index.ts 装配真实的适配层）。 */
@@ -163,6 +214,32 @@ export interface SessionEnhancements {
    * 用于撤销挂起的问答 / 工具审批，否则工具循环会等到 10 分钟超时。
    */
   onCancel?: (sessionId: string) => void
+  /**
+   * 目标循环：回合结束后返回下一轮 prompt（或 undefined 表示停止）。
+   * 由 index.ts 接到 GoalService；达到 maxGoalRounds / 目标非 active 时停止。
+   */
+  goalLoop?: (sessionId: string) => string | undefined
+  /**
+   * 上下文压缩：把被裁剪的旧消息交给 LLM 生成摘要。
+   * 返回空串表示放弃（保留原截断行为）。
+   */
+  summarize?: (sessionId: string, messages: LlmMessage[]) => Promise<string>
+  /**
+   * 模型路由：按本轮输入 / 工具面选择实际使用的模型。
+   * 返回 undefined 表示沿用会话选择。
+   */
+  routeSelection?: (input: {
+    content: string
+    tools: string[]
+    primary: { provider: string; model: string; reasoningEffort?: string }
+  }) => { provider: string; model: string; reasoningEffort?: string } | undefined
+  /**
+   * 完成后自评：回合里有工具调用时调用，返回一段反思文本。
+   * 返回空串 / undefined 表示不记录。
+   */
+  reflect?: (sessionId: string, transcript: string) => Promise<string | undefined>
+  /** 回合结束后抽取候选长期记忆（启发式，不调用 LLM）。 */
+  memoryExtract?: (sessionId: string, messages: Array<{ role: string; content: string }>) => void
 }
 
 // ------------------------------------------------------------------ 消息构造
@@ -398,7 +475,8 @@ export class SessionService {
 
   list(_payload?: unknown): { items: SessionSummary[] } {
     const items = [...this.records]
-      .sort((a, b) => b.updatedAt - a.updatedAt)
+      // 置顶优先，其次最近活跃（P8-02）。
+      .sort((a, b) => Number(b.pinned === true) - Number(a.pinned === true) || b.updatedAt - a.updatedAt)
       .map((r) => this.summary(r))
     return { items }
   }
@@ -408,13 +486,21 @@ export class SessionService {
     if (needle.length === 0) return { items: [], hasMore: false }
     const items: Array<{ sessionId: string; snippet: string }> = []
     for (const record of this.records) {
-      const title = record.title.toLowerCase()
-      const last = record.messages.filter((m) => m.role === 'user').at(-1)?.content ?? ''
-      const haystack = `${title}\n${last}`
-      const index = haystack.toLowerCase().indexOf(needle)
-      if (index < 0) continue
-      const start = Math.max(0, index - 40)
-      const snippet = haystack.slice(start, start + 200)
+      // 全文搜索（P8-01）：标题 + 所有消息（含工具结果）。
+      const haystacks = [record.title, ...record.messages.map((message) => message.content)]
+      let hit = -1
+      let source = ''
+      for (const text of haystacks) {
+        const index = text.toLowerCase().indexOf(needle)
+        if (index >= 0) {
+          hit = index
+          source = text
+          break
+        }
+      }
+      if (hit < 0) continue
+      const start = Math.max(0, hit - 40)
+      const snippet = source.slice(start, start + 200)
       items.push({ sessionId: record.sessionId, snippet: truncate(snippet, 240) })
       if (items.length >= 20) break
     }
@@ -444,6 +530,8 @@ export class SessionService {
       createdAt: now,
       running: false,
       blank: true,
+      promptVersion: SYSTEM_PROMPT_VERSION,
+      state: 'idle',
     }
     this.records.push(record)
     this.dirty.add(record.sessionId)
@@ -506,6 +594,8 @@ export class SessionService {
       title: source.title.length > 0 ? `${source.title} (副本)` : '',
       // 继承了有意义的标题就不要再自动生成；空白副本保留自动标题资格。
       titleAuto: source.title.length > 0 ? false : source.titleAuto,
+      // 分享 token 不能跟着分叉走。
+      share: undefined,
     }
     this.records.push(forked)
     this.dirty.add(forked.sessionId)
@@ -528,6 +618,147 @@ export class SessionService {
     this.dirty.add(sessionId)
     this.persist()
     return { selected: record.model }
+  }
+
+  /** 设置会话状态（审批等待 / 错误 / 空闲）。 */
+  setState(sessionId: string, state: NonNullable<SessionRecord['state']>): void {
+    const record = this.records.find((item) => item.sessionId === sessionId)
+    if (record === undefined) return
+    record.state = state
+    this.dirty.add(sessionId)
+  }
+
+  /** 子智能体工具面裁剪；undefined 表示不限制。 */
+  setToolAllowlist(sessionId: string, tools: string[] | undefined): void {
+    const record = this.records.find((item) => item.sessionId === sessionId)
+    if (record === undefined) return
+    record.toolAllowlist = tools === undefined ? undefined : [...new Set(tools)]
+    this.dirty.add(sessionId)
+  }
+
+  /** 最近一个回合的输出 token（子智能体配额用）。 */
+  tokenUsageOf(sessionId: string): number {
+    return this.records.find((item) => item.sessionId === sessionId)?.turnTokens ?? 0
+  }
+
+  /** 改会话工作目录（子智能体 worktree 隔离用）。 */
+  setCwd(sessionId: string, cwd: string): void {
+    const record = this.records.find((item) => item.sessionId === sessionId)
+    if (record === undefined) return
+    record.cwd = cwd
+    this.dirty.add(sessionId)
+    this.persist()
+  }
+
+  /**
+   * 保存附件（P7-01 / P7-02）：base64 / data URL -> `<dataDir>/attachments/<session>/`。
+   * 返回 attachmentId，`session.prompt` 的 content 里用 `{type:'image', attachmentId}` 引用。
+   */
+  attachment(
+    sessionId: string,
+    input: { name?: string; mimeType?: string; data?: string },
+  ): { attachmentId: string; name: string; mimeType: string; size: number; path: string } {
+    const record = this.record(sessionId)
+    const raw = String(input.data ?? '')
+    if (raw.length === 0) throw new RpcFailure('bad-request', 'data is required', { issues: ['data is required'] })
+    const comma = raw.startsWith('data:') ? raw.indexOf(',') : -1
+    const base64 = comma >= 0 ? raw.slice(comma + 1) : raw
+    const buffer = Buffer.from(base64, 'base64')
+    if (buffer.length === 0) throw new RpcFailure('bad-request', 'attachment data is empty', { issues: ['empty'] })
+    if (buffer.length > 20 * 1024 * 1024) {
+      throw new RpcFailure('attachment-too-large', 'attachment exceeds 20MB', { bytes: buffer.length })
+    }
+    const mimeType = String(input.mimeType ?? 'application/octet-stream')
+    const ext = mimeType.split('/')[1]?.split('+')[0]?.replace(/[^a-z0-9]/gi, '') ?? 'bin'
+    const id = `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    const dir = path.join(ensureDataDir(), 'attachments', sessionId)
+    fs.mkdirSync(dir, { recursive: true })
+    const target = path.join(dir, `${id}.${ext}`)
+    fs.writeFileSync(target, buffer)
+    const attachment = {
+      id,
+      name: String(input.name ?? `attachment.${ext}`),
+      mimeType,
+      size: buffer.length,
+      path: target,
+    }
+    record.attachments = [...(record.attachments ?? []), attachment]
+    this.dirty.add(sessionId)
+    this.persist()
+    return { attachmentId: id, name: attachment.name, mimeType, size: buffer.length, path: target }
+  }
+
+  /** 读取附件元数据。 */
+  attachmentOf(sessionId: string, attachmentId: string): { id: string; name: string; mimeType: string; size: number; path: string } | undefined {
+    return this.records.find((item) => item.sessionId === sessionId)?.attachments?.find((item) => item.id === attachmentId)
+  }
+
+  /** 读会话状态；旧记录没有 state 时按 running 推导。 */
+  stateOf(sessionId: string): 'idle' | 'running' | 'waiting-approval' | 'error' {
+    const record = this.records.find((item) => item.sessionId === sessionId)
+    if (record === undefined) return 'idle'
+    if (record.state !== undefined) return record.state
+    return record.running ? 'running' : 'idle'
+  }
+
+  /**
+   * 恢复上次回合：取 `llmMessages` 里最后一条用户消息重发。
+   * 用于崩溃 / 取消后想接着跑，而不是让用户重新描述任务。
+   */
+  resume(sessionId: string): { accepted: true } {
+    const record = this.record(sessionId)
+    if (record.running) throw new RpcFailure('session-busy', 'session is running', { sessionId })
+    const lastUser = [...(record.llmMessages ?? [])].reverse().find((message) => message.role === 'user')
+    if (lastUser === undefined) {
+      throw new RpcFailure('session-no-history', 'session has no user message to resume', { sessionId })
+    }
+    void this.prompt(sessionId, {
+      mode: 'queue',
+      content: [{ type: 'text', text: lastUser.content }],
+    }).catch((error: unknown) => {
+      console.error(`[wexora-server] session "${sessionId}" resume 失败：`, error)
+    })
+    return { accepted: true }
+  }
+
+  /** 创建一个回合检查点（保留最近 10 个）。 */
+  checkpoint(sessionId: string): { id: string; createdAt: number } {
+    const record = this.record(sessionId)
+    const checkpoint: SessionCheckpoint = {
+      id: `cp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: Date.now(),
+      turn: record.turn ?? 0,
+      messagesLength: record.messages.length,
+      seq: record.seq,
+      llmMessages: structuredClone(record.llmMessages ?? []),
+      ...(record.historySummary === undefined ? {} : { historySummary: record.historySummary }),
+    }
+    record.checkpoints = [...(record.checkpoints ?? []), checkpoint].slice(-10)
+    this.dirty.add(sessionId)
+    this.persist()
+    return { id: checkpoint.id, createdAt: checkpoint.createdAt }
+  }
+
+  /** 回滚到某个检查点：截断消息 / 恢复 LLM 上下文，事件流保留审计。 */
+  rollback(sessionId: string, checkpointId: string): { restored: true; turn: number } {
+    const record = this.record(sessionId)
+    const checkpoint = (record.checkpoints ?? []).find((item) => item.id === checkpointId)
+    if (checkpoint === undefined) {
+      throw new RpcFailure('checkpoint-not-found', `checkpoint "${checkpointId}" not found`, { sessionId, checkpointId })
+    }
+    record.messages = record.messages.slice(0, checkpoint.messagesLength)
+    record.llmMessages = structuredClone(checkpoint.llmMessages)
+    record.historySummary = checkpoint.historySummary
+    record.turn = checkpoint.turn
+    record.state = 'idle'
+    this.append(record, 'session/rollback', {
+      checkpointId,
+      turn: checkpoint.turn,
+      messagesLength: checkpoint.messagesLength,
+    })
+    this.dirty.add(sessionId)
+    this.persist()
+    return { restored: true, turn: checkpoint.turn }
   }
 
   cancel(sessionId: string): { accepted: true } {
@@ -574,6 +805,244 @@ export class SessionService {
     this.dirty.add(sessionId)
     this.persist()
     return { ...(agentPreset === undefined ? {} : { agentPreset }) }
+  }
+
+  /** 导出会话（P8-03）：markdown / json。 */
+  export(sessionId: string, format: 'markdown' | 'json' = 'markdown'): { text: string; filename: string } {
+    const record = this.record(sessionId)
+    const safeTitle = record.title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 60) || record.sessionId
+    if (format === 'json') {
+      return { text: JSON.stringify(record, null, 2), filename: `${safeTitle}.json` }
+    }
+    const lines = [`# ${record.title || record.sessionId}`, '']
+    for (const message of record.messages) {
+      const role = message.role === 'user' ? '用户' : message.role === 'assistant' ? '助手' : '工具'
+      lines.push(`## ${role}`, '', message.content, '')
+    }
+    return { text: lines.join('\n'), filename: `${safeTitle}.md` }
+  }
+
+  /** 导入会话（P8-03）：接受单条或数组，生成新 id 避免冲突。 */
+  importSessions(payload: { sessions?: unknown } | unknown): { imported: number } {
+    const raw = Array.isArray(payload)
+      ? payload
+      : payload !== null && typeof payload === 'object' && Array.isArray((payload as { sessions?: unknown }).sessions)
+        ? ((payload as { sessions: unknown[] }).sessions)
+        : [payload]
+    let imported = 0
+    for (const item of raw) {
+      if (item === null || typeof item !== 'object') continue
+      const source = item as Partial<SessionRecord>
+      if (typeof source.sessionId !== 'string' || typeof source.title !== 'string') continue
+      const sessionId = newId()
+      const now = Date.now()
+      const record: SessionRecord = {
+        sessionId,
+        title: source.title,
+        titleAuto: false,
+        workspaceId: typeof source.workspaceId === 'string' ? source.workspaceId : 'default',
+        cwd: typeof source.cwd === 'string' ? source.cwd : '',
+        messages: Array.isArray(source.messages) ? source.messages : [],
+        events: [],
+        seq: 0,
+        updatedAt: now,
+        createdAt: now,
+        running: false,
+        blank: false,
+        ...(Array.isArray(source.llmMessages) ? { llmMessages: source.llmMessages } : {}),
+        ...(Array.isArray(source.attachments) ? { attachments: source.attachments } : {}),
+        ...(typeof source.historySummary === 'string' ? { historySummary: source.historySummary } : {}),
+      }
+      this.records.push(record)
+      this.dirty.add(sessionId)
+      imported += 1
+    }
+    if (imported > 0) this.persist()
+    return { imported }
+  }
+
+  /** 创建分享（P8-04）：只读 token，可设过期小时数。 */
+  share(sessionId: string, ttlHours?: number): { token: string; url: string; expiresAt?: number } {
+    const record = this.record(sessionId)
+    const token = `share-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+    const expiresAt = typeof ttlHours === 'number' && ttlHours > 0 ? Date.now() + ttlHours * 3600_000 : undefined
+    record.share = { token, createdAt: Date.now(), ...(expiresAt === undefined ? {} : { expiresAt }) }
+    this.dirty.add(sessionId)
+    this.persist()
+    return { token, url: `/api/share/${token}`, ...(expiresAt === undefined ? {} : { expiresAt }) }
+  }
+
+  unshare(sessionId: string): { shared: false } {
+    const record = this.record(sessionId)
+    record.share = undefined
+    this.dirty.add(sessionId)
+    this.persist()
+    return { shared: false }
+  }
+
+  /** 按 token 读取分享内容（只读）。 */
+  shared(token: string): { title: string; markdown: string; expiresAt?: number } | undefined {
+    const record = this.records.find((item) => item.share?.token === token)
+    if (record === undefined) return undefined
+    if (record.share?.expiresAt !== undefined && record.share.expiresAt < Date.now()) return undefined
+    return {
+      title: record.title || record.sessionId,
+      markdown: this.export(record.sessionId, 'markdown').text,
+      ...(record.share?.expiresAt === undefined ? {} : { expiresAt: record.share.expiresAt }),
+    }
+  }
+
+  /** 重新生成上一轮（P8-05）：截掉最后一条用户消息之后的上下文再跑。 */
+  regenerate(sessionId: string): { accepted: true } {
+    const record = this.record(sessionId)
+    if (record.running) throw new RpcFailure('session-busy', 'session is running', { sessionId })
+    const messages = record.llmMessages ?? []
+    let lastUser = -1
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index]?.role === 'user') {
+        lastUser = index
+        break
+      }
+    }
+    if (lastUser < 0) throw new RpcFailure('session-no-history', 'session has no user message to regenerate', { sessionId })
+    const text = messages[lastUser]?.content ?? ''
+    record.llmMessages = messages.slice(0, lastUser)
+    record.historySummary = undefined
+    this.dirty.add(sessionId)
+    this.persist()
+    void this.prompt(sessionId, {
+      mode: 'queue',
+      content: [{ type: 'text', text }],
+    }).catch((error: unknown) => {
+      console.error(`[wexora-server] session "${sessionId}" regenerate 失败：`, error)
+    })
+    return { accepted: true }
+  }
+
+  /** 从指定事件 seq 分叉（P8-06）：事件截断，消息/上下文保留到该点。 */
+  forkAt(sessionId: string, seq: number): { sessionId: string } {
+    const source = this.record(sessionId)
+    const sessionId2 = newId()
+    const now = Date.now()
+    const events = source.events.filter((event) => event.seq <= seq)
+    const forked: SessionRecord = {
+      ...structuredClone(source),
+      sessionId: sessionId2,
+      events,
+      seq: events.at(-1)?.seq ?? 0,
+      updatedAt: now,
+      createdAt: now,
+      running: false,
+      state: 'idle',
+      title: source.title.length > 0 ? `${source.title} (分支)` : '',
+      titleAuto: false,
+      share: undefined,
+    }
+    this.records.push(forked)
+    this.dirty.add(sessionId2)
+    this.attach?.(forked.workspaceId, sessionId2)
+    this.persist()
+    eventBus.publishHost('host/session-added', {
+      type: 'host/session-added',
+      sessionId: sessionId2,
+      blank: forked.blank,
+      parentSessionId: sessionId,
+      ...(forked.cwd.length === 0 ? {} : { cwd: forked.cwd }),
+    })
+    return { sessionId: sessionId2 }
+  }
+
+  /** 会话 trace（P9-03）：按 seq 返回事件时间线。 */
+  trace(sessionId: string, limit = 500): {
+    sessionId: string
+    title: string
+    events: Array<{ seq: number; time: number; type: string; data: unknown }>
+    truncated: boolean
+  } {
+    const record = this.record(sessionId)
+    const events = record.events.slice(-Math.max(1, Math.min(5_000, limit)))
+    return {
+      sessionId,
+      title: record.title,
+      events: events.map((event) => ({ seq: event.seq, time: event.time, type: event.type, data: event.data })),
+      truncated: record.events.length > events.length,
+    }
+  }
+
+  /** 编辑最后一条用户消息并重发（P8-05）。 */
+  editMessage(sessionId: string, content: string): { accepted: true } {
+    const record = this.record(sessionId)
+    if (record.running) throw new RpcFailure('session-busy', 'session is running', { sessionId })
+    const text = String(content ?? '').trim()
+    if (text.length === 0) throw new RpcFailure('bad-request', 'content is required', { issues: ['content is required'] })
+    const messages = record.llmMessages ?? []
+    let lastUser = -1
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index]?.role === 'user') {
+        lastUser = index
+        break
+      }
+    }
+    if (lastUser < 0) throw new RpcFailure('session-no-history', 'session has no user message to edit', { sessionId })
+    record.llmMessages = messages.slice(0, lastUser)
+    record.historySummary = undefined
+    this.dirty.add(sessionId)
+    this.persist()
+    void this.prompt(sessionId, {
+      mode: 'queue',
+      content: [{ type: 'text', text }],
+    }).catch((error: unknown) => {
+      console.error(`[wexora-server] session "${sessionId}" editMessage 失败：`, error)
+    })
+    return { accepted: true }
+  }
+
+  /** 回滚到指定事件 seq（P8-06）：截断事件 / 消息，保留会话本身。 */
+  rollbackToMessage(sessionId: string, seq: number): { restored: true; seq: number } {
+    const record = this.record(sessionId)
+    if (record.running) throw new RpcFailure('session-busy', 'session is running', { sessionId })
+    const kept = record.events.filter((event) => event.seq <= seq)
+    const surfaceCount = kept.filter((event) => event.surfaceOp === 'append').length
+    record.events = kept
+    record.seq = kept.at(-1)?.seq ?? 0
+    record.messages = record.messages.slice(0, surfaceCount)
+    record.llmMessages = undefined
+    record.historySummary = undefined
+    record.running = false
+    record.state = 'idle'
+    this.dirty.add(sessionId)
+    this.persist()
+    return { restored: true, seq: record.seq }
+  }
+
+  /** 会话管理元数据（P8-02）。 */
+  meta(sessionId: string): { pinned: boolean; starred: boolean; tags: string[] } {
+    const record = this.record(sessionId)
+    return { pinned: record.pinned === true, starred: record.starred === true, tags: [...(record.tags ?? [])] }
+  }
+
+  pin(sessionId: string, pinned: boolean): { pinned: boolean } {
+    const record = this.record(sessionId)
+    record.pinned = pinned
+    this.dirty.add(sessionId)
+    this.persist()
+    return { pinned }
+  }
+
+  star(sessionId: string, starred: boolean): { starred: boolean } {
+    const record = this.record(sessionId)
+    record.starred = starred
+    this.dirty.add(sessionId)
+    this.persist()
+    return { starred }
+  }
+
+  tag(sessionId: string, tags: string[]): { tags: string[] } {
+    const record = this.record(sessionId)
+    record.tags = [...new Set(tags.map((tag) => String(tag).trim()).filter((tag) => tag.length > 0))].slice(0, 20)
+    this.dirty.add(sessionId)
+    this.persist()
+    return { tags: [...record.tags] }
   }
 
   /** 本轮用哪个模型：prompt 显式指定 > 会话已选 > 设置默认。 */
@@ -634,7 +1103,7 @@ export class SessionService {
     sessionId: string,
     payload: {
       mode?: string
-      content?: Array<{ type: string; text?: string }>
+      content?: Array<{ type: string; text?: string; attachmentId?: string }>
       clientTimeZone?: string
       provider?: string
       model?: string
@@ -648,7 +1117,33 @@ export class SessionService {
       .filter((part) => part !== null && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string')
       .map((part) => (part as { text: string }).text)
       .join('')
-    if (content.trim().length === 0) throw new RpcFailure('bad-request', 'content is required', { issues: ['content is required'] })
+    // 多模态附件（P7-01）：image 部件按 attachmentId 读取 base64。
+    const images: Array<{ data: string; mimeType: string }> = []
+    for (const part of parts) {
+      if (part === null || typeof part !== 'object' || part.type !== 'image' || typeof part.attachmentId !== 'string') continue
+      const attachment = this.attachmentOf(sessionId, part.attachmentId)
+      if (attachment === undefined) continue
+      try {
+        images.push({ data: fs.readFileSync(attachment.path).toString('base64'), mimeType: attachment.mimeType })
+      } catch {
+        /* 附件文件缺失：跳过 */
+      }
+    }
+    // 粘贴图片（P7-03）：正文里的 `attachment://<id>` 也转成图片。
+    let textContent = content
+    for (const match of textContent.matchAll(/attachment:\/\/([A-Za-z0-9_-]+)/g)) {
+      const attachment = this.attachmentOf(sessionId, match[1] as string)
+      if (attachment === undefined) continue
+      try {
+        images.push({ data: fs.readFileSync(attachment.path).toString('base64'), mimeType: attachment.mimeType })
+        textContent = textContent.replace(match[0], '')
+      } catch {
+        /* 附件文件缺失：保留标记 */
+      }
+    }
+    if (content.trim().length === 0 && images.length === 0) {
+      throw new RpcFailure('bad-request', 'content is required', { issues: ['content is required'] })
+    }
     const mode = payload.mode === 'steer' ? 'steer' : 'queue'
 
     const run = async (): Promise<{ accepted: true }> => {
@@ -664,6 +1159,7 @@ export class SessionService {
       payload.signal?.addEventListener('abort', onAbort)
       record.running = true
       record.blank = false
+      record.state = 'running'
       this.dirty.add(sessionId)
       eventBus.publishHost('host/session-status', { type: 'host/session-status', sessionId, running: true })
 
@@ -674,8 +1170,11 @@ export class SessionService {
           record.titleAuto = true
         }
         record.turn = turn
+        record.turnTokens = 0
         this.dirty.add(sessionId)
-        this.emit(record, 'turn/start', { turn })
+        // 回合检查点：保存用户输入前的消息 / 上下文，供回滚用。
+        this.checkpoint(sessionId)
+        this.emit(record, 'turn/start', { turn, promptVersion: SYSTEM_PROMPT_VERSION })
         // 新一轮开始：清掉上一轮的会话级投影（todos 等）。放在 turn/start 之后，
         // 让客户端先收到 turn/start 再收到清空帧。
         try {
@@ -685,7 +1184,19 @@ export class SessionService {
         }
 
         const selection = this.resolveSelection(record, payload)
-        const tools = this.enhancements?.toolList(content, record.cwd) ?? []
+        const allTools = this.enhancements?.toolList(content, record.cwd) ?? []
+        // 子智能体工具面裁剪：只保留 allowlist 内的工具。
+        const tools =
+          record.toolAllowlist === undefined
+            ? allTools
+            : allTools.filter((tool) => record.toolAllowlist!.includes(tool.name))
+        // 模型路由：按本轮输入 / 工具面选择实际模型；未配置时沿用会话选择。
+        const routed =
+          this.enhancements?.routeSelection?.({
+            content,
+            tools: tools.map((tool) => tool.name),
+            primary: selection,
+          }) ?? selection
         const systemParts: string[] = []
         const preset = this.enhancements?.agentPreset(sessionId)
         if (preset !== undefined && preset.length > 0) systemParts.push(preset)
@@ -700,13 +1211,33 @@ export class SessionService {
         if (envPrompt.length > 0) systemParts.push(envPrompt)
         const system = systemParts.join('\n\n')
         const userMessage = createUserMessage([textBlock(content)], { kind: 'user' })
-        record.messages.push({ role: 'user', content, time: Date.now() })
+        record.messages.push({ role: 'user', content: textContent, time: Date.now() })
         // 跨回合上下文：`session.prompt` 的 wire 只带本轮内容，历史必须由宿主
         // 补。上一轮成功结束时存下的 LlmMessage[] 是带 tool_calls / tool_call_id
-        // 的完整形状，直接沿用；再追加本轮用户输入。
-        const llmMessages: LlmMessage[] = [...seedLlmHistory(record.llmMessages), { role: 'user', content }]
+        // 的完整形状；超出预算的旧消息交给 LLM 压缩成摘要，再拼本轮输入。
+        const prepared = prepareHistory(record.llmMessages)
+        let historySummary = record.historySummary ?? ''
+        if (prepared.dropped.length > 0 && this.enhancements?.summarize !== undefined) {
+          try {
+            const next = (await this.enhancements.summarize(sessionId, prepared.dropped)).trim()
+            if (next.length > 0) historySummary = next.slice(0, 2_000)
+          } catch (error) {
+            console.warn('[wexora-server] 上下文摘要失败，保留旧摘要：', error)
+          }
+        }
+        record.historySummary = historySummary
+        const llmMessages: LlmMessage[] = [
+          ...(historySummary.length > 0
+            ? [{ role: 'system', content: `# 历史摘要\n${historySummary}` }]
+            : []),
+          ...prepared.kept,
+          { role: 'user', content: textContent, ...(images.length > 0 ? { images } : {}) },
+        ]
 
         let maxTokens = false
+        let turnTokens = 0
+        let hadTools = false
+        const turnStartedAt = Date.now()
         let turnFailure: { kind: 'error'; code?: string; message?: string } | { kind: 'aborted' } | undefined
         // agent 工具循环：最多 8 步，直到 LLM 不再请求工具。
         for (let index = 0; index < 8; index += 1) {
@@ -716,6 +1247,103 @@ export class SessionService {
 
           const chunkSeqs: number[] = []
           const byIndex = new Map<number, AssistantBlock>()
+
+          // 流式工具执行：tool-call 块一结束就开始跑，不等整条 assistant
+          // 消息生成完。结果先缓存，等 assistant/message 发出后按调用顺序
+          // 回灌，保证 llmMessages 的 tool_call_id 顺序与 tool_calls 一致。
+          const early = new Map<string, Promise<ToolExecResult>>()
+          let writeChain: Promise<unknown> = Promise.resolve()
+          const executeTool = async (call: ToolCall, callEvent: SessionEvent): Promise<ToolExecResult> => {
+            if (controller.signal.aborted) {
+              return { call, callEvent, toolContent: '工具已取消', isError: true }
+            }
+            // 熔断：冷却期内直接拒绝，避免模型反复撞同一堵墙。
+            if (isCircuitOpen(call.name)) {
+              return {
+                call,
+                callEvent,
+                toolContent: `工具「${call.name}」连续失败，已触发熔断；请稍后再试或换一种方式。`,
+                isError: true,
+              }
+            }
+            let toolContent = ''
+            let isError = false
+            let lastCode: string | undefined
+            const decision = retryDecision(call.name, undefined)
+            for (let attempt = 0; attempt < decision.maxAttempts; attempt += 1) {
+              if (controller.signal.aborted) {
+                return { call, callEvent, toolContent: '工具已取消', isError: true }
+              }
+              const startedAt = Date.now()
+              try {
+                const result = await runWithToolSignal(controller.signal, () =>
+                  this.enhancements!.tools.run(sessionId, call.name, parseArguments(call.arguments)),
+                )
+                if (result.isError === true) {
+                  isError = true
+                  toolContent = result.content ?? safeStringify(result.output) ?? '工具执行失败'
+                  lastCode = result.error?.code
+                } else {
+                  toolContent = result.content ?? safeStringify(result.output)
+                  isError = false
+                  lastCode = undefined
+                }
+              } catch (error) {
+                isError = true
+                toolContent = error instanceof Error ? error.message : String(error)
+                lastCode = 'TOOL_FAILED'
+              }
+              recordToolCall(call.name, Date.now() - startedAt, isError, lastCode)
+              if (!isError) break
+              // 只对幂等读工具的瞬态错误重试；写 / 执行类不自动重试。
+              const retry = retryDecision(call.name, lastCode)
+              if (!retry.retry || attempt >= retry.maxAttempts - 1) break
+              try {
+                await retryDelay(retry.backoffMs * 2 ** attempt, controller.signal)
+              } catch {
+                return { call, callEvent, toolContent: '工具已取消', isError: true }
+              }
+            }
+            recordToolOutcome(call.name, isError)
+            toolContent = redactSecrets(
+              isError
+                ? `${toolContent}\n（工具执行失败；请检查参数或换一种方式，不要重复同样的调用。）`
+                : toolContent,
+            )
+            return { call, callEvent, toolContent, isError }
+          }
+          const startTool = (call: ToolCall): Promise<ToolExecResult> => {
+            const existing = early.get(call.id)
+            if (existing !== undefined) return existing
+            if (turnFailure !== undefined || controller.signal.aborted) {
+              return Promise.resolve({
+                call,
+                callEvent: { seq: 0 } as SessionEvent,
+                toolContent: '工具已取消',
+                isError: true,
+              })
+            }
+            const callEvent = this.emit(record, 'tool/call', {
+              turn,
+              step,
+              callId: call.id,
+              name: call.name,
+              arguments: redactValue(call.arguments),
+            })
+            const category = permissionOf(call.name)?.category
+            let promise: Promise<ToolExecResult>
+            if (category === 'write' || category === 'exec') {
+              promise = writeChain.then(() => executeTool(call, callEvent))
+              writeChain = promise.then(
+                () => undefined,
+                () => undefined,
+              )
+            } else {
+              promise = executeTool(call, callEvent)
+            }
+            early.set(call.id, promise)
+            return promise
+          }
 
           if (this.executor === undefined) {
             const text = '（后端未装配 LLM 执行器，无法生成回复）'
@@ -728,15 +1356,29 @@ export class SessionService {
             byIndex.set(0, textBlock(text))
           } else {
             for await (const chunk of this.executor.chatStream({
-              provider: selection.provider,
-              model: selection.model,
+              provider: routed.provider,
+              model: routed.model,
               // 每步都带完整上下文（含上一轮的 tool-call / tool 结果），
               // 否则模型看不到工具返回，无法决定下一步。
               messages: [...(system.length > 0 ? [{ role: 'system', content: system }] : []), ...llmMessages],
               signal: controller.signal,
               ...(tools.length > 0 ? { tools } : {}),
-              ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+              ...(routed.reasoningEffort === undefined ? {} : { reasoningEffort: routed.reasoningEffort }),
+              jsonMode: isJsonMode(sessionId),
             })) {
+              if (chunk.type === 'usage') {
+                const usage = chunk.usage as Record<string, unknown>
+                const output =
+                  usage.output_tokens ?? usage.completion_tokens ?? usage.outputTokens ?? usage.completionTokens
+                if (typeof output === 'number' && Number.isFinite(output)) {
+                  turnTokens += output
+                  record.turnTokens = (record.turnTokens ?? 0) + output
+                }
+                // 附带成本估算（未收录模型为 0）；UI / 审计可读 usage.cost。
+                const cost = estimateCost(routed.provider, routed.model, usage)
+                chunk.usage = { ...usage, cost }
+                recordUsage({ sessionId, provider: routed.provider, model: routed.model, usage })
+              }
               if (chunk.type === 'finish') {
                 if (chunk.reason.kind === 'max-tokens') maxTokens = true
                 else if (chunk.reason.kind === 'aborted') {
@@ -758,6 +1400,10 @@ export class SessionService {
               const event = this.emit(record, 'assistant/chunk', { turn, step, chunk })
               chunkSeqs.push(event.seq)
               applyChunk(byIndex, chunk)
+              // 流式执行：tool-call 块结束即启动，不等整条 assistant 消息。
+              if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
+                startTool(chunk.block)
+              }
             }
           }
 
@@ -773,7 +1419,7 @@ export class SessionService {
                   ? { ...block, arguments: redactSecrets(block.arguments) }
                   : block,
               ),
-              { provider: selection.provider, model: selection.model },
+              { provider: routed.provider, model: routed.model },
             )
             record.messages.push({ role: 'assistant', content: blocks.map(blockText).join(''), time: Date.now() })
             this.emit(record, 'assistant/message', { turn, step, message: failureMessage }, { surfaceOp: 'append', sourceEventSeqs: chunkSeqs })
@@ -811,50 +1457,29 @@ export class SessionService {
           } else {
             llmMessages.push({ role: 'assistant', content: contextText })
           }
-          for (const call of toolCalls) {
-            // 取消 / 断连后不再继续执行剩下的工具：否则一次 cancel 只是
-            // 打断了 LLM，同一步里排队的工具仍会照常跑完。
-            if (controller.signal.aborted) break
-            const callEvent = this.emit(record, 'tool/call', {
-              turn,
-              step,
-              callId: call.id,
-              name: call.name,
-              // 事件流 / UI 看到的是脱敏后的入参；真正执行仍用原始 args。
-              arguments: redactValue(call.arguments),
+          // 流式执行已经启动的 tool-call 直接复用；没启动的（例如流里没收到
+          // block-end）在这里补启动。读 / 网络 / meta 最多 4 个并行，
+          // write / exec 由 startTool 内部串行。
+          const toolResults = await mapLimit(toolCalls, MAX_PARALLEL_TOOLS, startTool)
+          if (toolCalls.length > 0) hadTools = true
+          for (const result of toolResults) {
+            const resultMessage = createToolResultMessage(result.call.id, [textBlock(result.toolContent)], result.isError)
+            record.messages.push({ role: 'tool', content: result.toolContent, time: Date.now() })
+            // tool 结果进上下文（下一步的模型要看到它）；超长结果裁剪后回灌，
+            // UI / 事件仍保留完整内容。
+            llmMessages.push({
+              role: 'tool',
+              tool_call_id: result.call.id,
+              content: trimToolResult(result.toolContent),
             })
-            let toolContent = ''
-            let isError = false
-            try {
-              const result = await runWithToolSignal(controller.signal, () =>
-                this.enhancements!.tools.run(sessionId, call.name, parseArguments(call.arguments)),
-              )
-              // 工具面（registry）不抛飞：失败以 `isError` 返回，这里必须接住，
-              // 否则模型收到的是「成功但内容为空」的结果。
-              if (result.isError === true) {
-                isError = true
-                toolContent = result.content ?? safeStringify(result.output) ?? '工具执行失败'
-              } else {
-                toolContent = result.content ?? safeStringify(result.output)
-              }
-            } catch (error) {
-              isError = true
-              toolContent = error instanceof Error ? error.message : String(error)
-            }
-            // 工具结果可能包含密钥 / token / 私钥：落库、广播、回灌模型前统一脱敏。
-            toolContent = redactSecrets(toolContent)
-            const resultMessage = createToolResultMessage(call.id, [textBlock(toolContent)], isError)
-            record.messages.push({ role: 'tool', content: toolContent, time: Date.now() })
-            // tool 结果进上下文（下一步的模型要看到它）。
-            llmMessages.push({ role: 'tool', tool_call_id: call.id, content: toolContent })
             this.emit(record, 'tool/result', {
               turn,
               step,
               message: resultMessage,
-              ...(isError ? { error: { name: 'ToolError', code: 'TOOL_FAILED' } } : {}),
-            }, { surfaceOp: 'append', sourceEventSeqs: [callEvent.seq] })
-            this.persist()
+              ...(result.isError ? { error: { name: 'ToolError', code: 'TOOL_FAILED' } } : {}),
+            }, { surfaceOp: 'append', sourceEventSeqs: [result.callEvent.seq] })
           }
+          this.persist()
 
           if (controller.signal.aborted) {
             // 工具在中途遇取消：直接收束，没必要再发一次必然中止的请求。
@@ -864,6 +1489,11 @@ export class SessionService {
           }
 
           this.emit(record, 'step/end', { turn, step })
+          if (turnTokens > MAX_TURN_TOKENS) {
+            // 输出预算耗尽：不再继续工具循环，回合以 max-tokens 收束。
+            maxTokens = true
+            break
+          }
           if (toolCalls.length === 0) break
           this.persist()
         }
@@ -871,10 +1501,21 @@ export class SessionService {
         // 失败 / 中止的回合不写 llmMessages：半截的 tool_calls 没有对应 tool
         // 结果，留到下一轮会让上游直接报协议错误。落库也顺手裁剪，避免
         // sessions.json 随回合数无限膨胀。
-        if (turnFailure === undefined) record.llmMessages = seedLlmHistory(llmMessages)
+        if (turnFailure === undefined) {
+          // 摘要单独存 `historySummary`，不混进 llmMessages，避免下一轮被
+          // 当成普通 system 消息再次裁剪。
+          const first = llmMessages[0]
+          const stored =
+            historySummary.length > 0 &&
+            first?.role === 'system' &&
+            first.content.startsWith('# 历史摘要')
+              ? llmMessages.slice(1)
+              : llmMessages
+          record.llmMessages = prepareHistory(stored).kept
+        }
         // 首轮回复完成后异步生成中文标题（不阻塞回合：prompt 本身已立即受理）。
         if (turn === 1 && turnFailure === undefined && record.titleAuto !== false) {
-          void this.generateTitle(record, content, selection)
+          void this.generateTitle(record, content, routed)
         }
         this.emitTurnEnd(
           record,
@@ -895,7 +1536,46 @@ export class SessionService {
         )
         // 立刻翻 running：cancel 与本回合收尾竞态时，避免再补一条 turn/end。
         record.running = false
+        record.state = turnFailure?.kind === 'error' ? 'error' : 'idle'
+        recordTurn({
+          sessionId,
+          provider: routed.provider,
+          model: routed.model,
+          durationMs: Date.now() - turnStartedAt,
+          tokens: turnTokens,
+          error: turnFailure?.kind === 'error',
+        })
         this.persist()
+        // 目标循环：回合成功结束后，若目标仍 active 且未到轮次上限，
+        // 自动发起下一轮。用 setImmediate 让当前锁先释放，避免自锁。
+        if (turnFailure === undefined) {
+          const nextPrompt = this.enhancements?.goalLoop?.(sessionId)
+          if (nextPrompt !== undefined) {
+            setImmediate(() => {
+              void this.prompt(sessionId, {
+                mode: 'queue',
+                content: [{ type: 'text', text: nextPrompt }],
+              }).catch((error: unknown) => {
+                console.error(`[wexora-server] 目标循环下一轮失败：`, error)
+              })
+            })
+          }
+        }
+        // 完成后自评：有工具调用的回合异步反思，结果落 session/reflection。
+        if (turnFailure === undefined && hadTools && this.enhancements?.reflect !== undefined) {
+          void this.reflect(record, routed)
+        }
+        // 自动记忆抽取：只挑带「记住 / 以后 / 偏好 / 决定」等信号的短句。
+        if (turnFailure === undefined && this.enhancements?.memoryExtract !== undefined) {
+          try {
+            this.enhancements.memoryExtract(
+              sessionId,
+              record.messages.slice(-10).map((message) => ({ role: message.role, content: message.content })),
+            )
+          } catch (error) {
+            console.warn('[wexora-server] 自动记忆抽取失败：', error)
+          }
+        }
         return { accepted: true }
       } catch (error) {
         const aborted = controller.signal.aborted
@@ -908,6 +1588,8 @@ export class SessionService {
             : { kind: 'error', error: { message, code: 'MODEL_FAILED' } },
         )
         record.running = false
+        record.state = aborted ? 'idle' : 'error'
+        recordError(aborted ? 'turn-aborted' : 'turn-exception')
         this.persist()
         // 失败已经落在 turn/end 事件里（前端渲染成 turn-error 节点）；
         // prompt 本身仍回 accepted，避免把 RPC 调用变成第二个错误出口。
@@ -936,6 +1618,27 @@ export class SessionService {
       console.error(`[wexora-server] session "${sessionId}" 回合失败：`, error)
     })
     return { accepted: true }
+  }
+
+  /** 完成后自评：把最近的消息交给 LLM 检查任务是否真正完成。 */
+  private async reflect(
+    record: SessionRecord,
+    selection: { provider: string; model: string },
+  ): Promise<void> {
+    const sessionId = record.sessionId
+    try {
+      const transcript = record.messages
+        .slice(-20)
+        .map((message) => `${message.role}: ${message.content}`)
+        .join('\n')
+        .slice(0, 12_000)
+      const text = (await this.enhancements?.reflect?.(sessionId, transcript))?.trim()
+      if (text === undefined || text.length === 0) return
+      this.append(record, 'session/reflection', { text: text.slice(0, 2_000) })
+      this.persist()
+    } catch (error) {
+      console.warn('[wexora-server] 完成后自评失败：', error)
+    }
   }
 
   /**
@@ -1011,7 +1714,7 @@ export class SessionService {
  * （`pws` / `tool.run` 之类），也避免它把相对路径解析错地方。
  */
 function environmentPrompt(cwd: string, tools: Array<{ name: string; description: string }>): string {
-  const lines: string[] = ['# 运行环境']
+  const lines: string[] = ['# 运行环境', `- 系统提示版本：${SYSTEM_PROMPT_VERSION}`]
   if (cwd.length > 0) lines.push(`- 工作目录：${cwd}`)
   const now = new Date()
   lines.push(`- 当前时间：${now.toLocaleString('zh-CN', { hour12: false })}`)
@@ -1021,6 +1724,39 @@ function environmentPrompt(cwd: string, tools: Array<{ name: string; description
   return lines.join('\n')
 }
 const MAX_SESSION_EVENTS = 4000
+
+/** 系统提示版本：回合事件 / 审计用；改系统提示时递增。 */
+export const SYSTEM_PROMPT_VERSION = 'wexora-2026.12.21.1'
+
+/** 同一步里最多并行执行多少个工具（读 / 网络 / meta）。 */
+const MAX_PARALLEL_TOOLS = 4
+
+/** 单回合输出 token 预算；超过后停止工具循环，避免无限烧钱。 */
+const MAX_TURN_TOKENS = Number(process.env.WEXORA_MAX_TURN_TOKENS ?? 32_000)
+
+/** 回灌模型上下文时，单条工具结果的字符上限（UI / 事件仍保留完整结果）。 */
+const MAX_TOOL_RESULT_CHARS = 24_000
+
+function trimToolResult(content: string): string {
+  if (content.length <= MAX_TOOL_RESULT_CHARS) return content
+  return `${content.slice(0, MAX_TOOL_RESULT_CHARS)}\n…（工具结果已截断，共 ${content.length} 字符）`
+}
+
+/** 有界并发 map：保持结果顺序，最多 limit 个同时跑。 */
+async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    for (;;) {
+      const index = cursor
+      cursor += 1
+      if (index >= items.length) return
+      results[index] = await fn(items[index] as T, index)
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
 
 /** 跨回合上下文最多保留的 LlmMessage 条数（约 40 轮）。 */
 const MAX_HISTORY_MESSAGES = 80
@@ -1039,9 +1775,16 @@ const MAX_HISTORY_TOTAL_CHARS = 120_000
  *   - 窗口若从 tool 结果中间开始，丢掉开头的 tool 消息 —— 否则会留下
  *     「tool_call_id 找不到对应 assistant tool_calls」的非法上下文。
  */
-function seedLlmHistory(previous: LlmMessage[] | undefined): LlmMessage[] {
-  if (previous === undefined || previous.length === 0) return []
+function prepareHistory(previous: LlmMessage[] | undefined): {
+  kept: LlmMessage[]
+  dropped: LlmMessage[]
+} {
+  if (previous === undefined || previous.length === 0) return { kept: [], dropped: [] }
+  const dropped: LlmMessage[] = []
   let recent = previous.slice(-MAX_HISTORY_MESSAGES)
+  if (recent.length < previous.length) {
+    dropped.push(...previous.slice(0, previous.length - recent.length))
+  }
   const trimmed = recent.map((message) => {
     if (message.role === 'tool' && message.content.length > MAX_HISTORY_TOOL_CHARS) {
       return {
@@ -1057,12 +1800,21 @@ function seedLlmHistory(previous: LlmMessage[] | undefined): LlmMessage[] {
   let total = trimmed.reduce((sum, message) => sum + size(message), 0)
   let start = 0
   while (total > MAX_HISTORY_TOTAL_CHARS && start < trimmed.length - 2) {
-    total -= size(trimmed[start] as LlmMessage)
+    const removed = trimmed[start] as LlmMessage
+    total -= size(removed)
+    dropped.push(removed)
     start += 1
   }
   recent = trimmed.slice(start)
-  while (recent.length > 0 && recent[0]?.role === 'tool') recent = recent.slice(1)
-  return recent
+  while (recent.length > 0 && recent[0]?.role === 'tool') {
+    dropped.push(recent[0] as LlmMessage)
+    recent = recent.slice(1)
+  }
+  return { kept: recent, dropped }
+}
+
+function seedLlmHistory(previous: LlmMessage[] | undefined): LlmMessage[] {
+  return prepareHistory(previous).kept
 }
 
 /** 把一个 chunk 折叠进「index -> block」表（与框架 BlockAssembler 同语义）。 */

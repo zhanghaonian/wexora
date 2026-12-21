@@ -26,6 +26,7 @@ import path from 'node:path'
 import { ensureDataDir } from '../store/paths.js'
 import { RpcFailure } from '../rpc/protocol.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
+import { extractDocumentFile } from './documentText.js'
 
 // ------------------------------------------------------------------ 类型
 
@@ -53,6 +54,12 @@ export interface MemoryFact {
   /** 最近一次被召回的时刻（秒）；0 = 从未。 */
   last_used_at: number
   hit_count: number
+  /** 本地哈希向量（特征哈希，256 维）；用于混合检索。 */
+  embedding?: number[]
+  /** 重要性 0~1；人工钉住 / 偏好类记忆更高。 */
+  importance?: number
+  /** 可见性：private（仅会话/用户）/ workspace / shared。 */
+  visibility?: 'private' | 'workspace' | 'shared'
 }
 
 /** 检索/注入参数。 */
@@ -152,6 +159,13 @@ export class MemoryService {
    * `workspaceId` 精确相等；`global` 恒在。
    */
   private inScope(fact: MemoryFact, options: MemoryQueryOptions): boolean {
+    // 可见性：shared 全局可见；workspace 只在同一工作区；private 只在
+    // 同一会话（global 的 private 视为用户私有，仍可见）。
+    if (fact.visibility === 'workspace') {
+      if (fact.scope !== 'workspace' || !options.workspaceId || fact.scopeId !== options.workspaceId) return false
+    } else if (fact.visibility === 'private' && fact.scope === 'session') {
+      if (!options.sessionId || fact.scopeId !== options.sessionId) return false
+    }
     if (fact.scope === 'global') return true
     if (options.globalOnly === true) return false
     if (fact.scope === 'workspace') return Boolean(options.workspaceId) && fact.scopeId === options.workspaceId
@@ -188,18 +202,45 @@ export class MemoryService {
    * `scope` 缺省 `global`；`workspace` 必须给 `scopeId`（否则退化成
    * `global`，避免写出一条谁也检索不到的孤儿）。
    */
-  remember(input: { text: string; scope?: MemoryScope; scopeId?: string; tags?: string[]; source?: string; untrusted?: boolean; weight?: number }): MemoryFact {
+  remember(input: { text: string; scope?: MemoryScope; scopeId?: string; tags?: string[]; source?: string; untrusted?: boolean; weight?: number; visibility?: 'private' | 'workspace' | 'shared' }): MemoryFact {
     const text = String(input.text ?? '').trim()
     if (text.length === 0) throw new RpcFailure('bad-request', 'memory text is required', { issues: ['memory text is required'] })
     const scope: MemoryScope = input.scope === 'workspace' || input.scope === 'session' ? input.scope : 'global'
     const scopeId = normalizeScopeId(scope, input.scopeId)
     const now = Date.now() / 1000
+    const embedding = hashEmbedding(text)
+    const tags = dedupe(input.tags ?? [])
+    const importance =
+      tags.some((tag) => /^(preference|important|decision|约定|偏好|决定)$/i.test(tag))
+        ? 0.85
+        : Number.isFinite(input.weight) && (input.weight as number) > 1
+          ? 0.7
+          : 0.5
+    // 去重 / 合并：同作用域内语义高度相近的条目不再新增，更新原条目。
+    const existing = this.store.facts.find(
+      (item) =>
+        item.scope === scope &&
+        item.scopeId === scopeId &&
+        (item.text === text || cosine(item.embedding ?? hashEmbedding(item.text), embedding) >= 0.94),
+    )
+    if (existing !== undefined) {
+      existing.text = text.slice(0, MAX_FACT_CHARS * 4)
+      existing.tags = dedupe([...existing.tags, ...tags])
+      existing.source = input.source ?? existing.source
+      existing.untrusted = Boolean(input.untrusted)
+      existing.weight = Number.isFinite(input.weight) ? (input.weight as number) : existing.weight
+      existing.importance = Math.max(existing.importance ?? 0.5, importance)
+      existing.embedding = embedding
+      existing.updated_at = now
+      this.persist()
+      return { ...existing, tags: [...existing.tags] }
+    }
     const fact: MemoryFact = {
       id: `mem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
       text: text.slice(0, MAX_FACT_CHARS * 4),
       scope,
       scopeId,
-      tags: dedupe(input.tags ?? []),
+      tags,
       source: input.source ?? 'user',
       untrusted: Boolean(input.untrusted),
       weight: Number.isFinite(input.weight) ? (input.weight as number) : 1,
@@ -207,6 +248,9 @@ export class MemoryService {
       updated_at: now,
       last_used_at: 0,
       hit_count: 0,
+      embedding,
+      importance,
+      visibility: input.visibility ?? 'private',
     }
     this.store.facts.push(fact)
     this.persist()
@@ -221,11 +265,13 @@ export class MemoryService {
       const text = String(patch.text).trim()
       if (text.length === 0) throw new RpcFailure('bad-request', 'memory text is required', { issues: ['memory text is required'] })
       fact.text = text.slice(0, MAX_FACT_CHARS * 4)
+      fact.embedding = hashEmbedding(fact.text)
     }
     if (patch.tags !== undefined) fact.tags = dedupe(patch.tags)
     if (patch.source !== undefined) fact.source = String(patch.source)
     if (patch.untrusted !== undefined) fact.untrusted = Boolean(patch.untrusted)
     if (patch.weight !== undefined && Number.isFinite(patch.weight)) fact.weight = patch.weight as number
+    fact.importance = Math.min(1, Math.max(0, (fact.importance ?? 0.5) + (fact.weight > 1 ? 0.1 : 0)))
     fact.updated_at = Date.now() / 1000
     this.persist()
     return { ...fact, tags: [...fact.tags] }
@@ -266,6 +312,9 @@ export class MemoryService {
       updated_at: now / 1000,
       last_used_at: 0,
       hit_count: 0,
+      embedding: hashEmbedding(trimmed),
+      importance: 0.9,
+      visibility: 'private',
     }
     this.store.sessionState[sessionId] = { fact, storedAt: now }
     return { ...fact, tags: [...fact.tags] }
@@ -273,14 +322,257 @@ export class MemoryService {
 
   // ------------------------------------------------------------------ 检索
 
+  /** 清理低重要性且长期未命中的记忆；返回删除条数。 */
+  prune(maxAgeDays = 30, minImportance = 0.3): { removed: number } {
+    const now = Date.now() / 1000
+    const maxAge = Math.max(1, maxAgeDays) * 24 * 3600
+    const before = this.store.facts.length
+    this.store.facts = this.store.facts.filter((fact) => {
+      const age = now - fact.updated_at
+      const stale = age > maxAge && fact.hit_count === 0
+      const low = (fact.importance ?? 0.5) < minImportance
+      return !(stale && low)
+    })
+    const removed = before - this.store.facts.length
+    if (removed > 0) this.persist()
+    return { removed }
+  }
+
+  /** 导出记忆（按作用域可选过滤）。 */
+  exportFacts(scope?: MemoryScope, scopeId?: string): { facts: MemoryFact[] } {
+    const facts = this.store.facts
+      .filter((fact) => scope === undefined || (fact.scope === scope && fact.scopeId === normalizeScopeId(scope, scopeId)))
+      .map((fact) => ({ ...fact, tags: [...fact.tags], ...(fact.embedding === undefined ? {} : { embedding: [...fact.embedding] }) }))
+    return { facts }
+  }
+
+  /** 导入记忆；走 `remember` 的去重 / 合并逻辑。 */
+  importFacts(facts: unknown[]): { imported: number } {
+    let imported = 0
+    for (const raw of Array.isArray(facts) ? facts : []) {
+      if (raw === null || typeof raw !== 'object') continue
+      const record = raw as Record<string, unknown>
+      const text = typeof record.text === 'string' ? record.text : ''
+      if (text.trim().length === 0) continue
+      const scope: MemoryScope =
+        record.scope === 'workspace' || record.scope === 'session' ? record.scope : 'global'
+      try {
+        this.remember({
+          text,
+          scope,
+          ...(typeof record.scopeId === 'string' ? { scopeId: record.scopeId } : {}),
+          ...(Array.isArray(record.tags) ? { tags: record.tags.filter((tag): tag is string => typeof tag === 'string') } : {}),
+          ...(typeof record.source === 'string' ? { source: record.source } : {}),
+          ...(typeof record.untrusted === 'boolean' ? { untrusted: record.untrusted } : {}),
+          ...(typeof record.weight === 'number' ? { weight: record.weight } : {}),
+        })
+        imported += 1
+      } catch {
+        /* 单条坏数据跳过 */
+      }
+    }
+    return { imported }
+  }
+
+  /** 用户偏好画像：高重要性 / 偏好标签的记忆。 */
+  profile(limit = 20): { facts: MemoryFact[] } {
+    const facts = this.store.facts
+      .filter(
+        (fact) =>
+          (fact.importance ?? 0.5) >= 0.8 ||
+          fact.tags.some((tag) => /^(preference|偏好|user|用户|profile)$/i.test(tag)),
+      )
+      .sort((a, b) => (b.importance ?? 0.5) - (a.importance ?? 0.5) || b.updated_at - a.updated_at)
+      .slice(0, Math.max(1, limit))
+      .map((fact) => ({ ...fact, tags: [...fact.tags] }))
+    return { facts }
+  }
+
   /**
-   * 检索（不刷新命中统计）。`score` 是**最高**那条的相关性（0~1）：
+   * 从回合记录里抽取候选长期记忆（启发式，不调用 LLM）。
+   * 只挑带「记住 / 以后 / 偏好 / 决定 / 约定 / 注意」等信号的短句，
+   * 标为 `source: 'auto'` / `untrusted: true`，避免把模型胡说固化成事实。
+   */
+  extractFromTranscript(messages: Array<{ role: string; content: string }>): { extracted: string[] } {
+    const extracted: string[] = []
+    const seen = new Set<string>()
+    for (const message of messages) {
+      if (message.role !== 'user' && message.role !== 'assistant') continue
+      for (const line of String(message.content ?? '').split(/\r?\n/)) {
+        const text = line.replace(/^[-*•\s]+/u, '').trim()
+        if (text.length < 8 || text.length > 200) continue
+        if (!/(记住|记得|以后|下次|偏好|喜欢|不喜欢|决定|约定|注意|不要|必须|始终|默认)/u.test(text)) continue
+        const key = text.toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        try {
+          this.remember({
+            text,
+            scope: 'global',
+            tags: ['auto'],
+            source: 'auto',
+            untrusted: true,
+          })
+          extracted.push(text)
+        } catch {
+          /* 单条失败不影响其余 */
+        }
+        if (extracted.length >= 5) return { extracted }
+      }
+    }
+    return { extracted }
+  }
+
+  /**
+   * 文档 ingest（P2-07 / P2-09 的文本侧）：按段落切成 ~800 字片段，
+   * 存成工作区记忆，标签带 `document` + 标题，可被 `memory.search` 检索。
+   */
+  ingestDocument(title: string, text: string, workspaceId?: string): { chunks: number } {
+    const name = String(title ?? '').trim() || 'untitled'
+    const body = String(text ?? '').trim()
+    if (body.length === 0) return { chunks: 0 }
+    const chunks = chunkText(body, 800)
+    let count = 0
+    for (const chunk of chunks) {
+      try {
+        this.remember({
+          text: chunk,
+          scope: workspaceId !== undefined && workspaceId.length > 0 ? 'workspace' : 'global',
+          ...(workspaceId === undefined ? {} : { scopeId: workspaceId }),
+          tags: ['document', name],
+          source: `doc:${name}`,
+          untrusted: true,
+          visibility: workspaceId === undefined ? 'private' : 'workspace',
+        })
+        count += 1
+      } catch {
+        /* 单块失败跳过 */
+      }
+    }
+    return { chunks: count }
+  }
+
+  /** 读取文档并 ingest；支持 txt/md/json/csv/pdf/docx/xlsx/pptx。 */
+  ingestFile(filePath: string, workspaceId?: string): { chunks: number; path: string; kind: string } {
+    const target = path.resolve(String(filePath ?? ''))
+    let stat: fs.Stats
+    try {
+      stat = fs.statSync(target)
+    } catch {
+      throw new RpcFailure('bad-request', `file not found: ${target}`, { path: target })
+    }
+    if (!stat.isFile()) throw new RpcFailure('bad-request', `not a file: ${target}`, { path: target })
+    if (stat.size > 20 * 1024 * 1024) {
+      throw new RpcFailure('bad-request', 'file too large (max 20MB)', { path: target, bytes: stat.size })
+    }
+    const doc = extractDocumentFile(target)
+    if (doc.kind === 'unsupported') {
+      throw new RpcFailure('bad-request', `unsupported document type: ${target}`, { path: target })
+    }
+    if (doc.text.trim().length === 0) {
+      throw new RpcFailure('bad-request', `document has no extractable text: ${target}`, {
+        path: target,
+        kind: doc.kind,
+      })
+    }
+    const result = this.ingestDocument(path.basename(target), doc.text, workspaceId)
+    return { ...result, path: target, kind: doc.kind }
+  }
+
+  /**
+   * 仓库索引（P2-08 的本地版）：遍历工作区文本文件，按 ~800 字切片写进
+   * 工作区记忆，标签带 `code` + 相对路径。不是完整 AST 索引，但能让
+   * `memory.search` 做语义-ish 的代码/文档召回。
+   */
+  indexWorkspace(
+    workspacePath: string,
+    options: { maxFiles?: number; maxChunks?: number } = {},
+  ): { files: number; chunks: number; skipped: number } {
+    const root = path.resolve(String(workspacePath ?? ''))
+    if (!fs.existsSync(root)) throw new RpcFailure('bad-request', `workspace not found: ${root}`, { path: root })
+    const maxFiles = Math.max(1, Math.min(5_000, options.maxFiles ?? 1_000))
+    const maxChunks = Math.max(1, Math.min(20_000, options.maxChunks ?? 5_000))
+    const textExt = new Set([
+      '.md', '.markdown', '.mdx', '.txt', '.json', '.js', '.mjs', '.cjs', '.ts', '.tsx',
+      '.jsx', '.css', '.scss', '.less', '.html', '.htm', '.xml', '.yaml', '.yml', '.toml',
+      '.ini', '.csv', '.tsv', '.log', '.py', '.go', '.rs', '.java', '.kt', '.c', '.h',
+      '.cpp', '.hpp', '.cs', '.rb', '.php', '.sh', '.ps1', '.sql', '.vue', '.svelte',
+    ])
+    const skipDir = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.turbo', 'coverage', '.venv', '__pycache__'])
+    let files = 0
+    let chunks = 0
+    let skipped = 0
+    const walk = (current: string, rel: string): void => {
+      if (files >= maxFiles || chunks >= maxChunks) return
+      let entries: fs.Dirent[]
+      try {
+        entries = fs.readdirSync(current, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (files >= maxFiles || chunks >= maxChunks) return
+        const full = path.join(current, entry.name)
+        const relPath = rel.length === 0 ? entry.name : `${rel}/${entry.name}`
+        if (entry.isDirectory()) {
+          if (skipDir.has(entry.name)) continue
+          walk(full, relPath)
+          continue
+        }
+        if (!entry.isFile()) continue
+        if (!textExt.has(path.extname(entry.name).toLowerCase())) continue
+        let stat: fs.Stats
+        try {
+          stat = fs.statSync(full)
+        } catch {
+          continue
+        }
+        if (stat.size > 1_000_000) {
+          skipped += 1
+          continue
+        }
+        let text: string
+        try {
+          text = fs.readFileSync(full, 'utf8')
+        } catch {
+          skipped += 1
+          continue
+        }
+        if (text.includes('\0')) {
+          skipped += 1
+          continue
+        }
+        files += 1
+        for (const chunk of chunkText(text.slice(0, 20_000), 800)) {
+          if (chunks >= maxChunks) break
+          try {
+            this.remember({
+              text: chunk,
+              scope: 'workspace',
+              scopeId: root,
+              tags: ['code', relPath],
+              source: `code:${relPath}`,
+              untrusted: true,
+              visibility: 'workspace',
+            })
+            chunks += 1
+          } catch {
+            skipped += 1
+          }
+        }
+      }
+    }
+    walk(root, '')
+    return { files, chunks, skipped }
+  }
+
+  /** 检索（不刷新命中统计）。`score` 是**最高**那条的相关性（0~1）：
    * 相关性打分与新鲜度/权重分开返回，调用方能判断「这次召回是不是真的相关」，
    * 而不是只看一个被新鲜度稀释过的混合分。
    */
   retrieve(options: MemoryQueryOptions = {}): MemoryResult {
     const bundle = this.recall(options)
-    const top = bundle.facts.reduce<number>((best, item) => Math.max(best, relevanceOf(item.fact.text, options.text ?? '')), 0)
+    const top = bundle.facts.reduce<number>((best, item) => Math.max(best, item.score), 0)
     return { facts: bundle.facts.map((item) => ({ ...item.fact, tags: [...item.fact.tags] })), score: Math.round(top * 1000000) / 1000000, tokens: bundle.tokens }
   }
 
@@ -307,7 +599,12 @@ export class MemoryService {
     const query = options.text ?? ''
     for (const fact of this.store.facts) {
       if (!this.inScope(fact, options)) continue
-      if (query.trim().length > 0 && relevanceOf(fact.text, query) <= 0) continue
+      if (query.trim().length > 0) {
+        const keyword = overlap(fact.text, query)
+        const semantic = cosine(fact.embedding ?? hashEmbedding(fact.text), hashEmbedding(query))
+        // 关键词和语义都没有信号才淘汰；否则「随口一问」会把整个记忆库倒进提示词。
+        if (keyword <= 0 && semantic <= 0.05) continue
+      }
       candidates.push(this.score(fact, options, now, false))
     }
 
@@ -363,12 +660,18 @@ export class MemoryService {
 
   private score(fact: MemoryFact, options: MemoryQueryOptions, now: number, pinned: boolean): ScoredMemory {
     const query = options.text ?? ''
-    const relevance = overlap(fact.text, query)
+    const keyword = overlap(fact.text, query)
+    const semantic = query.trim().length === 0 ? 0 : cosine(fact.embedding ?? hashEmbedding(fact.text), hashEmbedding(query))
+    // 混合检索：关键词 + 本地哈希向量；语义分打 0.8 折，避免哈希碰撞主导。
+    const relevance = Math.min(1, Math.max(keyword, semantic * 0.8))
     const freshness = freshnessOf(fact.updated_at, now)
     const skill = skillAffinity(fact, options.skillTags ?? [])
+    const importance = Math.min(1, Math.max(0, fact.importance ?? 0.5))
     const [wRel, wFresh, wSkill] = WEIGHTS
-    const total = wRel + wFresh + wSkill || 1
-    const raw = (relevance * wRel + freshness * wFresh + skill * wSkill) / total
+    const wImportance = 0.2
+    const total = wRel + wFresh + wSkill + wImportance || 1
+    const raw =
+      (relevance * wRel + freshness * wFresh + skill * wSkill + importance * wImportance) / total
     return {
       fact,
       score: Math.round(raw * 1000000) / 1000000,
@@ -428,11 +731,41 @@ function migrateFact(fact: MemoryFact): MemoryFact {
     last_used_at: Number.isFinite(fact.last_used_at) ? (fact.last_used_at as number) : 0,
     created_at: Number.isFinite(fact.created_at) ? (fact.created_at as number) : Date.now() / 1000,
     updated_at: Number.isFinite(fact.updated_at) ? (fact.updated_at as number) : Date.now() / 1000,
+    embedding: Array.isArray(fact.embedding) ? fact.embedding : hashEmbedding(String(fact.text ?? '')),
+    importance: Number.isFinite(fact.importance) ? (fact.importance as number) : 0.5,
+    visibility: fact.visibility === 'workspace' || fact.visibility === 'shared' ? fact.visibility : 'private',
   }
 }
 
-function dedupe(values: string[]): string[] {
-  const seen = new Set<string>()
+/** 按段落切成不超过 size 的片段；超长段落再硬切。 */
+function chunkText(text: string, size: number): string[] {
+  const out: string[] = []
+  let current = ''
+  for (const paragraph of String(text ?? '').split(/\n{2,}/u)) {
+    const piece = paragraph.trim()
+    if (piece.length === 0) continue
+    if (piece.length > size) {
+      if (current.length > 0) {
+        out.push(current)
+        current = ''
+      }
+      for (let index = 0; index < piece.length; index += size) {
+        out.push(piece.slice(index, index + size))
+      }
+      continue
+    }
+    if (current.length + piece.length + 2 > size) {
+      out.push(current)
+      current = piece
+    } else {
+      current = current.length === 0 ? piece : `${current}\n\n${piece}`
+    }
+  }
+  if (current.length > 0) out.push(current)
+  return out
+}
+
+function dedupe(values: string[]): string[] {  const seen = new Set<string>()
   const out: string[] = []
   for (const raw of values) {
     const value = String(raw).trim()
@@ -452,6 +785,53 @@ function freshnessOf(updatedAt: number, now: number): number {
 /** 纯相关性（不含新鲜度/技能加权），供 `MemoryResult.score` 使用。 */
 function relevanceOf(text: string, query: string): number {
   return overlap(text, query)
+}
+
+const EMBEDDING_DIM = 256
+
+/** 本地特征哈希向量：中文二元组 + 英文单词，签名哈希后 L2 归一。 */
+function hashEmbedding(text: string): number[] {
+  const vector = new Array<number>(EMBEDDING_DIM).fill(0)
+  const normalized = String(text ?? '').toLowerCase()
+  const tokens: string[] = []
+  // 英文 / 数字词
+  for (const match of normalized.matchAll(/[a-z0-9_]{2,}/g)) tokens.push(match[0])
+  // 中文二元组（简单但有效的局部语义）
+  const han = normalized.replace(/[^\p{Script=Han}]/gu, ' ')
+  for (const segment of han.split(/\s+/u)) {
+    if (segment.length === 0) continue
+    if (segment.length === 1) tokens.push(segment)
+    for (let index = 0; index < segment.length - 1; index += 1) {
+      tokens.push(segment.slice(index, index + 2))
+    }
+  }
+  for (const token of tokens) {
+    let hash = 2166136261
+    for (let index = 0; index < token.length; index += 1) {
+      hash ^= token.charCodeAt(index)
+      hash = Math.imul(hash, 16777619)
+    }
+    const index = Math.abs(hash) % EMBEDDING_DIM
+    const sign = (hash & 0x80000000) === 0 ? 1 : -1
+    vector[index] = (vector[index] as number) + sign
+  }
+  const norm = Math.sqrt(vector.reduce((sum, value) => sum + value * value, 0))
+  if (norm === 0) return vector
+  return vector.map((value) => value / norm)
+}
+
+function cosine(a: number[] | undefined, b: number[]): number {
+  if (a === undefined || a.length !== b.length) return 0
+  let dot = 0
+  let na = 0
+  let nb = 0
+  for (let index = 0; index < a.length; index += 1) {
+    dot += (a[index] as number) * (b[index] as number)
+    na += (a[index] as number) ** 2
+    nb += (b[index] as number) ** 2
+  }
+  if (na === 0 || nb === 0) return 0
+  return dot / Math.sqrt(na * nb)
 }
 
 /**

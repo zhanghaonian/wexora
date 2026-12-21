@@ -1,0 +1,272 @@
+/**
+ * 智能体页 · 工作流标签页（P5-01 / P5-11 / P5-12 / P5-14）。
+ *
+ * 轻量编辑器：工作流列表 + YAML 编辑 + 保存 / 运行 / 运行历史 / 事件回放 /
+ * 模板应用。不是拖拽画布，但足以编辑节点、参数和依赖。
+ */
+
+import React from 'react'
+import yaml from 'js-yaml'
+import type { AgentHost } from '../host'
+import {
+  AgentButton,
+  EmptyState,
+  ErrorText,
+  Hint,
+  StatusChip,
+  messageOf,
+  type Translate,
+} from './shared'
+
+export interface WorkflowTabProps {
+  host: AgentHost
+  t: Translate
+}
+
+interface WorkflowSummary {
+  id?: unknown
+  name?: unknown
+  version?: unknown
+  description?: unknown
+}
+
+interface RunSummary {
+  runId?: unknown
+  workflowId?: unknown
+  status?: unknown
+  created_at?: unknown
+  finished_at?: unknown
+}
+
+function text(value: unknown): string {
+  return typeof value === 'string' ? value : value === undefined || value === null ? '' : String(value)
+}
+
+export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
+  const { host, t } = props
+  const [workflows, setWorkflows] = React.useState<WorkflowSummary[]>([])
+  const [selectedId, setSelectedId] = React.useState('')
+  const [source, setSource] = React.useState('')
+  const [runs, setRuns] = React.useState<RunSummary[]>([])
+  const [selectedRun, setSelectedRun] = React.useState<Record<string, unknown> | null>(null)
+  const [events, setEvents] = React.useState<unknown[]>([])
+  const [templates, setTemplates] = React.useState<Array<{ id: string; name: string; description: string }>>([])
+  const [loading, setLoading] = React.useState(true)
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState('')
+
+  const loadSpec = React.useCallback(
+    async (id: string): Promise<void> => {
+      if (id.length === 0) {
+        setSource('')
+        return
+      }
+      try {
+        const spec = await host.workflowGet(id)
+        setSource(yaml.dump(spec, { noRefs: true, lineWidth: 120 }))
+      } catch (cause) {
+        setError(messageOf(cause, t))
+      }
+    },
+    [host, t],
+  )
+
+  const loadRuns = React.useCallback(
+    async (id: string): Promise<void> => {
+      try {
+        setRuns(await host.workflowRuns(id.length > 0 ? id : undefined))
+      } catch (cause) {
+        setError(messageOf(cause, t))
+      }
+    },
+    [host, t],
+  )
+
+  const load = React.useCallback(async (): Promise<void> => {
+    setLoading(true)
+    try {
+      const list = await host.workflowList()
+      setWorkflows(list)
+      const first = text(list[0]?.id)
+      setSelectedId(first)
+      await loadSpec(first)
+      await loadRuns(first)
+      setTemplates(await host.workflowTemplateList())
+      setError('')
+    } catch (cause) {
+      setError(messageOf(cause, t))
+    } finally {
+      setLoading(false)
+    }
+  }, [host, loadRuns, loadSpec, t])
+
+  React.useEffect(() => {
+    void load()
+  }, [load])
+
+  const select = (id: string): void => {
+    setSelectedId(id)
+    setSelectedRun(null)
+    setEvents([])
+    void loadSpec(id)
+    void loadRuns(id)
+  }
+
+  const save = (): void => {
+    if (busy) return
+    setBusy(true)
+    void (async () => {
+      try {
+        const parsed = yaml.load(source)
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('YAML 顶层必须是对象')
+        }
+        await host.workflowSave(parsed as Record<string, unknown>)
+        await load()
+      } catch (cause) {
+        setError(messageOf(cause, t))
+      } finally {
+        setBusy(false)
+      }
+    })()
+  }
+
+  const showRun = async (runId: string): Promise<void> => {
+    try {
+      setSelectedRun(await host.workflowRunGet(runId))
+      setEvents(await host.workflowRunEvents(runId))
+    } catch (cause) {
+      setError(messageOf(cause, t))
+    }
+  }
+
+  const run = (): void => {
+    if (busy || selectedId.length === 0) return
+    setBusy(true)
+    void (async () => {
+      try {
+        const result = await host.workflowRun(selectedId, {})
+        await loadRuns(selectedId)
+        await showRun(result.runId)
+      } catch (cause) {
+        setError(messageOf(cause, t))
+      } finally {
+        setBusy(false)
+      }
+    })()
+  }
+
+  const applyTemplate = (id: string): void => {
+    if (busy) return
+    setBusy(true)
+    void (async () => {
+      try {
+        await host.workflowTemplateApply(id)
+        await load()
+      } catch (cause) {
+        setError(messageOf(cause, t))
+      } finally {
+        setBusy(false)
+      }
+    })()
+  }
+
+  return (
+    <section className="wx-agent-section">
+      <div className="wx-agent-section-head">
+        <select
+          className="wx-agent-select"
+          value={selectedId}
+          onChange={(event) => select(event.target.value)}
+        >
+          {workflows.length === 0 && <option value="">（没有工作流）</option>}
+          {workflows.map((workflow) => (
+            <option key={text(workflow.id)} value={text(workflow.id)}>
+              {text(workflow.name) || text(workflow.id)}
+            </option>
+          ))}
+        </select>
+        <AgentButton label={t('workflowSave')} variant="primary" disabled={busy || loading} onClick={save} />
+        <AgentButton label={t('workflowRun')} disabled={busy || loading || selectedId.length === 0} onClick={run} />
+        <AgentButton label={t('refresh')} disabled={loading} onClick={() => void load()} />
+      </div>
+
+      <ErrorText text={error} />
+
+      {workflows.length === 0 && !loading ? (
+        <EmptyState text={t('workflowEmpty')} />
+      ) : (
+        <textarea
+          className="wx-agent-field wx-agent-workflow-editor"
+          value={source}
+          onChange={(event) => setSource(event.target.value)}
+          spellCheck={false}
+        />
+      )}
+
+      <div className="wx-agent-section-head" style={{ marginTop: 12 }}>
+        <Hint text={t('workflowHint')} />
+      </div>
+      <div className="wx-agent-card">
+        {templates.length === 0 ? (
+          <Hint text={t('workflowNoTemplates')} />
+        ) : (
+          templates.map((template) => (
+            <div key={template.id} className="wx-agent-row">
+              <div className="wx-agent-row-main">
+                <span className="wx-agent-row-title">{template.name}</span>
+                <span className="wx-agent-row-meta">{template.description}</span>
+              </div>
+              <AgentButton label={t('workflowApply')} disabled={busy} onClick={() => applyTemplate(template.id)} />
+            </div>
+          ))
+        )}
+      </div>
+
+      <div className="wx-agent-section-head" style={{ marginTop: 12 }}>
+        <Hint text={t('workflowRunsHint')} />
+      </div>
+      <div className="wx-agent-card">
+        {runs.length === 0 ? (
+          <Hint text={t('workflowNoRuns')} />
+        ) : (
+          runs.map((run) => (
+            <div key={text(run.runId)} className="wx-agent-row">
+              <div className="wx-agent-row-main">
+                <span className="wx-agent-row-title">{text(run.runId)}</span>
+                <span className="wx-agent-row-meta">
+                  {text(run.workflowId)}
+                  {typeof run.created_at === 'number' ? ` · ${new Date(run.created_at * 1000).toLocaleString()}` : ''}
+                </span>
+              </div>
+              <StatusChip label={text(run.status)} color="var(--wx-label-tertiary)" />
+              <AgentButton label={t('workflowDetail')} disabled={busy} onClick={() => void showRun(text(run.runId))} />
+            </div>
+          ))
+        )}
+      </div>
+
+      {selectedRun !== undefined && selectedRun !== null && (
+        <div className="wx-agent-card" style={{ marginTop: 12 }}>
+          <div className="wx-agent-row">
+            <div className="wx-agent-row-main">
+              <span className="wx-agent-row-title">{text(selectedRun.runId)}</span>
+              <span className="wx-agent-row-meta">
+                {text(selectedRun.status)}
+                {` · ${t('workflowNodes')}: ${Object.keys((selectedRun.nodes as Record<string, unknown>) ?? {}).length}`}
+              </span>
+            </div>
+          </div>
+          <details className="wx-agent-approval-args">
+            <summary>{t('workflowOutputs')}</summary>
+            <pre>{JSON.stringify(selectedRun.outputs ?? {}, null, 2)}</pre>
+          </details>
+          <details className="wx-agent-approval-args">
+            <summary>{t('workflowEvents')}</summary>
+            <pre>{JSON.stringify(events, null, 2)}</pre>
+          </details>
+        </div>
+      )}
+    </section>
+  )
+}

@@ -1,4 +1,4 @@
-# 生成本地自签名代码签名证书（仅用于本机测试，P0-16）。
+﻿# 生成本地自签名代码签名证书（仅用于本机测试，P0-16）。
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File scripts\selfsign.ps1

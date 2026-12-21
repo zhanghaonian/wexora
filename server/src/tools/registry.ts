@@ -22,6 +22,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { lookup } from 'node:dns/promises'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -30,15 +31,19 @@ import type { McpService } from '../services/mcp.js'
 import type { JobService } from '../services/jobs.js'
 import type { WorkflowService } from '../services/workflows.js'
 import { dataDir } from '../store/paths.js'
+import { isHostAllowed } from '../services/networkPolicy.js'
+import { cacheGet, cacheKey, cacheSet, isCacheableTool } from '../services/toolCache.js'
 import { decodeConsoleOutput } from '../utils/console-output.js'
 import {
   allowTool,
   checkExecutionGate,
+  classifyCommand,
   currentToolSignal,
   effectivePermissionOf,
   isToolAllowed,
   type PermissionCategory,
 } from '../services/toolPermissions.js'
+import { unifiedDiff } from '../utils/diff.js'
 
 export interface ToolResult {
   /** 结构化输出（JSON，给程序 / 前端用）。 */
@@ -56,6 +61,10 @@ export interface ToolDefinition {
   description: string
   inputSchema: Record<string, unknown>
   run: (args: Record<string, unknown>) => Promise<ToolResult>
+  /** schema 版本（P3-01）；缺省 1。 */
+  schemaVersion?: number
+  /** 工具分组（P3-03）；缺省按名称推断。 */
+  group?: string
 }
 
 export interface ToolRunner {
@@ -230,6 +239,50 @@ function resolveWithin(root: string, input: string): string {
   }
   assertNoSymlinkEscape(root, resolved, trimmed)
   return resolved
+}
+
+/** 文件内容 SHA-256（冲突检测用）。 */
+function hashFile(target: string): string {
+  return crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex')
+}
+
+/**
+ * 乐观并发控制（P3-07）：调用方可以传 `expected_hash` / `expected_mtime`，
+ * 文件在读取后被别人改过时拒绝写入，避免多智能体/多会话互相覆盖。
+ */
+function assertNoConflict(target: string, args: Record<string, unknown>): void {
+  const expectedHash = str(args.expected_hash)
+  const expectedMtime = num(args.expected_mtime, Number.NaN)
+  if (expectedHash.length === 0 && !Number.isFinite(expectedMtime)) return
+  const exists = fs.existsSync(target)
+  if (!exists) {
+    if (expectedHash.length > 0 && expectedHash !== hashFileText('')) {
+      throw new ToolError('FILE_CONFLICT', '文件已被删除或不存在，expected_hash 不匹配', { path: target })
+    }
+    return
+  }
+  const stat = fs.statSync(target)
+  if (Number.isFinite(expectedMtime) && Math.abs(stat.mtimeMs - expectedMtime) > 1) {
+    throw new ToolError('FILE_CONFLICT', '文件已被修改（mtime 不匹配），请重新读取后再写', {
+      path: target,
+      expected_mtime: expectedMtime,
+      actual_mtime: stat.mtimeMs,
+    })
+  }
+  if (expectedHash.length > 0) {
+    const actual = hashFile(target)
+    if (actual !== expectedHash) {
+      throw new ToolError('FILE_CONFLICT', '文件已被修改（hash 不匹配），请重新读取后再写', {
+        path: target,
+        expected_hash: expectedHash,
+        actual_hash: actual,
+      })
+    }
+  }
+}
+
+function hashFileText(text: string): string {
+  return crypto.createHash('sha256').update(text).digest('hex')
 }
 
 /**
@@ -576,6 +629,11 @@ async function fetchWeb(targetUrl: string, maxChars: number, timeoutMs: number):
     // 每一跳都重新校验：`redirect: 'follow'` 会把 302 直接带到内网
     // （云元数据 / localhost），是典型的 SSRF 绕过。
     await assertPublicUrl(urlObj)
+    if (!isHostAllowed(urlObj.hostname)) {
+      throw new ToolError('NETWORK_NOT_ALLOWED', `域名不在 allowlist 内：${urlObj.hostname}`, {
+        host: urlObj.hostname,
+      })
+    }
     try {
       response = await fetch(urlObj.toString(), {
         redirect: 'manual',
@@ -829,7 +887,14 @@ export class ToolRegistry implements ToolRunner {
 
   /** 注册（同名覆盖）。动态注册的工具同时进白名单。 */
   register(tool: ToolDefinition): void {
-    this.tools.set(tool.name, tool)
+    // 描述归一化（P3-02）：去首尾空白、折叠连续空白、限长，避免模型被
+    // 超长 / 带换行的描述干扰。
+    const description = tool.description.replace(/\s+/g, ' ').trim().slice(0, 4_000)
+    this.tools.set(tool.name, {
+      ...tool,
+      description,
+      schemaVersion: tool.schemaVersion ?? 1,
+    })
     allowTool(tool.name)
   }
 
@@ -851,6 +916,8 @@ export class ToolRegistry implements ToolRunner {
     approval: 'never' | 'always'
     reason: string
     enabled: boolean
+    schemaVersion: number
+    group: string
   }> {
     return [...this.tools.values()].map((tool) => {
       const permission = effectivePermissionOf(tool.name)
@@ -862,8 +929,24 @@ export class ToolRegistry implements ToolRunner {
         approval: permission.approval,
         reason: permission.reason,
         enabled: isToolAllowed(tool.name),
+        schemaVersion: tool.schemaVersion ?? 1,
+        group: tool.group ?? groupOf(tool.name),
       }
     })
+  }
+
+  /** 工具分组清单（P3-03）。 */
+  groups(): Array<{ group: string; count: number; tools: string[] }> {
+    const map = new Map<string, string[]>()
+    for (const tool of this.tools.values()) {
+      const group = tool.group ?? groupOf(tool.name)
+      const list = map.get(group) ?? []
+      list.push(tool.name)
+      map.set(group, list)
+    }
+    return [...map.entries()]
+      .map(([group, tools]) => ({ group, count: tools.length, tools: [...tools].sort() }))
+      .sort((a, b) => a.group.localeCompare(b.group))
   }
 
   has(name: string): boolean {
@@ -887,14 +970,113 @@ export class ToolRegistry implements ToolRunner {
     if (invalid !== undefined) {
       return failure('INVALID_TOOL_ARGS', invalid, { tool: name })
     }
+    // 幂等读工具短 TTL 缓存；写 / 执行类不缓存。
+    const key = isCacheableTool(name) ? cacheKey(name, args ?? {}) : undefined
+    if (key !== undefined) {
+      const cached = cacheGet<ToolResult>(key)
+      if (cached !== undefined) return cached
+    }
     try {
-      return await tool.run(args ?? {})
+      const result = await tool.run(args ?? {})
+      if (key !== undefined && result.isError !== true) cacheSet(key, result)
+      return result
     } catch (error) {
       if (error instanceof ToolError) {
         return failure(error.code, error.message, error.details)
       }
       const message = error instanceof Error ? error.message : String(error)
       return failure('TOOL_FAILED', message)
+    }
+  }
+
+  /** 只校验入参，不执行（P3-05 预检）。 */
+  validate(name: string, args: Record<string, unknown>): { ok: boolean; error?: string } {
+    const tool = this.tools.get(name)
+    if (tool === undefined) return { ok: false, error: `未知工具：${name}` }
+    const invalid = validateArgs(tool.inputSchema, args ?? {})
+    return invalid === undefined ? { ok: true } : { ok: false, error: invalid }
+  }
+
+  /**
+   * 工具调用预检（P3-05）：不执行，返回权限闸门、参数校验、影响分析。
+   * 写文件 / 编辑返回 diff；命令返回风险分级；网络返回目标。
+   */
+  dryRun(name: string, args: Record<string, unknown>): {
+    ok: boolean
+    tool: string
+    valid: boolean
+    error?: string
+    gate: ReturnType<typeof checkExecutionGate>
+    effects: string[]
+    diff?: string
+    risk?: { risk: string; reason: string }
+    target?: string
+  } {
+    const tool = this.tools.get(name)
+    if (tool === undefined) {
+      return {
+        ok: false,
+        tool: name,
+        valid: false,
+        error: `未知工具：${name}`,
+        gate: { ok: false, code: 'UNKNOWN_TOOL', message: `未知工具：${name}` },
+        effects: [],
+      }
+    }
+    const invalid = validateArgs(tool.inputSchema, args ?? {})
+    const gate = checkExecutionGate(name, undefined, args)
+    const effects: string[] = []
+    let diff: string | undefined
+    let risk: { risk: string; reason: string } | undefined
+    let target: string | undefined
+    if (name === 'write_file' || name === 'edit_file') {
+      const root = this.effectiveRoot()
+      const file = resolveWithin(root, str(args.path))
+      target = file
+      let before = ''
+      try {
+        if (fs.existsSync(file)) before = fs.readFileSync(file, 'utf8')
+      } catch {
+        /* 二进制 / 不可读 */
+      }
+      let after = before
+      if (name === 'write_file') {
+        const content = str(args.content)
+        after = args.append === true ? `${before}${content}` : content
+        effects.push(args.append === true ? 'append-file' : 'overwrite-file')
+      } else {
+        const oldText = str(args.old_string)
+        const newText = str(args.new_string)
+        if (oldText.length > 0) {
+          after = args.replace_all === true ? before.split(oldText).join(newText) : before.replace(oldText, newText)
+        }
+        effects.push('edit-file')
+      }
+      diff = unifiedDiff(before, after).diff
+    } else if (name === 'run_command' || name === 'job_start') {
+      const command = str(args.command)
+      risk = classifyCommand(command)
+      target = command
+      effects.push('execute-command')
+    } else if (name === 'web_fetch' || name === 'web_search') {
+      target = str(args.url) || str(args.query)
+      effects.push('network-request')
+    } else if (name === 'read_file' || name === 'list_dir' || name === 'glob' || name === 'search_text') {
+      effects.push('read')
+    } else {
+      effects.push('call')
+    }
+    return {
+      // 预检的 ok 只表示「参数合法」；权限闸门单独看 gate.ok。
+      ok: invalid === undefined,
+      tool: name,
+      valid: invalid === undefined,
+      ...(invalid === undefined ? {} : { error: invalid }),
+      gate,
+      effects,
+      ...(diff === undefined ? {} : { diff }),
+      ...(risk === undefined ? {} : { risk }),
+      ...(target === undefined ? {} : { target }),
     }
   }
 
@@ -1122,12 +1304,15 @@ export class ToolRegistry implements ToolRunner {
           path: { type: 'string', description: '目标文件路径，相对于工作区根目录' },
           content: { type: 'string', description: '要写入的文本内容' },
           append: { type: 'boolean', description: '是否追加，默认 false（覆盖）' },
+          expected_hash: { type: 'string', description: '可选：写入前文件的 SHA-256，用于冲突检测' },
+          expected_mtime: { type: 'number', description: '可选：写入前文件的 mtimeMs，用于冲突检测' },
         },
         required: ['path', 'content'],
         additionalProperties: false,
       },
       run: async (args) => {
         const target = resolveWithin(this.effectiveRoot(), str(args.path))
+        assertNoConflict(target, args)
         const content = str(args.content)
         const bytes = Buffer.byteLength(content, 'utf-8')
         if (bytes > MAX_WRITE_BYTES) {
@@ -1155,6 +1340,8 @@ export class ToolRegistry implements ToolRunner {
           old_string: { type: 'string' },
           new_string: { type: 'string' },
           replace_all: { type: 'boolean', default: false },
+          expected_hash: { type: 'string', description: '可选：编辑前文件的 SHA-256，用于冲突检测' },
+          expected_mtime: { type: 'number', description: '可选：编辑前文件的 mtimeMs，用于冲突检测' },
         },
         required: ['path', 'old_string', 'new_string'],
         additionalProperties: false,
@@ -1162,6 +1349,7 @@ export class ToolRegistry implements ToolRunner {
       run: async (args) => {
         const target = resolveWithin(this.effectiveRoot(), str(args.path))
         if (!isFile(target)) throw new ToolError('FILE_NOT_FOUND', `文件不存在：${target}`, { path: str(args.path) })
+        assertNoConflict(target, args)
         const oldString = str(args.old_string)
         const newString = str(args.new_string)
         if (oldString.length === 0) throw new ToolError('INVALID_ARGUMENTS', 'old_string 不能为空')
@@ -1505,6 +1693,21 @@ function stringify(value: unknown): string {
 }
 
 /** MCP 工具名 -> 注册名（server / tool 里的空白与分隔符收成下划线）。 */
+/** 工具分组（P3-03）：按名称前缀推断，插件/MCP 可显式覆盖。 */
+function groupOf(name: string): string {
+  if (name.startsWith('mcp__')) return 'mcp'
+  if (name.startsWith('job_') || name === 'run_command') return 'shell'
+  if (name.startsWith('workflow_')) return 'automation'
+  if (name.startsWith('web_')) return 'network'
+  if (name === 'read_file' || name === 'write_file' || name === 'edit_file' || name === 'list_dir' || name === 'glob' || name === 'search_text') {
+    return 'files'
+  }
+  if (name === 'todo_write' || name === 'ask_user_question' || name === 'plan_mode' || name === 'goal' || name === 'json_mode' || name === 'json_output' || name === 'task' || name === 'memory_remember') {
+    return 'agent'
+  }
+  return 'other'
+}
+
 function mcpToolName(server: string, tool: string): string {
   const slug = (value: string): string => {
     const cleaned = value.replace(/[^A-Za-z0-9_.-]+/g, '_').replace(/^_+|_+$/g, '')

@@ -62,6 +62,10 @@ export interface TaskItem {
   note?: string
   createdAt: number
   updatedAt: number
+  scope?: 'session' | 'workspace' | 'global'
+  workspaceId?: string
+  dueAt?: number
+  priority?: 'low' | 'normal' | 'high'
 }
 
 export interface ToolView {
@@ -301,6 +305,24 @@ export interface AgentHost {
   // 任务
   taskList(sessionId: string): Promise<TaskItem[]>
   taskCreate(input: { sessionId: string; content: string; note?: string }): Promise<TaskItem>
+  taskBoardList(scope?: 'workspace' | 'global', workspaceId?: string): Promise<TaskItem[]>
+  taskBoardCreate(input: {
+    content: string
+    scope: 'workspace' | 'global'
+    workspaceId?: string
+    note?: string
+    dueAt?: number
+    priority?: 'low' | 'normal' | 'high'
+  }): Promise<TaskItem>
+  taskBoardUpdate(input: {
+    taskId: string
+    content?: string
+    status?: TaskStatus
+    note?: string
+    dueAt?: number
+    priority?: 'low' | 'normal' | 'high'
+  }): Promise<TaskItem>
+  taskBoardRemove(taskId: string): Promise<void>
   taskUpdate(input: { sessionId: string; taskId: string; content?: string; note?: string }): Promise<TaskItem>
   taskSetStatus(input: { sessionId: string; taskId: string; status: TaskStatus }): Promise<TaskItem>
   taskRemove(input: { sessionId: string; taskId: string }): Promise<void>
@@ -345,6 +367,51 @@ export interface AgentHost {
   // 子智能体
   subagentList(parentSessionId: string): Promise<SubagentListEntry[]>
   subagentInterrupt(input: { parentSessionId: string; childSessionId: string }): Promise<void>
+  subagentTrace(childSessionId: string): Promise<{
+    entry: { childSessionId: string; label: string; status: string }
+    events: unknown[]
+    toolCalls: Array<{ callId: string; name: string; arguments: unknown }>
+    tokens: number
+  }>
+  subagentPromote(childSessionId: string): Promise<void>
+  // 工作流
+  workflowList(): Promise<Array<Record<string, unknown>>>
+  workflowGet(id: string): Promise<Record<string, unknown>>
+  workflowSave(workflow: Record<string, unknown>): Promise<Record<string, unknown>>
+  workflowRun(id: string, inputs?: Record<string, unknown>): Promise<{ runId: string; status: string }>
+  workflowRuns(id?: string): Promise<Array<Record<string, unknown>>>
+  workflowRunGet(runId: string): Promise<Record<string, unknown> | null>
+  workflowRunEvents(runId: string): Promise<unknown[]>
+  workflowTemplateList(): Promise<Array<{ id: string; name: string; description: string; tags: string[] }>>
+  workflowTemplateApply(id: string): Promise<void>
+  // 可观测性 / 评估
+  usageSummary(): Promise<{
+    totalInputTokens: number
+    totalOutputTokens: number
+    totalCost: number
+    byModel: Array<{ provider: string; model: string; inputTokens: number; outputTokens: number; cost: number; calls: number }>
+    bySession: Array<{ sessionId: string; cost: number; calls: number }>
+  }>
+  metricsSnapshot(): Promise<{
+    uptimeSec: number
+    heapUsedMb: number
+    rssMb: number
+    eventLoopLagMs: number
+    turns: { total: number; errors: number; errorRate: number; avgDurationMs: number; p95DurationMs: number; totalTokens: number }
+    errors: Array<{ type: string; count: number }>
+  }>
+  auditSummary(): Promise<{ total: number; byType: Array<{ type: string; count: number }>; byOutcome: Array<{ outcome: string; count: number }>; last24h: number }>
+  crashList(limit?: number): Promise<Array<{ id: string; message: string; at: number }>>
+  feedbackStats(): Promise<{ total: number; up: number; down: number; withComment: number }>
+  evalRun(provider: string, model: string, limit?: number): Promise<{ passed: number; total: number; passRate: number }>
+  modelCompareRun(prompt: string, models: Array<{ provider: string; model: string }>): Promise<Array<{ provider: string; model: string; text: string; durationMs: number; error?: string }>>
+  // 会话 trace
+  sessionTrace(sessionId: string, limit?: number): Promise<{
+    sessionId: string
+    title: string
+    events: Array<{ seq: number; time: number; type: string; data: unknown }>
+    truncated: boolean
+  }>
   // 记忆
   memoryList(input: { scope: MemoryScope; scopeId?: string; limit?: number }): Promise<{ items: MemoryEntry[]; total: number }>
   memorySearch(input: { text?: string; sessionId?: string; workspaceId?: string; globalOnly?: boolean; limit?: number }): Promise<{ items: MemoryEntry[]; tokens: number }>
@@ -430,6 +497,26 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
       const value = (await guard()('task.create', input)) as { task?: TaskItem } | undefined
       if (value?.task === undefined) throw new Error('task.create 未返回任务')
       return value.task
+    },
+    async taskBoardList(scope, workspaceId) {
+      const value = (await guard()('taskBoard.list', {
+        ...(scope === undefined ? {} : { scope }),
+        ...(workspaceId === undefined ? {} : { workspaceId }),
+      })) as { tasks?: TaskItem[] } | undefined
+      return Array.isArray(value?.tasks) ? value.tasks : []
+    },
+    async taskBoardCreate(input) {
+      const value = (await guard()('taskBoard.create', input)) as { task?: TaskItem } | undefined
+      if (value?.task === undefined) throw new Error('taskBoard.create 未返回任务')
+      return value.task
+    },
+    async taskBoardUpdate(input) {
+      const value = (await guard()('taskBoard.update', input)) as { task?: TaskItem } | undefined
+      if (value?.task === undefined) throw new Error('taskBoard.update 未返回任务')
+      return value.task
+    },
+    async taskBoardRemove(taskId) {
+      await guard()('taskBoard.remove', { taskId })
     },
     async taskUpdate(input) {
       const value = (await guard()('task.update', input)) as { task?: TaskItem } | undefined
@@ -592,6 +679,128 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
         childSessionId: input.childSessionId,
         mode: 'continuable',
       })
+    },
+    async subagentTrace(childSessionId) {
+      const value = (await guard()('subagent.trace', { childSessionId })) as {
+        entry?: { childSessionId: string; label: string; status: string }
+        events?: unknown[]
+        toolCalls?: Array<{ callId: string; name: string; arguments: unknown }>
+        tokens?: number
+      } | undefined
+      if (value?.entry === undefined) throw new Error('subagent.trace 未返回条目')
+      return {
+        entry: value.entry,
+        events: Array.isArray(value.events) ? value.events : [],
+        toolCalls: Array.isArray(value.toolCalls) ? value.toolCalls : [],
+        tokens: typeof value.tokens === 'number' ? value.tokens : 0,
+      }
+    },
+    async subagentPromote(childSessionId) {
+      await guard()('subagent.promote', { childSessionId })
+    },
+    // -------------------------------------------------------------- 工作流
+    async workflowList() {
+      const value = (await guard()('workflow.list', {})) as { workflows?: Array<Record<string, unknown>> } | undefined
+      return Array.isArray(value?.workflows) ? value.workflows : []
+    },
+    async workflowGet(id) {
+      const value = (await guard()('workflow.get', { id })) as Record<string, unknown> | undefined
+      if (value === undefined) throw new Error('workflow.get 未返回工作流')
+      return value
+    },
+    async workflowSave(workflow) {
+      const value = (await guard()('workflow.save', { workflow, overwrite: true })) as
+        | Record<string, unknown>
+        | undefined
+      if (value === undefined) throw new Error('workflow.save 未返回工作流')
+      return value
+    },
+    async workflowRun(id, inputs) {
+      const value = (await guard()('workflow.run', { id, inputs: inputs ?? {} })) as
+        | { runId?: string; status?: string }
+        | undefined
+      if (value?.runId === undefined) throw new Error('workflow.run 未返回 runId')
+      return { runId: value.runId, status: value.status ?? 'running' }
+    },
+    async workflowRuns(id) {
+      const value = (await guard()('workflow.runs', id === undefined ? {} : { id })) as
+        | { runs?: Array<Record<string, unknown>> }
+        | undefined
+      return Array.isArray(value?.runs) ? value.runs : []
+    },
+    async workflowRunGet(runId) {
+      const value = (await guard()('workflow.runGet', { runId })) as Record<string, unknown> | undefined
+      return value ?? null
+    },
+    async workflowRunEvents(runId) {
+      const value = (await guard()('workflow.runEvents', { runId })) as { events?: unknown[] } | undefined
+      return Array.isArray(value?.events) ? value.events : []
+    },
+    async workflowTemplateList() {
+      const value = (await guard()('workflowTemplate.list', {})) as
+        | { templates?: Array<{ id: string; name: string; description: string; tags: string[] }> }
+        | undefined
+      return Array.isArray(value?.templates) ? value.templates : []
+    },
+    async workflowTemplateApply(id) {
+      await guard()('workflowTemplate.apply', { id })
+    },
+    // -------------------------------------------------------------- 可观测性 / 评估
+    async usageSummary() {
+      const value = (await guard()('usage.summary', {})) as Awaited<ReturnType<AgentHost['usageSummary']>> | undefined
+      return value ?? { totalInputTokens: 0, totalOutputTokens: 0, totalCost: 0, byModel: [], bySession: [] }
+    },
+    async metricsSnapshot() {
+      const value = (await guard()('metrics.snapshot', {})) as Awaited<ReturnType<AgentHost['metricsSnapshot']>> | undefined
+      return value ?? {
+        uptimeSec: 0,
+        heapUsedMb: 0,
+        rssMb: 0,
+        eventLoopLagMs: 0,
+        turns: { total: 0, errors: 0, errorRate: 0, avgDurationMs: 0, p95DurationMs: 0, totalTokens: 0 },
+        errors: [],
+      }
+    },
+    async auditSummary() {
+      const value = (await guard()('audit.summary', {})) as Awaited<ReturnType<AgentHost['auditSummary']>> | undefined
+      return value ?? { total: 0, byType: [], byOutcome: [], last24h: 0 }
+    },
+    async crashList(limit = 100) {
+      const value = (await guard()('crash.list', { limit })) as { crashes?: Array<{ id: string; message: string; at: number }> } | undefined
+      return Array.isArray(value?.crashes) ? value.crashes : []
+    },
+    async feedbackStats() {
+      const value = (await guard()('feedback.stats', {})) as Awaited<ReturnType<AgentHost['feedbackStats']>> | undefined
+      return value ?? { total: 0, up: 0, down: 0, withComment: 0 }
+    },
+    async evalRun(provider, model, limit) {
+      const value = (await guard()('eval.run', { provider, model, ...(limit === undefined ? {} : { limit }) })) as
+        | { passed?: number; total?: number; passRate?: number }
+        | undefined
+      return { passed: value?.passed ?? 0, total: value?.total ?? 0, passRate: value?.passRate ?? 0 }
+    },
+    async modelCompareRun(prompt, models) {
+      const value = (await guard()('modelCompare.run', { prompt, models })) as
+        | { results?: Array<{ provider: string; model: string; text: string; durationMs: number; error?: string }> }
+        | undefined
+      return Array.isArray(value?.results) ? value.results : []
+    },
+    // -------------------------------------------------------------- 会话 trace
+    async sessionTrace(sessionId, limit = 500) {
+      const value = (await guard()('session.trace', { sessionId, limit })) as
+        | {
+            sessionId?: string
+            title?: string
+            events?: Array<{ seq: number; time: number; type: string; data: unknown }>
+            truncated?: boolean
+          }
+        | undefined
+      return {
+        sessionId: value?.sessionId ?? sessionId,
+        title: value?.title ?? '',
+        events: Array.isArray(value?.events) ? value.events : [],
+        truncated: value?.truncated === true,
+      }
     },
     // -------------------------------------------------------------- 记忆
     async memoryList(input) {

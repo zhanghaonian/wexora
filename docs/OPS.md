@@ -1,0 +1,96 @@
+# Wexora 运维手册（P9-12）
+
+## 1. 启动 / 停止
+
+```bash
+# 开发态
+npm run dev
+
+# 只起后端
+npm run dev:server
+
+# 打包
+npm run pack      # 解包
+npm run dist      # NSIS 安装包
+```
+
+后端数据目录：`server/data`（存在时）或 `~/.wexora-server/data`。
+备份：`backup.create` RPC 或智能体页「备份」标签页。
+
+## 2. 日志与审计
+
+| 文件 | 内容 |
+| --- | --- |
+| `<data>/audit.jsonl` | 审批 / 权限 / 凭据 / 插件 / MCP / 备份审计 |
+| `<data>/crashes.jsonl` | 未捕获异常 / unhandledRejection |
+| `<data>/usage.jsonl` | 每次 LLM 调用的 token / 成本 |
+| `<data>/telemetry.jsonl` | opt-in 使用埋点（默认关闭） |
+| `<data>/job-logs/` | 后台任务 stdout / stderr |
+
+查看：
+
+```bash
+tail -n 50 server/data/audit.jsonl
+node -e "const fs=require('fs');console.log(fs.readFileSync('server/data/crashes.jsonl','utf8'))"
+```
+
+## 3. 常用 RPC
+
+```bash
+# 健康
+curl http://127.0.0.1:8000/api/health
+
+# 用量 / 指标 / 审计
+curl -s -X POST http://127.0.0.1:8000/api/usage.summary -H 'content-type: application/json' -d '{}'
+curl -s -X POST http://127.0.0.1:8000/api/metrics.snapshot -H 'content-type: application/json' -d '{}'
+curl -s -X POST http://127.0.0.1:8000/api/audit.summary -H 'content-type: application/json' -d '{}'
+```
+
+## 4. 评估与回归
+
+```bash
+npm run build:server
+node server/scripts/verify-p9.mjs
+node server/scripts/verify-memory-hybrid.mjs
+node server/scripts/verify-tool-retry.mjs
+node server/scripts/verify-p3.mjs
+node server/scripts/verify-p4.mjs
+node server/scripts/verify-p5.mjs
+node server/scripts/verify-p6.mjs
+node server/scripts/verify-p7.mjs
+node server/scripts/verify-p8.mjs
+```
+
+评估集：`eval.save` 写入 `eval-cases.json`，`eval.run` 用指定模型跑一遍，返回通过率。
+
+## 5. 备份 / 恢复
+
+- 备份：`backup.create`（默认不含插件目录；`includePlugins:true` 包含）。
+- 恢复：`backup.restore`，恢复前自动打「恢复前」快照。
+- 手动：复制 `<data>/backups/<id>/` 到安全位置。
+
+## 6. 安全
+
+- 默认访问模式：`workspace-write`；写 / 执行 / 联网走审批。
+- 参数级规则：`toolPermission.setRule`（deny > ask > allow）。
+- 网络 allowlist：`networkPolicy.set`。
+- 凭据：AES + `.credential-key`（0600）；轮换：`credentials.rotateKey`。
+- 插件：权限声明 + 静态扫描 + 签名验签 + `pluginMarket.audit`。
+- MCP：工具级 allowlist + 域名 allowlist + 审计。
+
+## 7. 故障排查
+
+| 现象 | 排查 |
+| --- | --- |
+| 前端连不上后端 | `GET /api/health`；检查 `WEXORA_SERVER_TOKEN` 与壳注入 |
+| 工具一直审批 | `toolPermission.list` / `listRules`；检查会话访问模式 |
+| MCP 工具失败 | `mcp.health`；`mcp.get` 看 `last_error` |
+| 上下文爆 | `usage.summary`；调 `WEXORA_MAX_TURN_TOKENS` |
+| 崩溃 | `crash.list` / `crashes.jsonl` |
+| 成本异常 | `usage.summary` 按模型 / 会话看 |
+
+## 8. 更新
+
+- 版本号：`host.updateInfo`。
+- 签名：`npm run sign:all`；发布前 `WEXORA_REQUIRE_SIGNED=1 npm run dist`。
+- 自动更新通道待接入；当前手动替换安装包。

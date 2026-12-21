@@ -29,10 +29,14 @@
  * 错误码：一律 `bad-request` + `{ issues }`（与 goals / memory / agentExtras 同惯例）。
  */
 import fs from 'node:fs'
+import path from 'node:path'
 import { dataFile } from '../store/paths.js'
+import { unifiedDiff } from '../utils/diff.js'
 import type { ToolRegistry } from '../tools/registry.js'
 import {
   describeToolPermissions,
+  applyPermissionTemplate,
+  listPermissionTemplates,
   listToolPermissions,
   listPermissionRules,
   removePermissionRule,
@@ -51,6 +55,34 @@ import {
 } from '../services/toolPermissions.js'
 import { RpcFailure } from '../rpc/protocol.js'
 import { auditLog } from '../services/audit.js'
+import { listToolStats, resetToolStats, toolHealth } from '../services/toolStats.js'
+import {
+  circuitSnapshot,
+  getRetryConfig,
+  listRetryConfigs,
+  resetCircuit,
+  resetRetryConfig,
+  setRetryConfig,
+} from '../services/toolRetry.js'
+import {
+  getNetworkAllowlist,
+  restoreNetworkPolicy,
+  serializeNetworkPolicy,
+  setNetworkAllowlist,
+} from '../services/networkPolicy.js'
+import { cacheClear, cacheStats } from '../services/toolCache.js'
+import {
+  createMacro,
+  listMacros,
+  removeMacro,
+  runMacro,
+} from '../services/toolMacros.js'
+import {
+  createCustomTool,
+  listCustomTools,
+  removeCustomTool,
+  runCustomTool,
+} from '../services/customTools.js'
 import { registerMethods, type MethodHandler } from '../rpc/router.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 
@@ -60,6 +92,7 @@ export interface ToolMethodDeps {
 
 const STATE_FILE = 'tool-permissions.json'
 const RULES_FILE = 'tool-rules.json'
+const NETWORK_FILE = 'network-allowlist.json'
 
 function nameOf(payload: unknown): string {
   const value = (payload as { name?: unknown } | null)?.name
@@ -87,6 +120,11 @@ function restore(): void {
   } catch {
     /* 无规则文件 / 不可读：空规则 */
   }
+  try {
+    restoreNetworkPolicy(fs.readFileSync(dataFile(NETWORK_FILE), 'utf8'))
+  } catch {
+    /* 无网络 allowlist 文件：不限制 */
+  }
 }
 
 /** 原子写：先写临时文件再 rename，避免半截 JSON 被下次启动读坏。 */
@@ -98,13 +136,27 @@ function persistRules(): void {
   safeAtomicWriteFileSync(dataFile(RULES_FILE), serializePermissionRules(), 'tool-rules')
 }
 
+function persistNetworkPolicy(): void {
+  safeAtomicWriteFileSync(dataFile(NETWORK_FILE), serializeNetworkPolicy(), 'network-allowlist')
+}
+
 export function registerToolMethods(deps: ToolMethodDeps): string[] {
   const { tools } = deps
   restore()
 
   const table: Record<string, MethodHandler> = {
     // ---------------------------------------------------------- tool（读面 + 启停）
-    'tool.list': async () => ({ tools: tools.listWithPermissions() }),
+    'tool.list': async (payload) => {
+      const group = (payload as { group?: unknown } | null)?.group
+      const all = tools.listWithPermissions()
+      return {
+        tools:
+          typeof group === 'string' && group.trim().length > 0
+            ? all.filter((tool) => tool.group === group.trim())
+            : all,
+      }
+    },
+    'tool.groups': async () => ({ groups: tools.groups() }),
 
     'tool.get': async (payload) => {
       const name = nameOf(payload)
@@ -166,6 +218,209 @@ export function registerToolMethods(deps: ToolMethodDeps): string[] {
     },
 
     'toolPermission.describe': async () => describeToolPermissions(),
+    'toolPermission.templates': async () => ({ templates: listPermissionTemplates() }),
+    'toolPermission.applyTemplate': async (payload) => {
+      const template = (payload as { template?: unknown } | null)?.template
+      if (
+        template !== 'dev' &&
+        template !== 'office' &&
+        template !== 'readonly' &&
+        template !== 'audit'
+      ) {
+        throw new RpcFailure('bad-request', 'template must be dev | office | readonly | audit', {
+          issues: ['template must be dev | office | readonly | audit'],
+        })
+      }
+      const result = applyPermissionTemplate(template)
+      persist()
+      auditLog.record({
+        type: 'permission.template-applied',
+        actor: 'user',
+        target: template,
+        outcome: 'ok',
+        data: { applied: result.applied },
+      })
+      return result
+    },
+
+    // ---------------------------------------------------------- 工具统计
+    'toolStats.list': async () => ({ stats: listToolStats() }),
+    'toolStats.health': async () => toolHealth(),
+    'toolStats.reset': async () => ({ reset: resetToolStats() }),
+    'toolStats.circuits': async () => ({ circuits: circuitSnapshot() }),
+    'toolStats.resetCircuit': async (payload) => {
+      const name = (payload as { name?: unknown } | null)?.name
+      return { reset: resetCircuit(typeof name === 'string' && name.trim().length > 0 ? name.trim() : undefined) }
+    },
+
+    // ---------------------------------------------------------- 工具重试配置
+    'toolRetry.list': async () => ({ configs: listRetryConfigs() }),
+    'toolRetry.get': async (payload) => {
+      const name = nameOf(payload)
+      return { name, config: getRetryConfig(name) }
+    },
+    'toolRetry.set': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      const name = nameOf(record)
+      const patch: Record<string, number> = {}
+      for (const field of ['maxAttempts', 'backoffMs', 'circuitThreshold', 'circuitWindowMs', 'circuitOpenMs']) {
+        const value = record[field]
+        if (value !== undefined) {
+          const parsed = Number(value)
+          if (!Number.isFinite(parsed) || parsed < 0) {
+            throw new RpcFailure('bad-request', `${field} must be a non-negative number`, {
+              issues: [`${field} must be a non-negative number`],
+            })
+          }
+          patch[field] = parsed
+        }
+      }
+      return { name, config: setRetryConfig(name, patch) }
+    },
+    'toolRetry.reset': async (payload) => {
+      const name = (payload as { name?: unknown } | null)?.name
+      return { reset: resetRetryConfig(typeof name === 'string' && name.trim().length > 0 ? name.trim() : undefined) }
+    },
+
+    // ---------------------------------------------------------- 预检 / diff
+    'tool.dryRun': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      const name = nameOf(record)
+      const args = (record.args ?? {}) as Record<string, unknown>
+      return tools.dryRun(name, args)
+    },
+    'tool.diff': async (payload) => {      const record = (payload ?? {}) as Record<string, unknown>
+      const name = nameOf(record)
+      const args = (record.args ?? {}) as Record<string, unknown>
+      const cwd = typeof record.cwd === 'string' && record.cwd.trim().length > 0 ? record.cwd : process.cwd()
+      if (name !== 'write_file' && name !== 'edit_file') {
+        return { supported: false, reason: `tool.diff 只支持 write_file / edit_file，收到 ${name}` }
+      }
+      const target = path.resolve(cwd, String(args.path ?? ''))
+      let before = ''
+      try {
+        if (fs.existsSync(target)) before = fs.readFileSync(target, 'utf8')
+      } catch {
+        return { supported: false, reason: `无法读取目标文件：${target}` }
+      }
+      let after = before
+      if (name === 'write_file') {
+        const content = typeof args.content === 'string' ? args.content : ''
+        after = args.append === true ? `${before}${content}` : content
+      } else {
+        const oldText = typeof args.old_string === 'string' ? args.old_string : ''
+        const newText = typeof args.new_string === 'string' ? args.new_string : ''
+        if (oldText.length === 0) {
+          return { supported: false, reason: 'edit_file 需要 old_string' }
+        }
+        if (args.replace_all === true) {
+          after = before.split(oldText).join(newText)
+        } else {
+          const index = before.indexOf(oldText)
+          if (index < 0) return { supported: false, reason: 'old_string 未命中' }
+          after = `${before.slice(0, index)}${newText}${before.slice(index + oldText.length)}`
+        }
+      }
+      return { supported: true, path: target, ...unifiedDiff(before, after) }
+    },
+
+    // ---------------------------------------------------------- 网络 allowlist
+    'networkPolicy.get': async () => ({ allowlist: getNetworkAllowlist() }),
+    'networkPolicy.set': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      if (!Array.isArray(record.allowlist)) {
+        throw new RpcFailure('bad-request', 'allowlist must be an array of domains', {
+          issues: ['allowlist must be an array of domains'],
+        })
+      }
+      const allowlist = setNetworkAllowlist(record.allowlist.map((item) => String(item)))
+      persistNetworkPolicy()
+      auditLog.record({
+        type: 'network.allowlist-set',
+        actor: 'user',
+        target: 'network',
+        outcome: 'ok',
+        data: { allowlist },
+      })
+      return { allowlist }
+    },
+
+    // ---------------------------------------------------------- 读缓存
+    'toolCache.stats': async () => cacheStats(),
+    'toolCache.clear': async () => ({ cleared: cacheClear() }),
+
+    // ---------------------------------------------------------- 工具宏
+    'toolMacro.list': async () => ({ macros: listMacros() }),
+    'toolMacro.create': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      if (!Array.isArray(record.steps)) {
+        throw new RpcFailure('bad-request', 'steps must be an array', { issues: ['steps must be an array'] })
+      }
+      const macro = createMacro({
+        name: String(record.name ?? ''),
+        ...(typeof record.description === 'string' ? { description: record.description } : {}),
+        steps: record.steps.map((step) => {
+          const row = (step ?? {}) as Record<string, unknown>
+          return {
+            tool: String(row.tool ?? ''),
+            args: (row.args ?? {}) as Record<string, unknown>,
+          }
+        }),
+      })
+      return { macro }
+    },
+    'toolMacro.remove': async (payload) => {
+      const id = (payload as { id?: unknown } | null)?.id
+      if (typeof id !== 'string' || id.trim().length === 0) {
+        throw new RpcFailure('bad-request', 'id is required', { issues: ['id is required'] })
+      }
+      return { removed: removeMacro(id.trim()) }
+    },
+    'toolMacro.run': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      const id = String(record.id ?? '')
+      if (id.trim().length === 0) {
+        throw new RpcFailure('bad-request', 'id is required', { issues: ['id is required'] })
+      }
+      return runMacro(id.trim(), {
+        run: (name, args) => tools.run(name, args),
+      }, { continueOnError: record.continueOnError === true })
+    },
+
+    // ---------------------------------------------------------- 自定义 HTTP 工具
+    'customTool.list': async () => ({ tools: listCustomTools() }),
+    'customTool.create': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      const tool = createCustomTool({
+        name: String(record.name ?? ''),
+        ...(typeof record.description === 'string' ? { description: record.description } : {}),
+        ...(typeof record.method === 'string' ? { method: record.method } : {}),
+        url: String(record.url ?? ''),
+        ...(record.headers !== null && typeof record.headers === 'object'
+          ? { headers: Object.fromEntries(Object.entries(record.headers as Record<string, unknown>).map(([key, value]) => [key, String(value)])) }
+          : {}),
+        ...(typeof record.bodyTemplate === 'string' ? { bodyTemplate: record.bodyTemplate } : {}),
+        ...(record.inputSchema !== null && typeof record.inputSchema === 'object'
+          ? { inputSchema: record.inputSchema as Record<string, unknown> }
+          : {}),
+      })
+      return { tool }
+    },
+    'customTool.remove': async (payload) => {
+      const id = (payload as { id?: unknown } | null)?.id
+      if (typeof id !== 'string' || id.trim().length === 0) {
+        throw new RpcFailure('bad-request', 'id is required', { issues: ['id is required'] })
+      }
+      return { removed: removeCustomTool(id.trim()) }
+    },
+    'customTool.run': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      const id = String(record.id ?? '')
+      if (id.trim().length === 0) {
+        throw new RpcFailure('bad-request', 'id is required', { issues: ['id is required'] })
+      }
+      return runCustomTool(id.trim(), (record.args ?? {}) as Record<string, unknown>)
+    },
 
     // ---------------------------------------------------------- 参数级规则
     // 工具级审批太粗：`run_command` 一旦放行就能执行任意命令。规则按

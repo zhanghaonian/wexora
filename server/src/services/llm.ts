@@ -193,6 +193,40 @@ export class LlmService {
   }
 
   /**
+   * 模型健康检查（P1-19）：对每个已登记的 provider 做一次模型发现，
+   * 返回可用性 / 延迟 / 错误。只读，不发起对话。
+   */
+  async health(): Promise<{
+    providers: Array<{ id: string; name: string; ok: boolean; latencyMs: number; error?: string }>
+  }> {
+    const out: Array<{ id: string; name: string; ok: boolean; latencyMs: number; error?: string }> = []
+    for (const entry of this.providers()) {
+      if (!entry.active || !this.isRegistered(entry.provider)) continue
+      const started = Date.now()
+      try {
+        const route = this.resolveRoute(entry.provider)
+        if (route.apiKey === undefined || route.apiKey.length === 0) {
+          throw new Error('缺少 API Key')
+        }
+        await this.discoverModels(
+          { settingsNs: 'llm-pi-ai', provider: entry.provider },
+          AbortSignal.timeout(8_000),
+        )
+        out.push({ id: entry.provider, name: entry.displayName, ok: true, latencyMs: Date.now() - started })
+      } catch (error) {
+        out.push({
+          id: entry.provider,
+          name: entry.displayName,
+          ok: false,
+          latencyMs: Date.now() - started,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+    return { providers: out }
+  }
+
+  /**
    * llm.discoverModels：设置页「获取可用模型」的语义。
    *
    * 端点解析顺序：表单当前显示的 baseURL → 该 route 已配置的 baseURL →

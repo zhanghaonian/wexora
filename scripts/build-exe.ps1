@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     构建 Wexora 的 Windows 可执行文件。
 

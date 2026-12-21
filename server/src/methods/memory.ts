@@ -251,6 +251,66 @@ export function registerMemoryMethods(deps: MemoryMethodDeps): string[] {
 
     'memory.resetStats': async () => memory.resetStats(),
 
+    // ------------------------------------------------------------ 维护 / 画像
+    'memory.prune': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      return memory.prune(
+        record.maxAgeDays === undefined ? 30 : Number(record.maxAgeDays),
+        record.minImportance === undefined ? 0.3 : Number(record.minImportance),
+      )
+    },
+    'memory.export': async (payload) => {
+      const record = (payload ?? {}) as MemoryScopePayload
+      return memory.exportFacts(scopeOf(record), scopeIdOf(record))
+    },
+    'memory.import': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      if (!Array.isArray(record.facts)) {
+        throw new RpcFailure('bad-request', 'facts must be an array', { issues: ['facts must be an array'] })
+      }
+      return memory.importFacts(record.facts)
+    },
+    'memory.profile': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      return memory.profile(record.limit === undefined ? 20 : limitOf(record, 20))
+    },
+    'memory.extract': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      const messages = Array.isArray(record.messages)
+        ? record.messages
+            .filter((item): item is { role: string; content: string } => {
+              return (
+                item !== null &&
+                typeof item === 'object' &&
+                typeof (item as { role?: unknown }).role === 'string' &&
+                typeof (item as { content?: unknown }).content === 'string'
+              )
+            })
+            .map((item) => ({ role: item.role, content: item.content }))
+        : []
+      return memory.extractFromTranscript(messages)
+    },
+    // ------------------------------------------------------------ 知识库 / 仓库索引
+    'memory.ingestDocument': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      return memory.ingestDocument(
+        textOf(record, 'title'),
+        textOf(record, 'text'),
+        optionalString(record, 'workspaceId'),
+      )
+    },
+    'memory.ingestFile': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      return memory.ingestFile(textOf(record, 'path'), optionalString(record, 'workspaceId'))
+    },
+    'memory.indexWorkspace': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      return memory.indexWorkspace(textOf(record, 'path'), {
+        ...(record.maxFiles === undefined ? {} : { maxFiles: Number(record.maxFiles) }),
+        ...(record.maxChunks === undefined ? {} : { maxChunks: Number(record.maxChunks) }),
+      })
+    },
+
     // ------------------------------------------------------------ 注入
     /**
      * 直接产出系统提示片段（调试用；会话装配走 `memoryPrompt` 回调，

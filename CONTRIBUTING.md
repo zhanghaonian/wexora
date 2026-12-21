@@ -114,7 +114,16 @@ PR 描述建议包含：**改了什么**、**为什么改**、**怎么验证的*
 ```powershell
 npm run selfsign                                  # 生成本地自签证书（仅验证链路）
 npm run sign -- -CertPath .\wexora.pfx -CertPassword $env:CSC_KEY_PASSWORD
+npm run sign:all -- -CertPath .\wexora.pfx -CertPassword $env:CSC_KEY_PASSWORD
 npm run verify:signature
+```
+
+`sign:all` 会签 `dist\win-unpacked` 下的启动器 / core，以及 `dist\*.exe`
+（NSIS 安装包 / portable）。发布前可强制校验：
+
+```powershell
+$env:WEXORA_REQUIRE_SIGNED = "1"
+npm run dist
 ```
 
 ## 十、行为准则

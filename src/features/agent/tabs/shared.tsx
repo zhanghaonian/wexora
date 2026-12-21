@@ -216,7 +216,8 @@ export function AgentButton(props: {
       className={`wx-agent-btn${variant === 'default' ? '' : ` wx-agent-btn-${variant}`}`}
       onClick={props.onClick}
       disabled={props.disabled}
-      title={props.title}
+      title={props.title ?? props.label}
+      aria-label={props.label}
     >
       {props.label}
     </button>
@@ -320,6 +321,11 @@ export const AGENT_CSS = `
 .wx-agent-backup-check{display:inline-flex;align-items:center;gap:6px;color:var(--wx-label-secondary);
   font-size:12px;line-height:18px;white-space:nowrap}
 .wx-agent-backup-check input{accent-color:var(--wx-state-business-primary)}
+.wx-agent-workflow-editor{width:100%;min-height:320px;padding:12px;border:1px solid var(--wx-border-l2);
+  border-radius:12px;background:var(--wx-bg-layer-1);color:var(--wx-label-primary);
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:18px;
+  resize:vertical;tab-size:2}
+.wx-agent-workflow-editor:focus{outline:none;border-color:var(--wx-state-business-primary)}
 @media (max-width:900px){.wx-agent-rule-form{grid-template-columns:1fr 1fr}}
 .wx-agent-chip{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;
   background:var(--wx-bg-layer-1);color:var(--wx-label-tertiary);font-size:11px;line-height:20px;white-space:nowrap}

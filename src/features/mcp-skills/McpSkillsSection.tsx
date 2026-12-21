@@ -361,13 +361,30 @@ export function McpSkillsSection(props: McpSkillsSectionProps): React.ReactNode 
         const config = (typeof rawConfig === 'object' && rawConfig !== null ? rawConfig : {}) as Record<string, unknown>
         const command = typeof config.command === 'string' ? config.command.trim() : ''
         const url = typeof config.url === 'string' ? config.url.trim() : ''
-        const input: McpCreateInput = { name }
+        const declaredType = typeof config.type === 'string' ? config.type.toLowerCase() : ''
+        const preferHttp = declaredType === 'http' || declaredType === 'streamable-http' || declaredType === 'sse'
+        const input: McpCreateInput = { name, ...(config.disabled === true ? { enabled: false } : {}) }
         const rawAllowed = config.allowedTools ?? config.allowed_tools
         if (Array.isArray(rawAllowed)) {
           const allowed = rawAllowed.map(String).map((item) => item.trim()).filter(Boolean)
           if (allowed.length > 0) input.allowedTools = allowed
         }
-        if (command.length > 0) {
+        if (preferHttp && url.length > 0) {
+          input.transport = 'http'
+          input.url = url
+          if (typeof config.headers === 'object' && config.headers !== null && !Array.isArray(config.headers)) {
+            input.headers = Object.fromEntries(
+              Object.entries(config.headers as Record<string, unknown>)
+                .filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+            )
+          }
+          if (typeof config.env === 'object' && config.env !== null && !Array.isArray(config.env)) {
+            input.env = Object.fromEntries(
+              Object.entries(config.env as Record<string, unknown>)
+                .filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+            )
+          }
+        } else if (command.length > 0) {
           input.transport = 'stdio'
           input.command = command
           if (Array.isArray(config.args)) input.args = config.args.map(String)

@@ -20,6 +20,9 @@ import { PermissionsTab } from './tabs/PermissionsTab'
 import { ApprovalsTab } from './tabs/ApprovalsTab'
 import { AuditTab } from './tabs/AuditTab'
 import { BackupTab } from './tabs/BackupTab'
+import { WorkflowTab } from './tabs/WorkflowTab'
+import { UsageTab } from './tabs/UsageTab'
+import { TraceTab } from './tabs/TraceTab'
 import { GoalTab } from './tabs/GoalTab'
 import { SubagentsTab } from './tabs/SubagentsTab'
 import { MemoryTab } from './tabs/MemoryTab'
@@ -48,13 +51,16 @@ export interface AgentSectionInjected {
 
 export interface AgentSectionProps extends Partial<AgentSectionInjected> {}
 
-type TabId = 'plans' | 'tasks' | 'goals' | 'subagents' | 'tools' | 'permissions' | 'approvals' | 'audit' | 'backup' | 'memory'
+type TabId = 'plans' | 'tasks' | 'goals' | 'subagents' | 'tools' | 'permissions' | 'approvals' | 'audit' | 'backup' | 'workflow' | 'usage' | 'trace' | 'memory'
 
 const TABS: Array<{ id: TabId; key: AgentKey }> = [
   { id: 'plans', key: 'tabPlans' },
   { id: 'tasks', key: 'tabTasks' },
   { id: 'goals', key: 'tabGoals' },
   { id: 'subagents', key: 'tabSubagents' },
+  { id: 'workflow', key: 'tabWorkflow' },
+  { id: 'usage', key: 'tabUsage' },
+  { id: 'trace', key: 'tabTrace' },
   { id: 'tools', key: 'tabTools' },
   { id: 'permissions', key: 'tabPermissions' },
   { id: 'approvals', key: 'tabApprovals' },
@@ -88,11 +94,13 @@ export function AgentSection(props: AgentSectionProps): React.ReactNode {
         </div>
       </div>
 
-      <div className="wx-agent-tabs">
+      <div className="wx-agent-tabs" role="tablist" aria-label="智能体管理">
         {TABS.map((item) => (
           <button
             key={item.id}
             type="button"
+            role="tab"
+            aria-selected={tab === item.id}
             className="wx-agent-tab"
             data-active={tab === item.id}
             onClick={() => setTab(item.id)}
@@ -109,11 +117,17 @@ export function AgentSection(props: AgentSectionProps): React.ReactNode {
       ) : tab === 'plans' ? (
         <PlansTab host={host} t={t} sessionId={sessionId} projectionFace={projectionFace} />
       ) : tab === 'tasks' ? (
-        <TasksTab host={host} t={t} sessionId={sessionId} projectionFace={projectionFace} />
+        <TasksTab host={host} t={t} sessionId={sessionId} workspaceId={workspaceId} projectionFace={projectionFace} />
       ) : tab === 'goals' ? (
         <GoalTab host={host} t={t} sessionId={sessionId} projectionFace={projectionFace} />
       ) : tab === 'subagents' ? (
         <SubagentsTab host={host} t={t} sessionId={sessionId} />
+      ) : tab === 'workflow' ? (
+        <WorkflowTab host={host} t={t} />
+      ) : tab === 'usage' ? (
+        <UsageTab host={host} t={t} />
+      ) : tab === 'trace' ? (
+        <TraceTab host={host} t={t} sessionId={sessionId} />
       ) : tab === 'tools' ? (
         <ToolsTab host={host} t={t} />
       ) : tab === 'permissions' ? (

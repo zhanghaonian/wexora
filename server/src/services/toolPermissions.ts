@@ -52,6 +52,34 @@ export const TOOL_PERMISSIONS: Readonly<Record<string, ToolPermission>> = {
   json_output: { category: 'meta', approval: 'never', reason: '结构化 JSON 输出（可带 schema 校验）' },
   todo_write: { category: 'meta', approval: 'never', reason: '维护任务清单（会话内，不改工作区）' },
   ask_user_question: { category: 'meta', approval: 'never', reason: '向用户提问以确认 / 补充信息' },
+  plan_mode: { category: 'meta', approval: 'never', reason: '切换计划模式 / 提交计划提案' },
+  goal: { category: 'meta', approval: 'never', reason: '更新会话目标状态' },
+  json_mode: { category: 'meta', approval: 'never', reason: '切换 JSON 输出模式' },
+  skill_capture: { category: 'meta', approval: 'never', reason: '把成功做法沉淀为技能' },
+  document_ingest: { category: 'read', approval: 'never', reason: '读取文档并写入知识库' },
+  office_write: { category: 'write', approval: 'always', reason: '生成 DOCX / CSV 等办公文件' },
+  chart_svg: { category: 'write', approval: 'always', reason: '生成 SVG 图表' },
+  notebook_exec: { category: 'exec', approval: 'always', reason: '在临时目录执行 Python / Node 代码' },
+  ocr: { category: 'read', approval: 'never', reason: 'OCR 识别图片文字' },
+  calendar_add: { category: 'write', approval: 'always', reason: '写入日历事件' },
+  email_draft: { category: 'write', approval: 'always', reason: '生成邮件草稿' },
+  image_svg: { category: 'write', approval: 'always', reason: '生成 SVG 图片' },
+  clipboard_read: { category: 'read', approval: 'never', reason: '读取剪贴板文本' },
+  clipboard_write: { category: 'write', approval: 'always', reason: '写入剪贴板文本' },
+  screenshot: { category: 'read', approval: 'always', reason: '截取屏幕图像' },
+  browser_open: { category: 'network', approval: 'always', reason: '用系统浏览器打开网页' },
+  im_send: { category: 'network', approval: 'always', reason: '向 IM webhook 发送消息' },
+  mouse_click: { category: 'exec', approval: 'always', reason: '控制鼠标点击' },
+  type_text: { category: 'exec', approval: 'always', reason: '模拟键盘输入' },
+  key_press: { category: 'exec', approval: 'always', reason: '模拟按键' },
+  sheet_calc: { category: 'write', approval: 'always', reason: '求值表格公式并写回 CSV' },
+  tts: { category: 'exec', approval: 'always', reason: '语音朗读文本' },
+  browser_cdp: { category: 'exec', approval: 'always', reason: '驱动浏览器（CDP）' },
+  window_list: { category: 'read', approval: 'never', reason: '列出系统窗口' },
+  window_click: { category: 'exec', approval: 'always', reason: '点击系统窗口' },
+  screen_record: { category: 'read', approval: 'always', reason: '录制屏幕帧' },
+  image_generate: { category: 'network', approval: 'always', reason: '调用文生图 API' },
+  ssh_tunnel: { category: 'network', approval: 'always', reason: '建立 SSH 端口转发' },
   write_file: { category: 'write', approval: 'always', reason: '写入工作区文件（会覆盖已有内容）' },
   edit_file: { category: 'write', approval: 'always', reason: '编辑工作区文件' },
   run_command: { category: 'exec', approval: 'always', reason: '在工作区内执行 shell 命令' },
@@ -314,11 +342,96 @@ export function clearApprovals(): void {
   GRANTED.clear()
 }
 
+/**
+ * 计划模式：开启后禁止 write / exec 类工具，直到计划被批准。
+ * 状态按会话存放；`plan_mode` 工具与 PlanService 共同维护。
+ */
+const PLAN_MODE = new Map<string, boolean>()
+
+export function setPlanMode(sessionId: string, active: boolean): void {
+  if (sessionId.trim().length === 0) return
+  if (active) PLAN_MODE.set(sessionId, true)
+  else PLAN_MODE.delete(sessionId)
+}
+
+export function isPlanMode(sessionId: string | undefined): boolean {
+  if (sessionId === undefined) return false
+  return PLAN_MODE.get(sessionId) === true
+}
+
+/** 当前工具调用所属的会话（`runWithAccessModeSession` 设置的 ALS）。 */
+export function currentToolSession(): string | undefined {
+  return ACCESS_MODE_SESSION.getStore()
+}
+
+/** 子智能体嵌套深度：防止 task 工具无限递归。 */
+const AGENT_DEPTH = new Map<string, number>()
+
+export function setAgentDepth(sessionId: string, depth: number): void {
+  if (sessionId.trim().length === 0) return
+  AGENT_DEPTH.set(sessionId, Math.max(0, depth))
+}
+
+export function getAgentDepth(sessionId: string | undefined): number {
+  if (sessionId === undefined) return 0
+  return AGENT_DEPTH.get(sessionId) ?? 0
+}
+
+/** JSON 输出模式：开启后 OpenAI 兼容协议会带 response_format=json_object。 */
+const JSON_MODE = new Map<string, boolean>()
+
+export function setJsonMode(sessionId: string, active: boolean): void {
+  if (sessionId.trim().length === 0) return
+  if (active) JSON_MODE.set(sessionId, true)
+  else JSON_MODE.delete(sessionId)
+}
+
+export function isJsonMode(sessionId: string | undefined): boolean {
+  if (sessionId === undefined) return false
+  return JSON_MODE.get(sessionId) === true
+}
+
 export interface ToolGate {
   ok: boolean
   code?: string
   message?: string
   details?: Record<string, unknown>
+}
+
+/** 命令风险分级（P3-08）。 */
+export type CommandRisk = 'low' | 'medium' | 'high'
+
+const HIGH_RISK: ReadonlyArray<{ re: RegExp; reason: string }> = [
+  { re: /\brm\s+-rf\s+\/(?:\s|$)/i, reason: '递归删除根目录' },
+  { re: /\b(format|mkfs|fdisk|parted)\b/i, reason: '格式化 / 分区' },
+  { re: /\bdd\s+if=/i, reason: '直接写块设备' },
+  { re: /\b(shutdown|reboot|halt|poweroff)\b/i, reason: '关机 / 重启' },
+  { re: /\bchmod\s+777\s+\//i, reason: '放开根目录权限' },
+  { re: /\b(?:curl|wget)\b[^\n]*\|\s*(?:sh|bash|zsh)\b/i, reason: '远程脚本直接执行' },
+  { re: /\bInvoke-Expression\b/i, reason: '执行任意 PowerShell 字符串' },
+  { re: /\bRemove-Item\b[^\n]*-Recurse/i, reason: '递归删除' },
+  { re: /\b(?:del|rd)\s+\/s\b/i, reason: '递归删除' },
+]
+
+const MEDIUM_RISK: ReadonlyArray<{ re: RegExp; reason: string }> = [
+  { re: /\b(?:npm|pnpm|yarn)\s+(?:install|add|remove|uninstall)\b/i, reason: '安装 / 卸载依赖' },
+  { re: /\bpip\d?\s+install\b/i, reason: '安装 Python 依赖' },
+  { re: /\bgit\s+push\b/i, reason: '推送到远端' },
+  { re: /\bdocker\b/i, reason: '操作容器' },
+  { re: /\b(?:scp|ssh|rsync)\b/i, reason: '远程传输 / 登录' },
+  { re: /\breg\s+(?:add|delete)\b/i, reason: '修改注册表' },
+]
+
+/** 按命令文本分级；低风险返回 low。 */
+export function classifyCommand(command: string): { risk: CommandRisk; reason: string } {
+  const text = String(command ?? '')
+  for (const rule of HIGH_RISK) {
+    if (rule.re.test(text)) return { risk: 'high', reason: rule.reason }
+  }
+  for (const rule of MEDIUM_RISK) {
+    if (rule.re.test(text)) return { risk: 'medium', reason: rule.reason }
+  }
+  return { risk: 'low', reason: '' }
 }
 
 /**
@@ -336,9 +449,14 @@ export function checkExecutionGate(
   const effectiveSessionId = sessionId ?? ACCESS_MODE_SESSION.getStore()
   const accessMode = effectiveSessionId === undefined ? undefined : getSessionAccessMode(effectiveSessionId)
   const rule = evaluatePermissionRules(name, args)
+  const commandRisk =
+    name === 'run_command' || name === 'job_start'
+      ? classifyCommand(typeof args?.command === 'string' ? args.command : '')
+      : undefined
 
   // 完全权限：跳过审批 / 白名单，但用户显式写的 deny 规则仍然生效
   // （「完全权限」不该覆盖「我明确禁止 rm -rf /」这种规则）。
+  // 高风险命令即使完全权限也要求确认，除非规则显式 allow。
   if (accessMode === 'danger-full-access') {
     if (rule?.effect === 'deny') {
       return {
@@ -346,6 +464,14 @@ export function checkExecutionGate(
         code: 'TOOL_DENIED',
         message: `规则拒绝执行工具「${name}」：${rule.rule.reason ?? rule.rule.pattern}`,
         details: { tool: name, ruleId: rule.rule.id, effect: 'deny' },
+      }
+    }
+    if (commandRisk?.risk === 'high' && rule?.effect !== 'allow') {
+      return {
+        ok: false,
+        code: 'TOOL_COMMAND_RISK',
+        message: `高风险命令需要确认：${commandRisk.reason}`,
+        details: { tool: name, risk: commandRisk.risk, reason: commandRisk.reason },
       }
     }
     return { ok: true }
@@ -378,6 +504,19 @@ export function checkExecutionGate(
     return { ok: true }
   }
 
+  // 计划模式：只允许读 / 搜索 / 提问；写与执行必须等计划批准。
+  if (isPlanMode(effectiveSessionId)) {
+    const category = permissionOf(name)?.category
+    if (category === 'write' || category === 'exec') {
+      return {
+        ok: false,
+        code: 'TOOL_PLAN_MODE',
+        message: `当前会话处于计划模式，工具「${name}」需要等计划批准后才能执行`,
+        details: { tool: name, category, planMode: true },
+      }
+    }
+  }
+
   // 工作区内修改（默认）：白名单 / 拒绝 / 规则 / 审批四级。
   if (!isToolAllowed(name)) {
     return { ok: false, code: 'TOOL_DENIED', message: `工具未被允许执行：${name}`, details: { tool: name } }
@@ -392,6 +531,14 @@ export function checkExecutionGate(
   }
   if (rule?.effect === 'allow') {
     return { ok: true }
+  }
+  if (commandRisk !== undefined && commandRisk.risk !== 'low') {
+    return {
+      ok: false,
+      code: 'TOOL_APPROVAL_REQUIRED',
+      message: `命令风险等级 ${commandRisk.risk}：${commandRisk.reason || '需要人工确认'}`,
+      details: { tool: name, risk: commandRisk.risk, reason: commandRisk.reason },
+    }
   }
   if (rule?.effect === 'ask') {
     return {
@@ -633,6 +780,76 @@ export function setToolPermission(name: string, mode: ToolPermissionMode): ToolP
 /** 恢复内置默认（`toolPermission.reset`）。 */
 export function resetToolPermission(name: string): ToolPermissionView {
   return setToolPermission(name, 'default')
+}
+
+/** 权限模板（P3-15）。 */
+export type PermissionTemplate = 'dev' | 'office' | 'readonly' | 'audit'
+
+const TEMPLATES: Readonly<Record<PermissionTemplate, Readonly<Record<string, ToolPermissionMode>>>> = {
+  dev: {
+    read_file: 'allow',
+    list_dir: 'allow',
+    glob: 'allow',
+    search_text: 'allow',
+    write_file: 'ask',
+    edit_file: 'ask',
+    run_command: 'ask',
+    web_fetch: 'ask',
+    web_search: 'ask',
+    job_start: 'ask',
+  },
+  office: {
+    read_file: 'allow',
+    list_dir: 'allow',
+    glob: 'allow',
+    search_text: 'allow',
+    write_file: 'ask',
+    edit_file: 'ask',
+    run_command: 'deny',
+    web_fetch: 'ask',
+    web_search: 'ask',
+    job_start: 'deny',
+  },
+  readonly: {
+    read_file: 'allow',
+    list_dir: 'allow',
+    glob: 'allow',
+    search_text: 'allow',
+    write_file: 'deny',
+    edit_file: 'deny',
+    run_command: 'deny',
+    web_fetch: 'deny',
+    web_search: 'deny',
+    job_start: 'deny',
+  },
+  audit: {
+    read_file: 'allow',
+    list_dir: 'allow',
+    glob: 'allow',
+    search_text: 'allow',
+    write_file: 'ask',
+    edit_file: 'ask',
+    run_command: 'ask',
+    web_fetch: 'ask',
+    web_search: 'ask',
+    job_start: 'ask',
+  },
+}
+
+/** 应用权限模板；返回模板名与应用的工具数。 */
+export function applyPermissionTemplate(template: PermissionTemplate): { template: PermissionTemplate; applied: number } {
+  const table = TEMPLATES[template]
+  if (table === undefined) throw new Error(`unknown permission template: ${template}`)
+  let applied = 0
+  for (const [name, mode] of Object.entries(table)) {
+    setToolPermission(name, mode)
+    applied += 1
+  }
+  return { template, applied }
+}
+
+export function listPermissionTemplates(): PermissionTemplate[] {
+  return Object.keys(TEMPLATES) as PermissionTemplate[]
 }
 
 /** 序列化持久化体（停用名单 + 审批覆盖）。 */

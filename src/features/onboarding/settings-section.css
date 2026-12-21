@@ -1,0 +1,171 @@
+/**
+ * 设置面板里的「问境引导」分区。
+ *
+ * 与首次引导弹框共用 `wexora-onboarding` 设置命名空间；这里走设置面板自己的
+ * 主题 token（亮 / 暗 / 跟随系统），不复制弹框的固定深色。
+ */
+
+.wx-onb-set {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  color: var(--wx-label-primary);
+  font-family: var(--wx-font-sans);
+}
+
+.wx-onb-set-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 24px;
+  color: var(--wx-label-primary);
+}
+
+.wx-onb-set-desc {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--wx-label-secondary);
+}
+
+.wx-onb-set-row {
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid var(--wx-border-l1);
+}
+
+.wx-onb-set-label {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  color: var(--wx-label-primary);
+}
+
+.wx-onb-set-hint {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--wx-label-tertiary);
+}
+
+.wx-onb-set-control {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.wx-onb-set-input,
+.wx-onb-set-select {
+  height: 34px;
+  min-width: 0;
+  padding: 0 10px;
+  border: 1px solid var(--wx-border-l2);
+  border-radius: 8px;
+  background: var(--wx-bg-layer-2);
+  color: var(--wx-label-primary);
+  font-family: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+.wx-onb-set-input {
+  flex: 1 1 220px;
+}
+
+.wx-onb-set-select {
+  flex: 0 1 260px;
+  cursor: pointer;
+}
+
+.wx-onb-set-input:focus,
+.wx-onb-set-select:focus {
+  border-color: var(--wx-button-info-fill);
+  box-shadow: 0 0 0 3px rgba(65, 118, 230, 0.14);
+}
+
+.wx-onb-set-btn {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--wx-border-l2);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--wx-label-primary);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.wx-onb-set-btn:hover:not(:disabled) {
+  background: var(--wx-interactive-bg-hover);
+}
+
+.wx-onb-set-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.wx-onb-set-btn-primary {
+  border-color: transparent;
+  background: var(--wx-button-primary-fill);
+  color: var(--wx-label-primary-foreground);
+}
+
+.wx-onb-set-btn-primary:hover:not(:disabled) {
+  background: var(--wx-button-primary-fill);
+  opacity: 0.88;
+}
+
+.wx-onb-set-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--wx-label-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.wx-onb-set-toggle input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--wx-button-info-fill);
+  cursor: pointer;
+}
+
+.wx-onb-set-status {
+  margin-top: 10px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.wx-onb-set-status[data-tone="error"] {
+  color: var(--wx-error-secondary);
+}
+
+.wx-onb-set-status[data-tone="ok"] {
+  color: var(--wx-success);
+}
+
+.wx-onb-set-status[data-tone="muted"] {
+  color: var(--wx-label-tertiary);
+}
+
+.wx-onb-set-footer {
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--wx-border-l1);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.wx-onb-set-footer-note {
+  font-size: 12px;
+  color: var(--wx-label-tertiary);
+}

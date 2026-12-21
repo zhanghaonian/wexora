@@ -44,6 +44,10 @@ export interface ServerOptions {
   responses?: {
     respond: (message: ClientResponse) => { accepted: boolean; reason?: 'not-pending' | 'bad-response' }
   }
+  /** 事件触发器 webhook（P5-09）：POST /api/trigger/<id>。 */
+  triggers?: { fire(id: string, inputs: Record<string, unknown>): Promise<unknown> }
+  /** 会话分享（P8-04）：GET /api/share/<token>。 */
+  shares?: { get(token: string): { title: string; markdown: string } | undefined }
 }
 
 /** 把可读流读成字符串。 */
@@ -244,6 +248,42 @@ export function createServer(options: ServerOptions): http.Server {
         return
       }
       openSse(res, stream, Math.max(0, Math.floor(since)))
+      return
+    }
+
+    // 事件触发器 webhook（P5-09）：POST /api/trigger/<id>。
+    if (pathname.startsWith('/api/trigger/') && req.method === 'POST') {
+      const id = decodeURIComponent(pathname.slice('/api/trigger/'.length))
+      if (id.length === 0) {
+        sendJson(res, 400, { error: 'bad-request', message: 'trigger id is required' })
+        return
+      }
+      let inputs: Record<string, unknown> = {}
+      try {
+        const body = JSON.parse(await readBody(req)) as unknown
+        if (body !== null && typeof body === 'object' && !Array.isArray(body)) inputs = body as Record<string, unknown>
+      } catch {
+        /* 空 body / 非 JSON：按空参数 */
+      }
+      try {
+        await options.triggers?.fire(id, inputs)
+        sendJson(res, 200, { fired: true, id })
+      } catch (error) {
+        sendJson(res, 404, { error: 'trigger-not-found', message: error instanceof Error ? error.message : String(error) })
+      }
+      return
+    }
+
+    // 会话分享（P8-04）：GET /api/share/<token> 返回只读 Markdown。
+    if (pathname.startsWith('/api/share/') && req.method === 'GET') {
+      const token = decodeURIComponent(pathname.slice('/api/share/'.length))
+      const share = token.length === 0 ? undefined : options.shares?.get(token)
+      if (share === undefined) {
+        sendJson(res, 404, { error: 'not-found', message: 'share not found or expired' })
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(`# ${share.title}\n\n${share.markdown}`)
       return
     }
 

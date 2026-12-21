@@ -34,6 +34,10 @@ export interface SkillRecord {
   note: string
   category: string
   tags: string[]
+  /** 版本 / 依赖 / 权限声明（P6-10 / P6-15）。 */
+  version: string
+  dependencies: string[]
+  permissions: string[]
   hit_count: number
   /** 最近一次命中的时刻（秒）；0 = 从未命中。 */
   last_used_at: number
@@ -309,6 +313,9 @@ export class SkillService {
         note: parsed.note,
         category: parsed.category,
         tags: parsed.tags,
+        version: parsed.version,
+        dependencies: parsed.dependencies,
+        permissions: parsed.permissions,
         hit_count: 0,
         last_used_at: 0,
         source: 'local',
@@ -441,24 +448,82 @@ export class SkillService {
   buildPrompt(text: string, workspace?: string): string {
     const hits = this.resolveFor(text, workspace).slice(0, MAX_PROMPT_SKILLS)
     if (hits.length === 0) return ''
+    // 渐进式披露（P6-09）：系统提示只放摘要，正文由模型按需调用 `skill` 工具加载。
     const blocks = hits.map((skill) => {
       const head = [`名称：${skill.name}`]
       if (skill.description.length > 0) head.push(`说明：${skill.description}`)
       if (skill.triggers.length > 0) head.push(`触发词：${skill.triggers.join(' / ')}`)
       if (skill.allowed_tools.length > 0) head.push(`可用工具：${skill.allowed_tools.join(', ')}`)
-      const body = skill.instruction.length > MAX_INSTRUCTION_CHARS
-        ? `${skill.instruction.slice(0, MAX_INSTRUCTION_CHARS)}\n（正文过长，已截断）`
-        : skill.instruction
-      return [`## 技能：${skill.name}`, head.join('\n'), '', body].join('\n')
+      if (skill.version.length > 0) head.push(`版本：${skill.version}`)
+      if (skill.dependencies.length > 0) head.push(`依赖：${skill.dependencies.join(', ')}`)
+      return [`## 技能：${skill.name}`, head.join('\n')].join('\n')
     })
     const suffix = this.resolveFor(text, workspace).length > MAX_PROMPT_SKILLS
       ? `\n\n（另有技能未展开，需要时用 skill 工具按名加载）`
       : ''
-    return ['# 可用技能（命中本轮输入）', '', ...blocks].join('\n\n') + suffix
+    return [
+      '# 可用技能（命中本轮输入）',
+      '下面只列摘要；需要完整步骤时调用 skill 工具按名加载正文。',
+      '',
+      ...blocks,
+    ].join('\n\n') + suffix
+  }
+
+  /** 技能热更新（P6-14）：监听全局技能目录，变化时清缓存。 */
+  private watcher: fs.FSWatcher | undefined
+
+  startWatcher(): void {
+    if (this.watcher !== undefined) return
+    const dir = skillsDirectory()
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+      this.watcher = fs.watch(dir, { persistent: false, recursive: true }, () => {
+        this.dirCache.clear()
+        this.scanErrors = []
+      })
+      this.watcher.on('error', () => {
+        this.watcher?.close()
+        this.watcher = undefined
+      })
+    } catch (error) {
+      console.warn('[wexora-server] 技能目录监听失败：', error)
+    }
+  }
+
+  stopWatcher(): void {
+    this.watcher?.close()
+    this.watcher = undefined
+  }
+
+  /** 技能使用统计（P6-13）。 */
+  stats(): {
+    total: number
+    bySource: Record<string, number>
+    totalHits: number
+    avgHits: number
+    top: Array<{ name: string; hit_count: number; last_used_at: number }>
+  } {
+    const all = this.list()
+    const bySource: Record<string, number> = {}
+    let totalHits = 0
+    for (const skill of all) {
+      bySource[skill.source] = (bySource[skill.source] ?? 0) + 1
+      totalHits += skill.hit_count
+    }
+    return {
+      total: all.length,
+      bySource,
+      totalHits,
+      avgHits: all.length === 0 ? 0 : Math.round((totalHits / all.length) * 100) / 100,
+      top: [...all]
+        .sort((a, b) => b.hit_count - a.hit_count || b.last_used_at - a.last_used_at)
+        .slice(0, 10)
+        .map((skill) => ({ name: skill.name, hit_count: skill.hit_count, last_used_at: skill.last_used_at })),
+    }
   }
 
   // ------------------------------------------------------------------ 增删改
-  create(input: { name: string; description?: string; triggers?: string[]; instruction?: string; allowed_tools?: string[]; category?: string; tags?: string[]; note?: string; priority?: number }): SkillRecord {
+  create(input: { name: string; description?: string; triggers?: string[]; instruction?: string; allowed_tools?: string[]; category?: string; tags?: string[]; note?: string; priority?: number; version?: string; dependencies?: string[]; permissions?: string[] }): SkillRecord {
     const name = input.name.trim()
     if (name.length === 0) throw new Error('技能名称不能为空')
     // 全来源查重：工作区 / 全局目录里已有同名技能时再建一个，list() 的
@@ -477,6 +542,9 @@ export class SkillService {
       note: input.note ?? '',
       category: input.category ?? '',
       tags: dedupe(input.tags ?? []),
+      version: input.version ?? '',
+      dependencies: dedupe(input.dependencies ?? []),
+      permissions: dedupe(input.permissions ?? []),
       hit_count: 0,
       last_used_at: 0,
       source: 'user',
@@ -533,6 +601,9 @@ function migrateRecord(record: SkillRecord): SkillRecord {
     triggers: Array.isArray(record.triggers) ? record.triggers : [],
     allowed_tools: Array.isArray(record.allowed_tools) ? record.allowed_tools : [],
     tags: Array.isArray(record.tags) ? record.tags : [],
+    version: typeof record.version === 'string' ? record.version : '',
+    dependencies: Array.isArray(record.dependencies) ? record.dependencies : [],
+    permissions: Array.isArray(record.permissions) ? record.permissions : [],
     hit_count: Number.isFinite(record.hit_count) ? record.hit_count : 0,
     last_used_at: Number.isFinite(record.last_used_at) ? record.last_used_at : 0,
     ...(record.enabled === undefined ? { enabled: true } : {}),
@@ -567,6 +638,9 @@ export interface ParsedSkill {
   priority: number
   note: string
   enabled: boolean
+  version: string
+  dependencies: string[]
+  permissions: string[]
 }
 
 export class SkillParseError extends Error {}
@@ -574,6 +648,9 @@ export class SkillParseError extends Error {}
 const TRIGGER_KEYS = ['triggers', 'trigger']
 const ALLOWED_TOOL_KEYS = ['allowed-tools', 'allowed_tools', 'allowed tools']
 const TAG_KEYS = ['tags', 'tag', 'labels']
+const VERSION_KEYS = ['version']
+const DEPENDENCY_KEYS = ['dependencies', 'requires', 'depends']
+const PERMISSION_KEYS = ['permissions', 'permission']
 
 /**
  * 解析 SKILL.md（frontmatter + 正文）。
@@ -597,6 +674,9 @@ export function parseSkillMarkdown(text: string): ParsedSkill {
       priority: 0,
       note: '',
       enabled: true,
+      version: '',
+      dependencies: [],
+      permissions: [],
     }
   }
   let end = -1
@@ -645,6 +725,9 @@ export function parseSkillMarkdown(text: string): ParsedSkill {
     priority: asInt(meta.priority),
     note: asScalar(meta.note),
     enabled: asBool(meta.enabled, true),
+    version: VERSION_KEYS.map((key) => asScalar(meta[key])).find((value) => value.length > 0) ?? '',
+    dependencies: dedupe(flatMap(DEPENDENCY_KEYS.map((key) => asList(meta[key])))),
+    permissions: dedupe(flatMap(PERMISSION_KEYS.map((key) => asList(meta[key])))),
   }
 }
 
@@ -662,6 +745,9 @@ function toRecord(parsed: ParsedSkill, slug: string, skillFile: string, stat: fs
     note: parsed.note,
     category: parsed.category,
     tags: parsed.tags,
+    version: parsed.version,
+    dependencies: parsed.dependencies,
+    permissions: parsed.permissions,
     hit_count: 0,
     last_used_at: 0,
     source: 'local',

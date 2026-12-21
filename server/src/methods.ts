@@ -29,6 +29,19 @@ import { RpcFailure } from './rpc/protocol.js'
 import { questionService } from './services/questions.js'
 import { auditLog } from './services/audit.js'
 import { BackupService } from './services/backup.js'
+import type { SchedulerService } from './services/scheduler.js'
+import type { TriggerService, TriggerType } from './services/triggers.js'
+import { findWorkflowTemplate, listWorkflowTemplates } from './services/workflowTemplates.js'
+import { findSkillMarketEntry, listSkillMarket } from './services/skillMarket.js'
+import { unifiedDiff } from './utils/diff.js'
+import { listUsage, usageSummary } from './services/usage.js'
+import { metricsSnapshot } from './services/metrics.js'
+import { listEvalCases, runEval, saveEvalCases } from './services/eval.js'
+import { feedbackStats, listFeedback, recordFeedback } from './services/feedback.js'
+import { runModelCompare } from './services/modelCompare.js'
+import { exportCrashes, listCrashes } from './services/crash.js'
+import { listTelemetry, recordTelemetry, setTelemetryEnabled, telemetryEnabled } from './services/telemetry.js'
+import { chat } from './llm/executor.js'
 import {
   DEFAULT_SESSION_ACCESS_MODE,
   getSessionAccessMode,
@@ -49,6 +62,25 @@ function backupService(): BackupService {
   return backupServiceInstance
 }
 
+/** 评估 / 模型对比用的单次 LLM 调用。 */
+async function runModel(
+  llm: LlmService,
+  provider: string,
+  model: string,
+  prompt: string,
+): Promise<{ text: string; tokens?: number }> {
+  const route = llm.resolveRoute(provider)
+  const reply = await chat({
+    provider,
+    model,
+    messages: [{ role: 'user', content: prompt }],
+    route: { api: route.api, baseURL: route.baseURL, apiKey: route.apiKey },
+  })
+  const usage = reply.usage as Record<string, unknown> | undefined
+  const tokens = typeof usage?.completion_tokens === 'number' ? usage.completion_tokens : undefined
+  return { text: reply.text, ...(tokens === undefined ? {} : { tokens }) }
+}
+
 /**
  * 新域服务（并行委派产出）。全部可选：未装载时对应 RPC 退回 `unavailable`。
  *
@@ -60,6 +92,12 @@ export interface AgentDomainServices {
   plans?: unknown
   tasks?: unknown
   memory?: unknown
+  /** 共享的 SubagentService（task 工具与 subagent RPC 用同一份）。 */
+  subagents?: unknown
+  /** 定时调度（P5-08）。 */
+  scheduler?: unknown
+  /** 事件触发（P5-09）。 */
+  triggers?: unknown
   /** 工具注册中心（`tools` / `toolPermission` 两个 RPC 域的读 / 写面）。 */
   tools?: unknown
 }
@@ -119,6 +157,8 @@ export async function registerAllMethods(deps: {
     plans,
     tasks,
     memory,
+    scheduler,
+    triggers,
   } = deps
 
   registerMethods({
@@ -144,6 +184,60 @@ export async function registerAllMethods(deps: {
       return { entries: auditLog.list(limit, type) }
     },
     'audit.export': async () => ({ text: auditLog.export() }),
+    'audit.summary': async () => auditLog.summary(),
+
+    // ---------------------------------------------------------- 可观测性 / 评估
+    'usage.list': async (payload) => listUsage({
+      ...(typeof payload?.sessionId === 'string' ? { sessionId: payload.sessionId } : {}),
+      ...(typeof payload?.limit === 'number' ? { limit: payload.limit } : {}),
+    }),
+    'usage.summary': async () => usageSummary(),
+    'metrics.snapshot': async () => metricsSnapshot(),
+    'eval.list': async () => listEvalCases(),
+    'eval.save': async (payload) => saveEvalCases(Array.isArray(payload?.cases) ? payload.cases : []),
+    'eval.run': async (payload) => {
+      const provider = typeof payload?.provider === 'string' ? payload.provider : 'deepseek'
+      const model = typeof payload?.model === 'string' ? payload.model : 'deepseek-chat'
+      return runEval((prompt) => runModel(llm, provider, model, prompt), {
+        ...(typeof payload?.limit === 'number' ? { limit: payload.limit } : {}),
+      })
+    },
+    'feedback.list': async (payload) => listFeedback(typeof payload?.limit === 'number' ? payload.limit : 200),
+    'feedback.record': async (payload) => recordFeedback({
+      sessionId: String(payload?.sessionId ?? ''),
+      value: payload?.value === 'up' ? 'up' : 'down',
+      ...(typeof payload?.comment === 'string' ? { comment: payload.comment } : {}),
+    }),
+    'feedback.stats': async () => feedbackStats(),
+    'modelCompare.run': async (payload) => {
+      const prompt = String(payload?.prompt ?? '')
+      const models = Array.isArray(payload?.models) ? payload.models : []
+      return runModelCompare({
+        prompt,
+        models: models
+          .filter((item: unknown) => item !== null && typeof item === 'object')
+          .map((item: unknown) => {
+            const record = item as Record<string, unknown>
+            return { provider: String(record.provider ?? ''), model: String(record.model ?? '') }
+          }),
+        runner: (provider, model, text) => runModel(llm, provider, model, text),
+      })
+    },
+    'crash.list': async (payload) => listCrashes(typeof payload?.limit === 'number' ? payload.limit : 100),
+    'crash.export': async () => ({ text: exportCrashes() }),
+    'telemetry.get': async () => ({ enabled: telemetryEnabled() }),
+    'telemetry.set': async (payload) => setTelemetryEnabled(payload?.enabled === true),
+    'telemetry.list': async (payload) => listTelemetry(typeof payload?.limit === 'number' ? payload.limit : 200),
+    'telemetry.record': async (payload) => {
+      recordTelemetry(String(payload?.type ?? ''), payload?.props !== null && typeof payload?.props === 'object' ? payload.props as Record<string, unknown> : undefined)
+      return { recorded: true }
+    },
+    'host.updateInfo': async () => ({
+      version: HOST_VERSION,
+      channel: 'stable',
+      updateAvailable: null,
+      note: '更新通道与自动更新待接入；当前版本号来自 HOST_VERSION。',
+    }),
 
     // ---------------------------------------------------------- backup
     // 备份 / 恢复数据目录（配置、凭据、会话、技能、MCP、工作流、记忆…）。
@@ -200,6 +294,7 @@ export async function registerAllMethods(deps: {
     // ---------------------------------------------------------- llm
     'llm.providers': async () => ({ providers: llm.providers() }),
     'llm.models': async () => llm.models(),
+    'llm.health': async () => llm.health(),
     'llm.discoverModels': async (payload, signal) => {
       const request = {
         settingsNs: String(payload?.settingsNs ?? ''),
@@ -234,6 +329,21 @@ export async function registerAllMethods(deps: {
     // 会话工作区内的文件读取：相对路径按会话 cwd 解析，绝对路径原样使用。
     'workspaceFiles.stat': async (payload) => workspaceFileStat(fileCwd(sessions, payload?.sessionId), payload?.path),
     'workspaceFiles.list': async (payload) => workspaceFileList(fileCwd(sessions, payload?.sessionId), payload?.path),
+    'workspaceFiles.tree': async (payload) => workspaceFileTree(fileCwd(sessions, payload?.sessionId), payload?.path),
+    'workspaceFiles.diff': async (payload) => {
+      const cwd = fileCwd(sessions, payload?.sessionId)
+      const left = resolveSessionFile(cwd, payload?.path).absolute
+      const right = resolveSessionFile(cwd, payload?.otherPath).absolute
+      let before = ''
+      let after = ''
+      try {
+        if (fs.existsSync(left)) before = fs.readFileSync(left, 'utf8')
+        if (fs.existsSync(right)) after = fs.readFileSync(right, 'utf8')
+      } catch {
+        return { supported: false, reason: 'file read failed' }
+      }
+      return { supported: true, path: left, otherPath: right, ...unifiedDiff(before, after) }
+    },
     'workspaceFiles.read': async (payload) => workspaceFileRead(
       fileCwd(sessions, payload?.sessionId),
       payload?.path,
@@ -245,7 +355,37 @@ export async function registerAllMethods(deps: {
     // ---------------------------------------------------------- session
     'session.list': async (payload) => sessions.list(payload),
     'session.search': async (payload) => sessions.search(String(payload?.query ?? '')),
-    'session.create': async (payload) => sessions.create(payload ?? {}),
+    'session.create': async (payload) => {
+      const input = (payload ?? {}) as Record<string, unknown>
+      // 首次引导里选的默认工作区 / 角色：只在调用方没显式指定时生效。
+      const onboarding = settings.value<{
+        defaultWorkspaceId?: string
+        defaultAgentPreset?: string
+      }>('wexora-onboarding')
+      const workspaceId =
+        typeof input.workspaceId === 'string' && input.workspaceId.length > 0
+          ? input.workspaceId
+          : onboarding.defaultWorkspaceId
+      const agentPreset =
+        typeof input.agentPreset === 'string' && input.agentPreset.length > 0
+          ? input.agentPreset
+          : onboarding.defaultAgentPreset
+      const createPayload: {
+        workspaceId?: string
+        cwd?: string
+        sessionId?: string
+        agentPreset?: string
+      } = {}
+      if (typeof input.cwd === 'string') createPayload.cwd = input.cwd
+      if (typeof input.sessionId === 'string') createPayload.sessionId = input.sessionId
+      if (typeof workspaceId === 'string' && workspaceId.length > 0) {
+        createPayload.workspaceId = workspaceId
+      }
+      if (typeof agentPreset === 'string' && agentPreset.length > 0) {
+        createPayload.agentPreset = agentPreset
+      }
+      return sessions.create(createPayload)
+    },
     'session.history': async (payload) => sessions.history(String(payload?.sessionId ?? ''), {
       ...(typeof payload?.limit === 'number' ? { limit: payload.limit } : {}),
       ...(typeof payload?.sinceSeq === 'number' ? { sinceSeq: payload.sinceSeq } : {}),
@@ -264,6 +404,35 @@ export async function registerAllMethods(deps: {
       payload?.reasoningEffort === undefined ? undefined : String(payload.reasoningEffort),
     ),
     'session.rename': async (payload) => sessions.rename(String(payload?.sessionId ?? ''), String(payload?.title ?? '')),
+    'session.meta': async (payload) => sessions.meta(String(payload?.sessionId ?? '')),
+    'session.pin': async (payload) => sessions.pin(String(payload?.sessionId ?? ''), payload?.pinned === true),
+    'session.star': async (payload) => sessions.star(String(payload?.sessionId ?? ''), payload?.starred === true),
+    'session.tag': async (payload) =>
+      sessions.tag(
+        String(payload?.sessionId ?? ''),
+        Array.isArray(payload?.tags) ? payload.tags.map((tag: unknown) => String(tag)) : [],
+      ),
+    'session.export': async (payload) => {
+      const format = payload?.format === 'json' ? 'json' : 'markdown'
+      return sessions.export(String(payload?.sessionId ?? ''), format)
+    },
+    'session.import': async (payload) => sessions.importSessions(payload ?? {}),
+    'session.share': async (payload) =>
+      sessions.share(
+        String(payload?.sessionId ?? ''),
+        typeof payload?.ttlHours === 'number' ? payload.ttlHours : undefined,
+      ),
+    'session.unshare': async (payload) => sessions.unshare(String(payload?.sessionId ?? '')),
+    'session.shared': async (payload) => sessions.shared(String(payload?.token ?? '')),
+    'session.regenerate': async (payload) => sessions.regenerate(String(payload?.sessionId ?? '')),
+    'session.forkAt': async (payload) =>
+      sessions.forkAt(String(payload?.sessionId ?? ''), Number(payload?.seq ?? 0)),
+    'session.trace': async (payload) =>
+      sessions.trace(String(payload?.sessionId ?? ''), typeof payload?.limit === 'number' ? payload.limit : 500),
+    'session.editMessage': async (payload) =>
+      sessions.editMessage(String(payload?.sessionId ?? ''), String(payload?.content ?? '')),
+    'session.rollbackToMessage': async (payload) =>
+      sessions.rollbackToMessage(String(payload?.sessionId ?? ''), Number(payload?.seq ?? 0)),
     'session.fork': async (payload) => sessions.fork(String(payload?.sessionId ?? '')),
     // ---------------------------------------------------------- session 访问模式
     // composer 的三档访问模式（仅可查看 / 工作区内修改 / 完全权限）。
@@ -315,8 +484,20 @@ export async function registerAllMethods(deps: {
       return { mode }
     },
     'session.prompt': async (payload) => sessions.prompt(String(payload?.sessionId ?? ''), payload ?? {}),
-    'session.attachment': async () => {
-      throw new RpcFailure('attachment-error', 'session attachment is not implemented yet', { reason: 'NOT_IMPLEMENTED' })
+    'session.state': async (payload) => {
+      const sessionId = String(payload?.sessionId ?? '')
+      return { state: sessions.stateOf(sessionId), running: sessions.list().items.find((item) => item.sessionId === sessionId)?.running === true }
+    },
+    'session.resume': async (payload) => sessions.resume(String(payload?.sessionId ?? '')),
+    'session.checkpoint': async (payload) => sessions.checkpoint(String(payload?.sessionId ?? '')),
+    'session.rollback': async (payload) =>
+      sessions.rollback(String(payload?.sessionId ?? ''), String(payload?.checkpointId ?? '')),
+    'session.attachment': async (payload) => {
+      const sessionId = String(payload?.sessionId ?? '')
+      const data = typeof payload?.data === 'string' ? payload.data : ''
+      const name = typeof payload?.name === 'string' ? payload.name : undefined
+      const mimeType = typeof payload?.mimeType === 'string' ? payload.mimeType : undefined
+      return sessions.attachment(sessionId, { data, ...(name === undefined ? {} : { name }), ...(mimeType === undefined ? {} : { mimeType }) })
     },
     'session.updateQueue': async () => ({ accepted: true }),
     'session.cancel': async (payload) => {
@@ -349,6 +530,25 @@ export async function registerAllMethods(deps: {
     'skill.list': async (payload) => {
       const workspace = payload?.workspace === undefined ? undefined : String(payload.workspace)
       return skills.listForSession(workspace)
+    },
+    'skill.stats': async () => skills.stats(),
+    'skillMarket.list': async () => ({ entries: listSkillMarket() }),
+    'skillMarket.install': async (payload) => {
+      const entry = findSkillMarketEntry(String(payload?.id ?? ''))
+      if (entry === undefined) {
+        throw new RpcFailure('bad-request', `skill not found: ${String(payload?.id ?? '')}`, {
+          issues: ['skill not found'],
+        })
+      }
+      const skill = skills.create({
+        name: entry.name,
+        description: entry.description,
+        instruction: entry.instruction,
+        allowed_tools: entry.allowed_tools,
+        category: entry.category,
+        tags: entry.tags,
+      })
+      return { skill }
     },
     'skill.rescan': async (payload) => {
       const workspace = payload?.workspace === undefined ? undefined : String(payload.workspace)
@@ -410,6 +610,20 @@ export async function registerAllMethods(deps: {
     'mcp.remove': async (payload) => mcp.remove(String(payload?.id ?? '')),
     'mcp.test': async (payload) => mcp.test(String(payload?.id ?? '')),
     'mcp.refresh': async (payload) => mcp.refresh(String(payload?.id ?? '')),
+    'mcp.searchTools': async (payload) => ({
+      tools: mcp.searchTools(String(payload?.query ?? '')),
+    }),
+    'mcp.resources': async (payload) => mcp.resources(String(payload?.id ?? '')),
+    'mcp.readResource': async (payload) =>
+      mcp.readResource(String(payload?.id ?? ''), String(payload?.uri ?? '')),
+    'mcp.prompts': async (payload) => mcp.prompts(String(payload?.id ?? '')),
+    'mcp.getPrompt': async (payload) =>
+      mcp.getPrompt(
+        String(payload?.id ?? ''),
+        String(payload?.name ?? ''),
+        (payload?.args ?? {}) as Record<string, unknown>,
+      ),
+    'mcp.health': async () => mcp.health(),
 
     // ---------------------------------------------------------- jobs（Wexora 扩展）
     'job.list': async (payload) => jobs.list(Boolean(payload?.includeFinished ?? payload?.include_finished)),
@@ -434,6 +648,64 @@ export async function registerAllMethods(deps: {
     ),
     'workflow.runs': async (payload) => workflows.listRuns(payload?.id === undefined ? undefined : String(payload.id)),
     'workflow.runGet': async (payload) => workflows.getRun(String(payload?.runId ?? '')),
+    'workflow.resume': async (payload) => workflows.resume(String(payload?.runId ?? '')),
+    'workflow.history': async (payload) => workflows.history(String(payload?.id ?? '')),
+    'workflow.rollback': async (payload) =>
+      workflows.rollback(String(payload?.id ?? ''), String(payload?.version ?? '')),
+    'workflow.runEvents': async (payload) => workflows.events(String(payload?.runId ?? '')),
+
+    // ---------------------------------------------------------- 定时调度
+    'schedule.list': async () => (scheduler as SchedulerService).list(),
+    'schedule.create': async (payload) =>
+      (scheduler as SchedulerService).create({
+        name: String(payload?.name ?? ''),
+        workflowId: String(payload?.workflowId ?? ''),
+        intervalMs: Number(payload?.intervalMs ?? 0),
+        ...(payload?.enabled === undefined ? {} : { enabled: payload.enabled === true }),
+      }),
+    'schedule.remove': async (payload) => ({ removed: (scheduler as SchedulerService).remove(String(payload?.id ?? '')) }),
+    'schedule.setEnabled': async (payload) => ({
+      schedule: (scheduler as SchedulerService).setEnabled(String(payload?.id ?? ''), payload?.enabled === true),
+    }),
+    'schedule.runNow': async (payload) => (scheduler as SchedulerService).runNow(String(payload?.id ?? '')),
+
+    // ---------------------------------------------------------- 事件触发
+    'trigger.list': async () => (triggers as TriggerService).list(),
+    'trigger.create': async (payload) => {
+      const type = payload?.type
+      if (type !== 'file' && type !== 'message' && type !== 'webhook') {
+        throw new RpcFailure('bad-request', 'type must be file | message | webhook', {
+          issues: ['type must be file | message | webhook'],
+        })
+      }
+      return (triggers as TriggerService).create({
+        name: String(payload?.name ?? ''),
+        type: type as TriggerType,
+        workflowId: String(payload?.workflowId ?? ''),
+        ...(payload?.config !== null && typeof payload?.config === 'object'
+          ? { config: payload.config as Record<string, unknown> }
+          : {}),
+        ...(payload?.enabled === undefined ? {} : { enabled: payload.enabled === true }),
+      })
+    },
+    'trigger.remove': async (payload) => ({ removed: (triggers as TriggerService).remove(String(payload?.id ?? '')) }),
+    'trigger.setEnabled': async (payload) => ({
+      trigger: (triggers as TriggerService).setEnabled(String(payload?.id ?? ''), payload?.enabled === true),
+    }),
+    'trigger.fire': async (payload) => (triggers as TriggerService).fire(String(payload?.id ?? '')),
+
+    // ---------------------------------------------------------- 工作流模板
+    'workflowTemplate.list': async () => ({ templates: listWorkflowTemplates() }),
+    'workflowTemplate.apply': async (payload) => {
+      const template = findWorkflowTemplate(String(payload?.id ?? ''))
+      if (template === undefined) {
+        throw new RpcFailure('bad-request', `workflow template not found: ${String(payload?.id ?? '')}`, {
+          issues: ['workflow template not found'],
+        })
+      }
+      const saved = workflows.save(template.workflow, true)
+      return { workflow: saved }
+    },
 
     // ---------------------------------------------------------- agent presets
     'agentPreset.list': async () => agentPresets.list(),
@@ -488,6 +760,9 @@ export async function registerAllMethods(deps: {
     memory,
     plans,
     tasks,
+    subagents: deps.subagents,
+    scheduler: deps.scheduler,
+    triggers: deps.triggers,
     tools: deps.tools,
   }
 
@@ -653,6 +928,38 @@ function workspaceFileStat(cwd: string, target: unknown): Record<string, unknown
 }
 
 /** 列目录（右侧面板「工作区文件」页用）。目录不存在回空列表，不报错。 */
+function workspaceFileTree(cwd: string, target: unknown): Record<string, unknown> {
+  const { absolute } = resolveSessionFile(cwd, target)
+  const root = path.resolve(absolute)
+  const entries: Array<{ name: string; path: string; isDirectory: boolean; size: number; depth: number }> = []
+  const skip = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'coverage', '.venv'])
+  const walk = (current: string, depth: number): void => {
+    if (entries.length >= 1_000 || depth > 12) return
+    let names: string[]
+    try {
+      names = fs.readdirSync(current)
+    } catch {
+      return
+    }
+    names.sort((a, b) => a.localeCompare(b))
+    for (const name of names) {
+      if (name.startsWith('.') || skip.has(name)) continue
+      const full = path.join(current, name)
+      let info: fs.Stats
+      try {
+        info = fs.statSync(full)
+      } catch {
+        continue
+      }
+      entries.push({ name, path: full, isDirectory: info.isDirectory(), size: info.size, depth })
+      if (info.isDirectory()) walk(full, depth + 1)
+      if (entries.length >= 1_000) return
+    }
+  }
+  walk(root, 0)
+  return { path: root, entries, truncated: entries.length >= 1_000 }
+}
+
 function workspaceFileList(cwd: string, target: unknown): Record<string, unknown> {
   const { absolute } = resolveSessionFile(cwd, target)
   let stat: fs.Stats

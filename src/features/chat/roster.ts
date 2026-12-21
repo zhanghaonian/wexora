@@ -21,7 +21,7 @@ export interface ClientPluginDescriptor {
   load: () => Promise<unknown>
 }
 
-export const CLIENT_GRAPH_REV = "wexora-chat-5"
+export const CLIENT_GRAPH_REV = "wexora-chat-6"
 
 export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
   {
@@ -147,6 +147,32 @@ export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
     },
   },
   {
+    // 粘贴图片到输入框（P7-03）：落盘为附件，插入 attachment:// 标记。
+    id: "@wexora/client-chat-attachment-paste",
+    inject: ["connection","sessions"],
+    immediately: false,
+    load: async () => {
+      const mod = await import("./attachment-paste")
+      window.__ModuleLoader__?.load({
+        id: "@wexora/client-chat-attachment-paste",
+        factory: () => mod as unknown as Record<string, unknown>,
+      })
+    },
+  },
+  {
+    // 语音输入（P7-08）：浏览器 Web Speech API，右下角麦克风按钮。
+    id: "@wexora/client-chat-voice-input",
+    inject: ["connection"],
+    immediately: false,
+    load: async () => {
+      const mod = await import("./voice-input")
+      window.__ModuleLoader__?.load({
+        id: "@wexora/client-chat-voice-input",
+        factory: () => mod as unknown as Record<string, unknown>,
+      })
+    },
+  },
+  {
     // Wexora 预览器：对话区右侧面板，把文件链接 / 产出文件点击接管成应用内预览。
     // 排在 ui-conversation 之后（要补丁 workspaces.openPath，并注册 shell.overlay）。
     id: "@wexora/client-preview",
@@ -230,6 +256,21 @@ export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
       const mod = await import("./workspace")
       window.__ModuleLoader__?.load({
         id: "@wexora/client-chat-workspace",
+        factory: () => mod as unknown as Record<string, unknown>,
+      })
+    },
+  },
+  {
+    // 首次引导弹框的桥：把 locale / theme / sessions / workspaces / settingsScope
+    // 包成 window.__wexoraOnboarding，供 ChatDomain 里的弹框调用；并订阅会话
+    // 完成事件播放提示音。不注册 UI 插槽，不影响现有界面。
+    id: "@wexora/client-onboarding",
+    inject: ["connection","locale","theme","sessions","workspaces","settingsScope","slots"],
+    immediately: false,
+    load: async () => {
+      const mod = await import("@/features/onboarding/plugin")
+      window.__ModuleLoader__?.load({
+        id: "@wexora/client-onboarding",
         factory: () => mod as unknown as Record<string, unknown>,
       })
     },

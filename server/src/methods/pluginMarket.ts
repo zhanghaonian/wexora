@@ -50,6 +50,26 @@ export function registerPluginMarketMethods(service: PluginMarketService): void 
       return { entry: await service.setEnabled(id, record.enabled === true) }
     },
 
+    // 更新 / 回滚（P6-17）。
+    'pluginMarket.update': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      const id = String(record.id ?? '')
+      if (id.length === 0) throw new Error('pluginMarket.update: id is required')
+      return {
+        entry: await service.update(id, typeof record.version === 'string' ? record.version : undefined),
+      }
+    },
+    'pluginMarket.rollback': async (payload) => {
+      const id = String((payload as Record<string, unknown> | null)?.id ?? '')
+      if (id.length === 0) throw new Error('pluginMarket.rollback: id is required')
+      return { entry: await service.rollback(id) }
+    },
+    'pluginMarket.audit': async (payload) => {
+      const id = String((payload as Record<string, unknown> | null)?.id ?? '')
+      if (id.length === 0) throw new Error('pluginMarket.audit: id is required')
+      return service.audit(id)
+    },
+
     // 复算目录指纹，发现安装后被篡改 / 磁盘损坏。
     'pluginMarket.verify': async (payload) => {
       const id = String((payload as Record<string, unknown> | null)?.id ?? '')

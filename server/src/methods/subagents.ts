@@ -15,9 +15,16 @@ import type { SessionService } from '../services/sessions.js'
 import { SubagentService, type SubagentMode } from '../services/subagents.js'
 import { registerMethods } from '../rpc/router.js'
 import { RpcFailure } from '../rpc/protocol.js'
+import {
+  createSubagentTemplate,
+  listSubagentTemplates,
+  removeSubagentTemplate,
+} from '../services/subagentTemplates.js'
 
 export interface SubagentMethodDeps {
   sessions: SessionService
+  /** 共享的 SubagentService（index.ts 构造，task 工具也用同一份）。 */
+  service?: SubagentService
 }
 
 function requireMode(value: unknown, allowed: SubagentMode[]): SubagentMode {
@@ -30,7 +37,7 @@ function requireMode(value: unknown, allowed: SubagentMode[]): SubagentMode {
 }
 
 export function registerSubagentMethods(deps: SubagentMethodDeps): SubagentService {
-  const service = new SubagentService(deps.sessions)
+  const service = deps.service ?? new SubagentService(deps.sessions)
 
   registerMethods({
     'subagent.list': async (payload) => {
@@ -66,6 +73,35 @@ export function registerSubagentMethods(deps: SubagentMethodDeps): SubagentServi
       const childSessionId = String(payload?.childSessionId ?? '')
       requireMode(payload?.mode, ['continuable'])
       return service.interrupt(parentSessionId, childSessionId)
+    },
+
+    'subagent.trace': async (payload) => {
+      const childSessionId = String(payload?.childSessionId ?? '')
+      return service.trace(childSessionId)
+    },
+    'subagent.promote': async (payload) => {
+      const childSessionId = String(payload?.childSessionId ?? '')
+      return service.promote(childSessionId)
+    },
+
+    // ---------------------------------------------------------- 子智能体模板
+    'subagentTemplate.list': async () => ({ templates: listSubagentTemplates() }),
+    'subagentTemplate.create': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      const template = createSubagentTemplate({
+        name: String(record.name ?? ''),
+        ...(typeof record.description === 'string' ? { description: record.description } : {}),
+        prompt: String(record.prompt ?? ''),
+        ...(Array.isArray(record.tools) ? { tools: record.tools.filter((tool): tool is string => typeof tool === 'string') } : {}),
+      })
+      return { template }
+    },
+    'subagentTemplate.remove': async (payload) => {
+      const id = (payload as { id?: unknown } | null)?.id
+      if (typeof id !== 'string' || id.trim().length === 0) {
+        throw new RpcFailure('bad-request', 'id is required', { issues: ['id is required'] })
+      }
+      return { removed: removeSubagentTemplate(id.trim()) }
     },
   })
 

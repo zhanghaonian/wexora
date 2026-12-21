@@ -3,6 +3,12 @@
  * 类名前缀 `wxrp-`，全局注入。
  */
 
+:root {
+  /* 停靠列宽度：面板宽度与对话列让出的宽度必须一致（见文件末尾停靠规则）。 */
+  --wxrp-dock-width: clamp(300px, 32vw, 440px);
+}
+
+
 .wxrp-panel {
   position: absolute;
   top: 0;
@@ -10,8 +16,7 @@
   bottom: 0;
   display: flex;
   flex-direction: column;
-  width: 420px;
-  max-width: 46%;
+  width: var(--wxrp-dock-width);
   min-width: 300px;
   height: 100%;
   min-height: 0;
@@ -311,3 +316,14 @@
   font-size: 13px;
   text-align: center;
 }
+
+/* ---------------- 停靠（对齐 0.2.3 的右侧停靠列） ----------------
+ *
+ * 面板本体注册在 shell.overlay（浮层），直接铺在 frame 之上会盖住会话头
+ * 右上角——控制组点了没反应。这里在面板打开时给对话列让出等宽空间，让
+ * 会话头（含右上角控制组）始终可见可点，视觉上与 dsh 的停靠列一致。
+ */
+body[data-wexora-right-panel-open] [class*='frame'] > [class*='centerCol'] {
+  margin-right: var(--wxrp-dock-width) !important;
+}
+

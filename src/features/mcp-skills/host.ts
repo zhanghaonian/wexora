@@ -166,7 +166,7 @@ export interface McpUpdatePatch {
 }
 
 type BridgeLike = {
-  pickDirectory?: () => Promise<{ canceled: boolean; paths: string[] }>
+  pickDirectory?: (options?: { title?: string; multiSelections?: boolean }) => Promise<{ canceled: boolean; paths: string[] }>
   pickZipFile?: () => Promise<{ canceled: boolean; paths: string[] }>
   openPath?: (target: string) => Promise<boolean>
 }
@@ -223,9 +223,15 @@ export function buildMcpSkillsHost(call: McpSkillsCall | null): McpSkillsHost {
     },
     async importSkills(mode) {
       const bridge = desktopBridge()
-      const picker = mode === 'zip' ? bridge.pickZipFile : bridge.pickDirectory
-      if (typeof picker !== 'function') return null
-      const chosen = await picker.call(bridge)
+      const chosen =
+        mode === 'zip'
+          ? typeof bridge.pickZipFile === 'function'
+            ? await bridge.pickZipFile()
+            : null
+          : typeof bridge.pickDirectory === 'function'
+            ? await bridge.pickDirectory({ title: '导入技能文件夹', multiSelections: true })
+            : null
+      if (chosen === null) return null
       if (chosen.canceled || chosen.paths.length === 0) return { imported: [], skipped: [] }
       const method = mode === 'zip' ? 'skillDir.importZips' : 'skillDir.importDirs'
       return (await guard()(method, { paths: chosen.paths })) as SkillImportResult

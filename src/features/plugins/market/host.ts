@@ -43,6 +43,8 @@ export interface InstalledPluginEntry {
   integrity: string | null
   /** 插件声明的能力（`*` = 旧插件 / 不限制）。 */
   permissions: string[]
+  /** 是否在 worker 沙箱里运行 host 入口。 */
+  sandbox: boolean
   path: string
 }
 

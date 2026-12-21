@@ -75,13 +75,43 @@ class AuditLog {
       if (line === undefined || line.length === 0) continue
       try {
         const entry = JSON.parse(line) as AuditEntry
-        if (type !== undefined && type.length > 0 && entry.type !== type) continue
+        if (type !== undefined && type.length > 0) {
+          // 以 `.` 结尾按前缀过滤（UI 的 `approval.*` / `plugin.*` 分组）。
+          const matched = type.endsWith('.') ? entry.type.startsWith(type) : entry.type === type
+          if (!matched) continue
+        }
         out.push(entry)
       } catch {
         /* 跳过损坏行 */
       }
     }
     return out
+  }
+
+  /** 审计摘要（P9-10）：按类型 / 结果统计。 */
+  summary(): {
+    total: number
+    byType: Array<{ type: string; count: number }>
+    byOutcome: Array<{ outcome: string; count: number }>
+    last24h: number
+  } {
+    const entries = this.list(10_000)
+    const byType = new Map<string, number>()
+    const byOutcome = new Map<string, number>()
+    let last24h = 0
+    const dayAgo = Date.now() - 24 * 3600_000
+    for (const entry of entries) {
+      byType.set(entry.type, (byType.get(entry.type) ?? 0) + 1)
+      const outcome = entry.outcome ?? 'unknown'
+      byOutcome.set(outcome, (byOutcome.get(outcome) ?? 0) + 1)
+      if (entry.time >= dayAgo) last24h += 1
+    }
+    return {
+      total: entries.length,
+      byType: [...byType.entries()].map(([type, count]) => ({ type, count })).sort((a, b) => b.count - a.count),
+      byOutcome: [...byOutcome.entries()].map(([outcome, count]) => ({ outcome, count })).sort((a, b) => b.count - a.count),
+      last24h,
+    }
   }
 
   /** 导出原始 JSONL（给 `audit.export` / 运维用）。 */

@@ -27,6 +27,8 @@ export interface WorkflowRecord {
   fingerprint: string
   created_at: number
   updated_at: number
+  /** 历史版本（P5-14）：保存前的节点快照。 */
+  history: Array<{ version: string; nodes: unknown[]; saved_at: number }>
 }
 
 export interface WorkflowRunRecord {
@@ -40,6 +42,8 @@ export interface WorkflowRunRecord {
   error: string
   created_at: number
   finished_at: number
+  /** 持久化 checkpoint（P5-04）：最近一次节点层完成时的状态。 */
+  checkpoint?: { savedAt: number }
 }
 
 export interface WorkflowServiceOptions {
@@ -49,6 +53,20 @@ export interface WorkflowServiceOptions {
   onEvent?: (event: RunEvent, workflowId: string) => void
   /** checkpoint 决策等待（接线 PlanService 审批；不传则用节点默认决策）。 */
   waitForDecision?: (runId: string, node: WorkflowNode) => Promise<string>
+  /** 变量 / secret（P5-06）。 */
+  secrets?: Record<string, string>
+  /** 工作流允许清单（P5-13）；返回 false 拒绝运行。 */
+  isAllowed?: (workflowId: string) => boolean
+  /** subagent 节点（P5-02）。 */
+  runSubagent?: (input: {
+    runId: string
+    nodeId: string
+    prompt: string
+    role?: string
+    tools?: string[]
+  }) => Promise<unknown>
+  /** subworkflow 节点（P5-02）。 */
+  runSubworkflow?: (input: { runId: string; nodeId: string; id: string; inputs: Record<string, unknown> }) => Promise<unknown>
 }
 
 /** 内存里保留的运行记录上限（与落盘切片一致）。 */
@@ -60,14 +78,37 @@ export class WorkflowService {
   private records: WorkflowRecord[] = []
   private runs: WorkflowRunRecord[] = []
   private engine: WorkflowEngine
+  /** 正在运行的记录（onProgress / onEvent 按 runId 归属）。 */
+  private readonly activeRuns = new Map<string, WorkflowRunRecord>()
+  /** 运行事件日志（P5-12 回放）。 */
+  private readonly runEvents = new Map<string, RunEvent[]>()
 
   constructor(private readonly options: WorkflowServiceOptions) {
     this.load()
     this.engine = new WorkflowEngine({
       tools: options.tools,
       llm: options.llm,
-      onEvent: (event) => options.onEvent?.(event, ''),
+      onEvent: (event) => {
+        options.onEvent?.(event, '')
+        const runId = typeof event.data?.runId === 'string' ? event.data.runId : ''
+        if (runId.length === 0) return
+        const log = this.runEvents.get(runId) ?? []
+        log.push(event)
+        if (log.length > 500) log.splice(0, log.length - 500)
+        this.runEvents.set(runId, log)
+      },
       waitForDecision: options.waitForDecision,
+      secrets: options.secrets,
+      runSubagent: options.runSubagent,
+      runSubworkflow: options.runSubworkflow,
+      onProgress: (state) => {
+        const run = this.activeRuns.get(state.runId)
+        if (run === undefined) return
+        run.nodes = state.nodes
+        run.outputs = state.outputs
+        run.checkpoint = { savedAt: Date.now() }
+        this.persistRuns()
+      },
     })
   }
 
@@ -139,9 +180,19 @@ export class WorkflowService {
       fingerprint: fingerprintOf(spec),
       created_at: existing?.created_at ?? now,
       updated_at: now,
+      history: existing?.history ?? [],
     }
-    if (existing !== undefined) Object.assign(existing, record)
-    else this.records.push(record)
+    if (existing !== undefined) {
+      // 保存前把旧版本压进历史（最多 20 份）。
+      existing.history = [
+        ...(existing.history ?? []),
+        { version: existing.version, nodes: existing.nodes, saved_at: now },
+      ].slice(-20)
+      Object.assign(existing, record)
+    } else {
+      record.history = []
+      this.records.push(record)
+    }
     this.persist()
     return { ...specView(recordToSpec(record)), fingerprint: record.fingerprint }
   }
@@ -154,8 +205,37 @@ export class WorkflowService {
     return { deleted: true }
   }
 
+  /** 历史版本（P5-14）。 */
+  history(id: string): { history: WorkflowRecord['history'] } {
+    const record = this.records.find((item) => item.id === id)
+    if (record === undefined) throw new Error(`工作流「${id}」不存在`)
+    return { history: [...(record.history ?? [])] }
+  }
+
+  /** 回滚到某个历史版本（P5-14）。 */
+  rollback(id: string, version: string): { workflow: Record<string, unknown> } {
+    const record = this.records.find((item) => item.id === id)
+    if (record === undefined) throw new Error(`工作流「${id}」不存在`)
+    const target = (record.history ?? []).find((item) => item.version === version)
+    if (target === undefined) throw new Error(`工作流「${id}」没有版本 ${version}`)
+    // 当前版本也压进历史，避免回滚丢失。
+    record.history = [
+      ...(record.history ?? []),
+      { version: record.version, nodes: record.nodes, saved_at: Date.now() / 1000 },
+    ].slice(-20)
+    record.version = target.version
+    record.nodes = target.nodes
+    record.fingerprint = fingerprintOf(recordToSpec(record))
+    record.updated_at = Date.now() / 1000
+    this.persist()
+    return { workflow: { ...specView(recordToSpec(record)), fingerprint: record.fingerprint } }
+  }
+
   /** 运行工作流：执行引擎跑一遍并落运行记录。 */
   async run(id: string, inputs: Record<string, unknown>, sessionId = '', signal?: AbortSignal): Promise<WorkflowRunRecord> {
+    if (this.options.isAllowed !== undefined && !this.options.isAllowed(id)) {
+      throw new Error(`工作流「${id}」不在允许清单内`)
+    }
     const record = this.records.find((item) => item.id === id)
     if (record === undefined) throw new Error(`工作流「${id}」不存在`)
     const spec = recordToSpec(record)
@@ -175,6 +255,7 @@ export class WorkflowService {
     this.runs.push(run)
     if (this.runs.length > MAX_RUN_RECORDS) this.runs.splice(0, this.runs.length - MAX_RUN_RECORDS)
     this.persistRuns()
+    this.activeRuns.set(runId, run)
     try {
       const result = await this.engine.run(spec, inputs, runId, signal)
       run.status = result.status
@@ -184,6 +265,45 @@ export class WorkflowService {
     } catch (error) {
       run.status = signal?.aborted === true ? 'cancelled' : 'failed'
       run.error = error instanceof Error ? error.message : String(error)
+    } finally {
+      this.activeRuns.delete(runId)
+    }
+    run.finished_at = Date.now() / 1000
+    this.persistRuns()
+    return run
+  }
+
+  /** 运行事件日志（P5-12 回放）。 */
+  events(runId: string): { events: RunEvent[] } {
+    return { events: [...(this.runEvents.get(runId) ?? [])] }
+  }
+
+  /** 从 checkpoint 恢复运行（P5-04）。 */
+  async resume(runId: string, signal?: AbortSignal): Promise<WorkflowRunRecord> {
+    const run = this.runs.find((item) => item.runId === runId)
+    if (run === undefined) throw new Error(`运行记录「${runId}」不存在`)
+    if (run.status === 'finished') return run
+    const record = this.records.find((item) => item.id === run.workflowId)
+    if (record === undefined) throw new Error(`工作流「${run.workflowId}」不存在`)
+    const spec = recordToSpec(record)
+    run.status = 'running'
+    run.error = ''
+    this.persistRuns()
+    this.activeRuns.set(runId, run)
+    try {
+      const result = await this.engine.run(spec, run.inputs, runId, signal, {
+        nodes: run.nodes,
+        outputs: run.outputs,
+      })
+      run.status = result.status
+      run.outputs = result.outputs
+      run.nodes = result.nodes
+      run.error = result.error ?? ''
+    } catch (error) {
+      run.status = signal?.aborted === true ? 'cancelled' : 'failed'
+      run.error = error instanceof Error ? error.message : String(error)
+    } finally {
+      this.activeRuns.delete(runId)
     }
     run.finished_at = Date.now() / 1000
     this.persistRuns()

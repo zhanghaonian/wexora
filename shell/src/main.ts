@@ -433,13 +433,74 @@ function wexoraServerEntry(): string {
  * 用 Electron 内置的 Node（`ELECTRON_RUN_AS_NODE=1`）跑：与桌面版同款，
  * 不依赖机器上系统 node 的版本。失败返回空串。
  */
-/** 自研后端的数据目录：与 server/src/store/paths.ts 的解析规则保持一致。 */
+/** 目录可写探测：写一个探针文件再删掉。 */
+function isWritableDir(dir: string): boolean {
+  try {
+    fs.mkdirSync(dir, { recursive: true })
+    const probe = path.join(dir, `.wexora-write-${process.pid}`)
+    fs.writeFileSync(probe, '1')
+    fs.unlinkSync(probe)
+    return true
+  } catch {
+    return false
+  }
+}
+
+let serverDataDirCached: string | undefined
+
+/**
+ * 自研后端的数据目录：与 server/src/store/paths.ts 的解析规则保持一致。
+ *
+ * 受限 Windows 环境下 Electron 可能以低完整性运行，写不了用户目录
+ * （~/.wexora-server/data 会 EPERM）。此时回退到 userData 下的 server-data，
+ * 保证后端仍能落盘会话 / 插件 / 设置。
+ */
 function serverDataDir(): string {
-  const override = process.env.WEXORA_SERVER_DATA
-  if (override !== undefined && override.trim().length > 0) return path.resolve(override.trim())
+  if (serverDataDirCached !== undefined) return serverDataDirCached
+  const override = process.env.WEXORA_SERVER_DATA?.trim()
+  if (override !== undefined && override.length > 0) {
+    serverDataDirCached = path.resolve(override)
+    return serverDataDirCached
+  }
   const local = path.join(__dirname, '..', '..', 'server', 'data')
-  if (fs.existsSync(local)) return local
-  return path.join(os.homedir(), '.wexora-server', 'data')
+  if (fs.existsSync(local) && isWritableDir(local)) {
+    serverDataDirCached = local
+    return serverDataDirCached
+  }
+  const home = path.join(os.homedir(), '.wexora-server', 'data')
+  if (isWritableDir(home)) {
+    serverDataDirCached = home
+    return serverDataDirCached
+  }
+  const fallback = path.join(app.getPath('userData'), 'server-data')
+  log(`后端数据目录不可写（${home}），已回退到 ${fallback}`)
+  // 首次回退时把旧目录里的会话 / 插件 / 设置搬过来，避免用户数据「凭空消失」。
+  // 用标记文件保证只迁一次；迁移失败不影响启动（后端会用空数据继续）。
+  const marker = path.join(fallback, '.wexora-migrated')
+  if (!fs.existsSync(marker)) {
+    try {
+      if (fs.existsSync(home)) {
+        fs.mkdirSync(fallback, { recursive: true })
+        // 只搬顶层数据文件（sessions.json / plugins.json / credentials.json …）。
+        // 目录（plugins/、sessions/）可能含 junction 或几百 MB 的 node_modules，
+        // 递归复制会绕圈，交给插件市场 / 后端按需重建。
+        for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
+          if (!entry.isFile()) continue
+          fs.copyFileSync(path.join(home, entry.name), path.join(fallback, entry.name))
+        }
+        log(`已迁移后端数据：${home} -> ${fallback}`)
+      }
+    } catch (error) {
+      warn(`后端数据迁移失败：${String(error)}`)
+    }
+    try {
+      fs.writeFileSync(marker, '1')
+    } catch {
+      /* 标记写失败只影响下次是否重复迁移，可忽略 */
+    }
+  }
+  serverDataDirCached = fallback
+  return fallback
 }
 
 /** 读服务端落盘的 RPC token；不存在 / 读不到返回空串。 */
@@ -475,6 +536,8 @@ async function spawnWexoraServer(): Promise<string> {
       WEXORA_SERVER_HOST: '127.0.0.1',
       WEXORA_SERVER_PORT: String(port),
       WEXORA_SERVER_TOKEN: token,
+      // 与 readServerToken() 用同一份解析结果，保证 token 读写同目录。
+      WEXORA_SERVER_DATA: serverDataDir(),
     },
   })
   let spawnFailed = false
@@ -1267,12 +1330,15 @@ function bindIpc(): void {
   // 首次运行引导弹框的「已看过」标记。
   ipcMain.handle('wexora:onboarding-seen', () => Boolean(readState().onboardingSeen))
   ipcMain.on('wexora:onboarding-seen-set', () => writeState({ onboardingSeen: true }))
+  ipcMain.handle('wexora:onboarding-seen-reset', () => {
+    writeState({ onboardingSeen: false })
+  })
   // 插件市场账本：渲染进程 localStorage 会随静态端口变化而清空，由主进程 userData 托管。
   ipcMain.handle('wexora:market-state', () => readState().marketState ?? null)
   ipcMain.on('wexora:market-state-set', (_event, state: unknown) => writeState({ marketState: state }))
 
-  // 「MCP 与技能」页的本地技能导入：原生选择器（文件夹 / ZIP）+ 在资源管理器里
-  // 打开技能目录。选中的路径交后端 RPC（`skillDir.import*`）落盘，壳只负责选择。
+  // 原生选择器：文件夹（工作区选择 / 技能导入）与 ZIP（技能导入）。
+  // 选中的路径交后端 RPC（`workspaces.create` / `skillDir.import*`）落盘，壳只负责选择。
   const pickDialog = async (options: Electron.OpenDialogOptions) => {
     const window: BrowserWindow | null = mainWindow
     const result = window === null || window === undefined || window.isDestroyed()
@@ -1280,10 +1346,14 @@ function bindIpc(): void {
       : await dialog.showOpenDialog(window, options)
     return { canceled: result.canceled, paths: result.filePaths }
   }
-  ipcMain.handle('wexora:pick-directory', async () => {
+  ipcMain.handle('wexora:pick-directory', async (_event, payload?: unknown) => {
+    const input = (payload ?? {}) as { title?: unknown; defaultPath?: unknown; multiSelections?: unknown }
     const options: Electron.OpenDialogOptions = {
-      title: '导入技能文件夹',
-      properties: ['openDirectory', 'multiSelections'],
+      title: typeof input.title === 'string' && input.title.trim().length > 0 ? input.title : '选择文件夹',
+      properties: input.multiSelections === true ? ['openDirectory', 'multiSelections'] : ['openDirectory'],
+    }
+    if (typeof input.defaultPath === 'string' && input.defaultPath.length > 0) {
+      options.defaultPath = input.defaultPath
     }
     return pickDialog(options)
   })

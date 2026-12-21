@@ -50,6 +50,24 @@ export interface EngineOptions {
   waitForDecision?: (runId: string, node: WorkflowNode) => Promise<string>
   /** 同层 / parallel 节点的最大并发数（默认 4，防止 fan-out 打满资源）。 */
   maxParallel?: number
+  /** subagent 节点：派发子智能体（P5-02）。 */
+  runSubagent?: (input: {
+    runId: string
+    nodeId: string
+    prompt: string
+    role?: string
+    tools?: string[]
+  }) => Promise<unknown>
+  /** subworkflow 节点：运行另一个工作流（P5-02）。 */
+  runSubworkflow?: (input: { runId: string; nodeId: string; id: string; inputs: Record<string, unknown> }) => Promise<unknown>
+  /** 每层节点完成后的进度回调（P5-04 持久化 checkpoint）。 */
+  onProgress?: (state: {
+    runId: string
+    nodes: Record<string, { status: string; output?: unknown; error?: string; attempts: number }>
+    outputs: Record<string, unknown>
+  }) => void
+  /** 变量 / secret（P5-06）：节点里用 `{{secrets.KEY}}` 引用。 */
+  secrets?: Record<string, string>
 }
 
 export class WorkflowEngine {
@@ -71,10 +89,29 @@ export class WorkflowEngine {
     return results
   }
 
-  async run(spec: WorkflowSpec, inputs: Record<string, unknown>, runId: string, signal?: AbortSignal): Promise<RunResult> {
-    const scope: Scope = { inputs: { ...inputs }, nodes: {} as Record<string, unknown> }
-    const nodeState = new Map<string, { status: string; output?: unknown; error?: string; attempts: number }>()
-    const outputs: Record<string, unknown> = {}
+  async run(
+    spec: WorkflowSpec,
+    inputs: Record<string, unknown>,
+    runId: string,
+    signal?: AbortSignal,
+    resume?: {
+      nodes?: Record<string, { status: string; output?: unknown; error?: string; attempts: number }>
+      outputs?: Record<string, unknown>
+    },
+  ): Promise<RunResult> {
+    const scope: Scope = {
+      inputs: { ...inputs },
+      nodes: {} as Record<string, unknown>,
+      secrets: { ...(this.options.secrets ?? {}) },
+    }
+    // 恢复：把已完成节点的输出放回 scope，后续节点可以直接引用。
+    for (const [id, output] of Object.entries(resume?.outputs ?? {})) {
+      ;(scope.nodes as Record<string, unknown>)[id] = { output }
+    }
+    const nodeState = new Map<string, { status: string; output?: unknown; error?: string; attempts: number }>(
+      Object.entries(resume?.nodes ?? {}),
+    )
+    const outputs: Record<string, unknown> = { ...(resume?.outputs ?? {}) }
     let failed = false
     let cancelled = false
     let errorMessage = ''
@@ -92,8 +129,11 @@ export class WorkflowEngine {
         errorMessage = 'workflow cancelled by user'
         break
       }
+      // 恢复运行：已 finished 的节点不再执行。
+      const pending = layer.filter((id) => nodeState.get(id)?.status !== 'finished')
+      if (pending.length === 0) continue
       const results = await this.mapLimited(
-        layer,
+        pending,
         (id) => this.runNode(findNode(spec.nodes, id), spec, scope, nodeState, runId, skippedNodes, signal),
       )
       for (const result of results) {
@@ -103,6 +143,11 @@ export class WorkflowEngine {
           break
         }
       }
+      this.options.onProgress?.({
+        runId,
+        nodes: Object.fromEntries(nodeState.entries()),
+        outputs: { ...outputs, ...Object.fromEntries([...nodeState.entries()].filter(([, s]) => s.output !== undefined).map(([id, s]) => [id, s.output])) },
+      })
     }
 
     const nodeIds = spec.outputs.length > 0 ? spec.outputs : spec.nodes.map((node) => node.id)
@@ -215,7 +260,9 @@ export class WorkflowEngine {
       }
       case 'wait': {
         const seconds = Number(interpolateDeep(node.config.seconds ?? 1, scope))
-        await sleep(Math.max(0, seconds) * 1000)
+        if (!Number.isFinite(seconds) || seconds < 0) throw new Error(`wait 节点 seconds 非法：${seconds}`)
+        if (seconds > 3600) throw new Error('wait 节点超过 3600 秒上限')
+        await sleep(seconds * 1000)
         return { waitedSeconds: seconds }
       }
       case 'http': {
@@ -241,6 +288,7 @@ export class WorkflowEngine {
       case 'foreach':
       case 'loop': {
         const items = interpolateDeep(node.config.items ?? [], scope) as unknown[]
+        if (items.length > 1_000) throw new Error(`foreach/loop 迭代次数超过 1000 上限：${items.length}`)
         const asVar = String(node.config.as_var ?? 'item')
         const collected: unknown[] = []
         for (const item of items) {
@@ -267,9 +315,31 @@ export class WorkflowEngine {
         }
         return { decision, approved }
       }
-      case 'subagent':
-      case 'subworkflow':
-        return { skipped: true, reason: `${node.type} 节点暂未实现` }
+      case 'subagent': {
+        if (this.options.runSubagent === undefined) {
+          return { skipped: true, reason: 'subagent 节点未接线' }
+        }
+        const prompt = String(interpolateDeep(node.config.prompt ?? '', scope))
+        const role = typeof node.config.role === 'string' ? String(interpolateDeep(node.config.role, scope)) : undefined
+        const tools = Array.isArray(node.config.tools)
+          ? node.config.tools.filter((item): item is string => typeof item === 'string')
+          : undefined
+        return this.options.runSubagent({
+          runId,
+          nodeId: node.id,
+          prompt,
+          ...(role === undefined ? {} : { role }),
+          ...(tools === undefined ? {} : { tools }),
+        })
+      }
+      case 'subworkflow': {
+        if (this.options.runSubworkflow === undefined) {
+          return { skipped: true, reason: 'subworkflow 节点未接线' }
+        }
+        const id = String(interpolateDeep(node.config.id ?? '', scope))
+        const inputs = (interpolateDeep(node.config.inputs ?? {}, scope)) as Record<string, unknown>
+        return this.options.runSubworkflow({ runId, nodeId: node.id, id, inputs })
+      }
       default:
         throw new Error(`未知节点类型：${node.type}`)
     }

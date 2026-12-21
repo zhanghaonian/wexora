@@ -8,9 +8,9 @@
  *
  *   - `AgentBridgeView`：`conversation.view` 的 Agent Bridge 占位视图；
  *   - `ModeChip`：`conversation.session.header.actions` 的预设 chip 兜底；
- *   - `HeaderUtilities`：`conversation.session.header.utilities` 的「右侧面板
- *     控制组」—— 对齐 0.2.3 `sidebar-right` 的 `ExpandButton`（面板收起时
- *     只留一个展开钮）与 `PanelChrome`（面板展开时的全屏 / 收起 / 关闭）。
+ *   - `HeaderUtilities`：`conversation.session.header.utilities` 的「布局
+ *     控制组」—— 对齐 dsh 0.2.3「开始」页右上角的三钮组：左栏开关 /
+ *     专注模式（全屏）/ 右侧面板开关。
  *
  * 标题、预设 chip 与 tabs 仍由框架自己的头部渲染，避免重复实现面包屑与预设
  * 选择，也保留后台任务入口。
@@ -18,14 +18,12 @@
 
 import React from 'react'
 import * as P from '@deepseek-ai/dsh-client-ui-primitives'
+import { getFocusMode, subscribeFocusMode } from '@/features/layout/focus-mode'
+import { toggleFocusMode, toggleLeftSidebar, toggleRightSidebar } from '@/features/layout/layout-controls'
 import {
-  closeRightPanel,
-  closeTab,
   getRightPanel,
-  openRightPanel,
   subscribeRightPanel,
   toggleFullscreen,
-  toggleRightPanel,
 } from '@/features/preview/right-panel-store'
 
 /**
@@ -124,36 +122,79 @@ export function ModeChip({ sessionId, api, t, useSessions }: ModeChipProps): Rea
 }
 
 /* ------------------------------------------------------------------ *
- * 会话头右上角：右侧面板（「开始」）控制组
+ * 会话头右上角：布局控制组（左栏 / 专注模式 / 右栏）
  *
- * 对齐 0.2.3 `sidebar-right`：
- *   - 面板收起时只留一个「展开」钮（ExpandButton，左栏面板图标的镜像）；
- *   - 面板展开时给出「全屏 / 收起 / 关闭」三钮（PanelChrome + 关闭）。
- * 面板本体（`preview/RightPanel.tsx`）头部也有同样三钮，两处共用
- * `right-panel-store` 的同一份状态。
+ * 对齐 dsh 0.2.3「开始」页右上角的三钮组：
+ *   ① 左栏开关（`IconPanelLeftOutline16` 形态）→ 框架 `layout.toggleSidebar`；
+ *   ② 专注模式（四角括号）→ 隐藏左右栏、对话列占满窗口（`layout/focus-mode`）；
+ *   ③ 右栏开关（① 的镜像）→ `preview` 的「开始」面板。
+ *
+ * 三个钮始终成组渲染（不再分「收起态一个 / 展开态三个」），激活态用
+ * `data-active` 表示：左栏展开 / 专注模式 / 面板展开。
  *
  * 交互对齐框架：悬停出 Tooltip（bottom / 500ms），并支持
- * `Ctrl+Alt+B`（开关面板）与 `Ctrl+Alt+Enter`（全屏）两个快捷键。
+ * `Ctrl+Alt+B`（开关右栏）、`Ctrl+Alt+F`（专注模式）、
+ * `Ctrl+Alt+Enter`（右栏全屏）与 `Esc`（退出专注模式）。
  * ------------------------------------------------------------------ */
 
-/** 面板开关快捷键（对齐框架 `sidebar.right.toggle` 的 Windows 桌面默认）。 */
-const TOGGLE_KEYS = 'Ctrl+Alt+B'
-/** 全屏切换快捷键（对齐框架 `pane.fullscreen.toggle` 的 Windows 桌面默认）。 */
+/** 右栏开关快捷键（对齐框架 `sidebar.right.toggle` 的 Windows 桌面默认）。 */
+const TOGGLE_PANEL_KEYS = 'Ctrl+Alt+B'
+/** 专注模式快捷键。 */
+const TOGGLE_FOCUS_KEYS = 'Ctrl+Alt+F'
+/** 右栏全屏快捷键（对齐框架 `pane.fullscreen.toggle` 的 Windows 桌面默认）。 */
 const FULLSCREEN_KEYS = 'Ctrl+Alt+Enter'
 
 function useRightPanel(): ReturnType<typeof getRightPanel> {
   return React.useSyncExternalStore(subscribeRightPanel, getRightPanel, getRightPanel)
 }
 
-/** 全局快捷键：Ctrl+Alt+B 开关面板、Ctrl+Alt+Enter 切全屏（对齐框架）。 */
-function usePanelShortcuts(): void {
+function useFocusMode(): ReturnType<typeof getFocusMode> {
+  return React.useSyncExternalStore(subscribeFocusMode, getFocusMode, getFocusMode)
+}
+
+/** 左栏折叠态：读框架写在 frame 上的语义属性 `data-sidebar-collapsed`。 */
+function readSidebarCollapsed(): boolean {
+  return typeof document !== 'undefined' && document.querySelector('[data-sidebar-collapsed]') !== null
+}
+
+function useSidebarCollapsed(): boolean {
+  const [collapsed, setCollapsed] = React.useState<boolean>(readSidebarCollapsed)
+  React.useEffect(() => {
+    const sync = (): void => setCollapsed(readSidebarCollapsed())
+    sync()
+    const observer = new MutationObserver(sync)
+    observer.observe(document.body, {
+      attributes: true,
+      subtree: true,
+      attributeFilter: ['data-sidebar-collapsed'],
+    })
+    return () => {
+      observer.disconnect()
+    }
+  }, [])
+  return collapsed
+}
+
+/** 全局快捷键：右栏开关 / 专注模式 / 右栏全屏 / Esc 退出专注模式。 */
+function useLayoutShortcuts(): void {
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        if (getFocusMode().focus) {
+          event.preventDefault()
+          toggleFocusMode()
+        }
+        return
+      }
       if (!event.ctrlKey || !event.altKey || event.metaKey) return
       if (event.code === 'KeyB') {
         event.preventDefault()
-        toggleRightPanel()
+        toggleRightSidebar()
+      } else if (event.code === 'KeyF') {
+        event.preventDefault()
+        toggleFocusMode()
       } else if (event.code === 'Enter') {
+        if (!getRightPanel().open) return
         event.preventDefault()
         toggleFullscreen()
       }
@@ -165,77 +206,81 @@ function usePanelShortcuts(): void {
 
 export function HeaderUtilities(): React.JSX.Element {
   const state = useRightPanel()
-  usePanelShortcuts()
+  const focus = useFocusMode()
+  const sidebarCollapsed = useSidebarCollapsed()
+  useLayoutShortcuts()
 
-  // 收起态：只留一个展开钮（框架 ExpandButton 的形态）。
-  if (!state.open) {
-    return (
-      <P.Tooltip label="展开右侧面板" side="bottom" delayMs={500}>
-        <button
-          type="button"
-          className="wx-hdr-panel"
-          data-wexora-panel-expand=""
-          aria-label="展开右侧面板"
-          aria-keyshortcuts={TOGGLE_KEYS}
-          onClick={openRightPanel}
-        >
-          <PanelGlyph />
-        </button>
-      </P.Tooltip>
-    )
-  }
-
-  const active = state.tabs.find((tab) => tab.id === state.activeId) ?? null
-  const modeLabel = state.fullscreen ? '退出全屏' : '全屏'
-  const closable = active !== null && active.kind !== 'guide'
+  const sidebarLabel = sidebarCollapsed ? '展开左栏' : '收起左栏'
+  const focusLabel = focus.focus ? '退出专注模式' : '专注模式（隐藏左右栏）'
+  const panelLabel = state.open ? '收起右侧面板' : '展开右侧面板（开始）'
 
   return (
-    <div className="wx-hdr-panel-group" data-wexora-panel-controls="">
-      <P.Tooltip label={modeLabel} side="bottom" delayMs={500}>
+    <div className="wx-hdr-layout" data-wexora-layout-controls="">
+      <P.Tooltip label={sidebarLabel} side="bottom" delayMs={500}>
         <button
           type="button"
-          className="wx-hdr-panel__btn"
-          aria-label={modeLabel}
-          aria-keyshortcuts={FULLSCREEN_KEYS}
-          onClick={toggleFullscreen}
+          className="wx-hdr-layout__btn"
+          data-wexora-layout="sidebar"
+          data-active={sidebarCollapsed ? 'false' : 'true'}
+          aria-label={sidebarLabel}
+          aria-pressed={!sidebarCollapsed}
+          onClick={toggleLeftSidebar}
         >
-          {state.fullscreen ? <ExitFullscreenGlyph /> : <FullscreenGlyph />}
+          <PanelLeftGlyph />
         </button>
       </P.Tooltip>
-      <P.Tooltip label="收起" side="bottom" delayMs={500}>
+      <P.Tooltip label={focusLabel} side="bottom" delayMs={500}>
         <button
           type="button"
-          className="wx-hdr-panel__btn"
-          aria-label="收起"
-          aria-keyshortcuts={TOGGLE_KEYS}
-          onClick={closeRightPanel}
+          className="wx-hdr-layout__btn"
+          data-wexora-layout="focus"
+          data-active={focus.focus ? 'true' : 'false'}
+          aria-label={focusLabel}
+          aria-pressed={focus.focus}
+          aria-keyshortcuts={TOGGLE_FOCUS_KEYS}
+          onClick={toggleFocusMode}
         >
-          <PanelGlyph />
+          <FullscreenGlyph />
         </button>
       </P.Tooltip>
-      <P.Tooltip label={closable ? '关闭' : '关闭面板'} side="bottom" delayMs={500}>
+      <P.Tooltip label={panelLabel} side="bottom" delayMs={500}>
         <button
           type="button"
-          className="wx-hdr-panel__btn"
-          aria-label={closable ? '关闭' : '关闭面板'}
-          onClick={() => {
-            if (closable) closeTab(active.id)
-            else closeRightPanel()
-          }}
+          className="wx-hdr-layout__btn"
+          data-wexora-layout="panel"
+          data-active={state.open ? 'true' : 'false'}
+          aria-label={panelLabel}
+          aria-pressed={state.open}
+          aria-keyshortcuts={TOGGLE_PANEL_KEYS}
+          onClick={toggleRightSidebar}
         >
-          <CloseGlyph />
+          <PanelRightGlyph />
         </button>
       </P.Tooltip>
     </div>
   )
 }
 
-/** 面板图标（左栏面板图标的镜像：分隔线在右侧，对齐框架 ExpandButton）。 */
-function PanelGlyph(): React.JSX.Element {
+/**
+ * 左栏开关图标。直接复用框架自己的 `IconPanelLeftOutline16`，保证与 dsh
+ * 侧栏折叠钮逐像素一致。
+ */
+function PanelLeftGlyph(): React.JSX.Element {
+  return <P.IconPanelLeftOutline16 size={15} />
+}
+
+/** 右栏开关图标：左栏图标的水平镜像（分隔线落在右侧 1/3）。 */
+function PanelRightGlyph(): React.JSX.Element {
   return (
     <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" stroke="currentColor" />
-      <path d="M10 2.5v11" stroke="currentColor" />
+      <g transform="translate(16 0) scale(-1 1)">
+        <path
+          fillRule="evenodd"
+          clipRule="evenodd"
+          d="M9.67272 0.522841C10.8339 0.522841 11.76 0.522714 12.4963 0.602493C13.2453 0.683657 13.8789 0.854248 14.4264 1.25197C14.7504 1.48739 15.0355 1.77247 15.2709 2.0965C15.6686 2.64394 15.8392 3.27758 15.9204 4.02655C16.0002 4.7629 16 5.68895 16 6.85014V9.14986C16 10.3111 16.0002 11.2371 15.9204 11.9735C15.8392 12.7224 15.6686 13.3561 15.2709 13.9035C15.0355 14.2275 14.7504 14.5126 14.4264 14.748C13.8789 15.1458 13.2453 15.3163 12.4963 15.3975C11.76 15.4773 10.8339 15.4772 9.67272 15.4772H6.3273C5.16611 15.4772 4.24006 15.4773 3.50371 15.3975C2.75474 15.3163 2.1211 15.1458 1.57366 14.748C1.24963 14.5126 0.964549 14.2275 0.729131 13.9035C0.331407 13.3561 0.160817 12.7224 0.0796529 11.9735C-0.000126137 11.2371 1.25338e-09 10.3111 1.25338e-09 9.14986V6.85014C1.25329e-09 5.68895 -0.000126137 4.7629 0.0796529 4.02655C0.160817 3.27758 0.331407 2.64394 0.729131 2.0965C0.964549 1.77247 1.24963 1.48739 1.57366 1.25197C2.1211 0.854248 2.75474 0.683657 3.50371 0.602493C4.24006 0.522714 5.16611 0.522841 6.3273 0.522841H9.67272ZM5.54303 1.88715V14.1118C5.78636 14.1128 6.04709 14.1169 6.3273 14.1169H9.67272C10.8639 14.1169 11.7032 14.1164 12.3493 14.0465C12.9824 13.9779 13.3497 13.8494 13.6268 13.6482C13.8354 13.4966 14.0195 13.3125 14.1711 13.1039C14.3723 12.8268 14.5007 12.4595 14.5693 11.8264C14.6393 11.1803 14.6398 10.341 14.6398 9.14986V6.85014C14.6398 5.65896 14.6393 4.81967 14.5693 4.1736C14.5007 3.54048 14.3723 3.17318 14.1711 2.89609C14.0195 2.68747 13.8354 2.50337 13.6268 2.35179C13.3497 2.1506 12.9824 2.02212 12.3493 1.95353C11.7032 1.88358 10.8639 1.88307 9.67272 1.88307H6.3273C6.04709 1.88307 5.78636 1.8862 5.54303 1.88715ZM4.1828 1.91166C3.99125 1.9216 3.8148 1.93577 3.65076 1.95353C3.01764 2.02212 2.65034 2.1506 2.37325 2.35179C2.16463 2.50337 1.98052 2.68747 1.82895 2.89609C1.62776 3.17318 1.49928 3.54048 1.43069 4.1736C1.36074 4.81967 1.36023 5.65896 1.36023 6.85014V9.14986C1.36023 10.341 1.36074 11.1803 1.43069 11.8264C1.49928 12.4595 1.62776 12.8268 1.82895 13.1039C1.98052 13.3125 2.16463 13.4966 2.37325 13.6482C2.65034 13.8494 3.01764 13.9779 3.65076 14.0465C3.81478 14.0642 3.99127 14.0774 4.1828 14.0873V1.91166Z"
+          fill="currentColor"
+        />
+      </g>
     </svg>
   )
 }
@@ -244,23 +289,6 @@ function FullscreenGlyph(): React.JSX.Element {
   return (
     <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <path d="M2.33 10.41V13.17C2.33 13.44 2.56 13.67 2.83 13.67H5.5V14.67H2.83C2 14.67 1.33 14 1.33 13.17V10.41H2.33ZM14.67 13.17C14.67 14 14 14.67 13.17 14.67H10.5V13.67H13.17C13.44 13.67 13.67 13.44 13.67 13.17V10.41H14.67V13.17ZM13.17 1.33C14 1.33 14.67 2 14.67 2.83V5.41H13.67V2.83C13.67 2.56 13.44 2.33 13.17 2.33H10.5V1.33H13.17ZM5.5 2.33H2.83C2.56 2.33 2.33 2.56 2.33 2.83V5.41H1.33V2.83C1.33 2 2 1.33 2.83 1.33H5.5V2.33Z" fill="currentColor" />
-    </svg>
-  )
-}
-
-function ExitFullscreenGlyph(): React.JSX.Element {
-  return (
-    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <path d="M9 2.5V6C9 6.27 9.11 6.52 9.29 6.71C9.48 6.89 9.73 7 10 7H13.5" stroke="currentColor" />
-      <path d="M7 13.5V10C7 9.73 6.89 9.48 6.71 9.29C6.52 9.11 6.27 9 6 9H2.5" stroke="currentColor" />
-    </svg>
-  )
-}
-
-function CloseGlyph(): React.JSX.Element {
-  return (
-    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
-      <path d="M3 3l10 10M13 3 3 13" />
     </svg>
   )
 }

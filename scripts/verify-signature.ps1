@@ -1,4 +1,4 @@
-# 检查打包产物的 Authenticode 签名（P0-16）。
+﻿# 检查打包产物的 Authenticode 签名（P0-16）。
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File scripts\verify-signature.ps1

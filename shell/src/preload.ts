@@ -70,15 +70,17 @@ const api = {
   /** 首次运行引导是否已看过（存主进程 userData，端口变化不影响）。 */
   getOnboardingSeen: () => ipcRenderer.invoke('wexora:onboarding-seen') as Promise<boolean>,
   setOnboardingSeen: () => ipcRenderer.send('wexora:onboarding-seen-set'),
+  /** 重置「已看过」标记，下次启动重新显示引导（设置页「重新运行引导」用）。 */
+  resetOnboardingSeen: () => ipcRenderer.invoke('wexora:onboarding-seen-reset') as Promise<void>,
   /** 插件市场账本（存主进程 userData，静态端口变化不丢）。 */
   getMarketState: (): Promise<unknown> => ipcRenderer.invoke('wexora:market-state'),
   setMarketState: (state: unknown): void => ipcRenderer.send('wexora:market-state-set', state),
   /**
-   * 「MCP 与技能」页：选择要导入的技能文件夹（可多选）。
-   * 返回 `{ canceled, paths }`；`paths` 是用户选中的绝对路径。
+   * 原生文件夹选择器。`title` 自定义标题，`multiSelections` 允许多选，
+   * `defaultPath` 指定初始目录。返回 `{ canceled, paths }`（绝对路径）。
    */
-  pickDirectory: (): Promise<{ canceled: boolean; paths: string[] }> =>
-    ipcRenderer.invoke('wexora:pick-directory') as Promise<{ canceled: boolean; paths: string[] }>,
+  pickDirectory: (options?: { title?: string; defaultPath?: string; multiSelections?: boolean }) =>
+    ipcRenderer.invoke('wexora:pick-directory', options) as Promise<{ canceled: boolean; paths: string[] }>,
   /** 选择要导入的技能 ZIP（可多选）。 */
   pickZipFile: (): Promise<{ canceled: boolean; paths: string[] }> =>
     ipcRenderer.invoke('wexora:pick-zip') as Promise<{ canceled: boolean; paths: string[] }>,

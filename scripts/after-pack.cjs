@@ -32,6 +32,37 @@ function signAndStrip(files) {
   }
 }
 
+/**
+ * 剥掉 exe 里已有的签名（证书表）。
+ *
+ * 启动器是本地 rustc 产物，可能被上一次打包签过名。electron-builder 之后会用
+ * rcedit 改它的版本资源，文件布局一变，旧的证书表偏移就指到文件中间去了 ——
+ * signtool 报 0x800700C1（ERROR_BAD_EXE_FORMAT），整个打包失败。
+ * 先剥干净，让 electron-builder 重新签。
+ */
+function stripSignature(file) {
+  if (!fs.existsSync(file)) return
+  const buf = fs.readFileSync(file)
+  if (buf.length < 0x40 || buf.toString('latin1', 0, 2) !== 'MZ') return
+  const pe = buf.readUInt32LE(0x3c)
+  if (pe + 24 + 2 > buf.length) return
+  const opt = pe + 24
+  const magic = buf.readUInt16LE(opt)
+  if (magic !== 0x10b && magic !== 0x20b) return
+  const dd = opt + (magic === 0x20b ? 112 : 96)
+  if (dd + 5 * 8 > buf.length) return
+  const entry = dd + 4 * 8
+  const offset = buf.readUInt32LE(entry)
+  const size = buf.readUInt32LE(entry + 4)
+  // 证书表的 rva 字段实际是文件偏移，且必须落在文件末尾
+  if (offset === 0 || size === 0 || offset >= buf.length) return
+  const out = Buffer.from(buf.subarray(0, offset))
+  out.writeUInt32LE(0, entry)
+  out.writeUInt32LE(0, entry + 4)
+  fs.writeFileSync(file, out)
+  console.log('[wexora] 已剥离旧签名：' + file)
+}
+
 module.exports = async function afterPack(context) {
   if (context.platform && context.platform.name !== 'win32') return
   const outDir = context.appOutDir
@@ -56,6 +87,7 @@ module.exports = async function afterPack(context) {
     )
   }
   fs.renameSync(coreExe, renamed)
+  stripSignature(launcher)
   fs.copyFileSync(launcher, coreExe)
   console.log('[wexora] 已安装沙箱兼容启动器：' + coreExe)
 

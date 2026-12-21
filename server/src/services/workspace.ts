@@ -99,6 +99,9 @@ export class WorkspaceService {
     const resolved = path.resolve(targetPath)
     const existing = this.records.find((r) => r.path === resolved)
     if (existing !== undefined) return { workspace: this.view(existing), created: false }
+    // 新建工作区时把目录建好：会话 cwd / list_dir / 预览器都直接按这个路径解析，
+    // 目录不存在会让首轮工具调用报 PATH_NOT_FOUND。
+    fs.mkdirSync(resolved, { recursive: true })
     const now = new Date().toISOString()
     const record: WorkspaceRecord = {
       workspaceId: `ws-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,

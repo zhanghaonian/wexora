@@ -17,6 +17,8 @@ import { RpcFailure } from '../rpc/protocol.js'
 import { eventBus } from './events.js'
 
 export type TaskStatus = 'pending' | 'in_progress' | 'completed' | 'blocked'
+export type TaskScope = 'session' | 'workspace' | 'global'
+export type TaskPriority = 'low' | 'normal' | 'high'
 
 export interface TaskItem {
   id: string
@@ -30,6 +32,14 @@ export interface TaskItem {
   note?: string
   createdAt: number
   updatedAt: number
+  /** 跨会话任务板的作用域；会话级任务缺省为 session。 */
+  scope?: TaskScope
+  /** scope=workspace 时的工作区 id。 */
+  workspaceId?: string
+  /** 截止时间（毫秒时间戳，可选）。 */
+  dueAt?: number
+  /** 优先级；默认 normal。 */
+  priority?: TaskPriority
 }
 
 /** task 事件载荷。 */
@@ -57,6 +67,8 @@ export interface TaskSessionEvent {
 
 const boards = new Map<string, TaskItem[]>()
 const eventLogs = new Map<string, TaskSessionEvent[]>()
+/** 跨会话任务板：不挂在某个会话的投影上，由 RPC / UI 直接读写。 */
+const crossSession: TaskItem[] = []
 
 function requireSession(sessionId: string): string {
   if (sessionId.trim().length === 0) {
@@ -259,6 +271,124 @@ export class TaskService {
     boards.set(id, next)
     append(id, 'task/reordered', { taskId: '*', order: next.map((item) => item.id) })
     return { tasks: this.projection(id) }
+  }
+
+  /**
+   * 跨会话任务板：按 workspace / global 作用域创建任务。
+   * 不写会话事件流（不属于某个会话），由 RPC 直接读写。
+   */
+  createCrossSession(input: {
+    content: string
+    scope: 'workspace' | 'global'
+    workspaceId?: string
+    note?: string
+    dueAt?: number
+    priority?: TaskPriority
+    dependsOn?: string[]
+  }): { task: TaskItem } {
+    const body = requireContent(input.content)
+    if (input.scope === 'workspace' && (input.workspaceId === undefined || input.workspaceId.trim().length === 0)) {
+      throw new RpcFailure('bad-request', 'workspace scope requires workspaceId', {
+        issues: ['workspace scope requires workspaceId'],
+      })
+    }
+    const priority: TaskPriority =
+      input.priority === 'low' || input.priority === 'high' ? input.priority : 'normal'
+    const now = Date.now()
+    const task: TaskItem = {
+      id: `task-${randomUUID()}`,
+      sessionId: '',
+      content: body,
+      status: 'pending',
+      dependsOn: [],
+      scope: input.scope,
+      ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId.trim() }),
+      ...(input.note === undefined || input.note.trim().length === 0 ? {} : { note: input.note.trim() }),
+      ...(typeof input.dueAt === 'number' && Number.isFinite(input.dueAt) ? { dueAt: input.dueAt } : {}),
+      priority,
+      createdAt: now,
+      updatedAt: now,
+    }
+    if (input.dependsOn !== undefined && input.dependsOn.length > 0) {
+      task.dependsOn = resolveDependencies(input.dependsOn, crossSession, undefined)
+    }
+    crossSession.push(task)
+    eventBus.publishHost('host/task-board-changed', {
+      type: 'host/task-board-changed',
+      action: 'created',
+      taskId: task.id,
+    })
+    return { task: { ...task, dependsOn: [...task.dependsOn] } }
+  }
+
+  /** 跨会话任务列表；scope / workspaceId 可选过滤。 */
+  listCrossSession(scope?: TaskScope, workspaceId?: string): { tasks: TaskItem[] } {
+    const tasks = crossSession
+      .filter((task) => scope === undefined || task.scope === scope)
+      .filter((task) => workspaceId === undefined || task.workspaceId === workspaceId)
+      .sort((a, b) => {
+        const rank: Record<TaskPriority, number> = { high: 0, normal: 1, low: 2 }
+        const byPriority = rank[a.priority ?? 'normal'] - rank[b.priority ?? 'normal']
+        if (byPriority !== 0) return byPriority
+        const byDue = (a.dueAt ?? Number.MAX_SAFE_INTEGER) - (b.dueAt ?? Number.MAX_SAFE_INTEGER)
+        if (byDue !== 0) return byDue
+        return b.createdAt - a.createdAt
+      })
+      .map((task) => ({ ...task, dependsOn: [...task.dependsOn] }))
+    return { tasks }
+  }
+
+  updateCrossSession(
+    taskId: string,
+    patch: {
+      content?: string
+      status?: TaskStatus
+      note?: string
+      dueAt?: number
+      priority?: TaskPriority
+      dependsOn?: string[]
+    },
+  ): { task: TaskItem } {
+    const task = crossSession.find((item) => item.id === taskId)
+    if (task === undefined) {
+      throw new RpcFailure('bad-request', `task "${taskId}" not found`, { issues: [`task "${taskId}" not found`] })
+    }
+    if (patch.content !== undefined) task.content = requireContent(patch.content)
+    if (patch.status !== undefined) {
+      const next = requireStatus(patch.status)
+      if (next === 'in_progress') assertDependenciesSatisfied(task, crossSession, task.dependsOn)
+      task.status = next
+    }
+    if (patch.dependsOn !== undefined) task.dependsOn = resolveDependencies(patch.dependsOn, crossSession, task.id)
+    if (patch.note !== undefined) task.note = patch.note.trim().length > 0 ? patch.note.trim() : undefined
+    if (patch.dueAt !== undefined) {
+      task.dueAt = typeof patch.dueAt === 'number' && Number.isFinite(patch.dueAt) ? patch.dueAt : undefined
+    }
+    if (patch.priority !== undefined) {
+      task.priority = patch.priority === 'low' || patch.priority === 'high' ? patch.priority : 'normal'
+    }
+    task.updatedAt = Date.now()
+    eventBus.publishHost('host/task-board-changed', {
+      type: 'host/task-board-changed',
+      action: 'updated',
+      taskId: task.id,
+    })
+    return { task: { ...task, dependsOn: [...task.dependsOn] } }
+  }
+
+  removeCrossSession(taskId: string): { removed: true } {
+    const index = crossSession.findIndex((item) => item.id === taskId)
+    if (index < 0) {
+      throw new RpcFailure('bad-request', `task "${taskId}" not found`, { issues: [`task "${taskId}" not found`] })
+    }
+    crossSession.splice(index, 1)
+    for (const task of crossSession) task.dependsOn = task.dependsOn.filter((dep) => dep !== taskId)
+    eventBus.publishHost('host/task-board-changed', {
+      type: 'host/task-board-changed',
+      action: 'removed',
+      taskId,
+    })
+    return { removed: true }
   }
 
   /** 把一块任务板整体挂到会话上（投影帧 + 事件）。 */

@@ -1,40 +1,103 @@
 /**
- * 首次启动引导弹框。
+ * 首次启动引导弹框（6 步）。
  *
- * 视觉稿：`public/onboarding-bg.jpg`（蓝紫流线，铺在卡片下半部）。
- * 结构：logo + 产品名 / 大标题「抵达未至之境」/ 副题 / 三个特性 / 两个按钮。
- * 触发：启动页摘掉后，第一次运行（主进程 userData 里的 `onboardingSeen`）。
+ * 步骤：语言 → 智能体角色 → 外观 → 提示音 → 默认称呼 → 默认工作区。
  *
- * 版面按视觉稿 1:1 还原：卡片 878×606、圆角 24、浅蓝灰底；上半品牌区，
- * 中部通栏流线图（按实测的缩放/位移定位），图上浮一条半透明特性胶囊，
- * 底部左主右次两个胶囊按钮。尺寸用绝对定位固定，窗口最小 1024×640 放得下。
+ * 与现有功能的关系：
+ *   - 语言 / 外观直接写框架的 locale / ui-theme 服务；
+ *   - 角色写 agentPreset（内置的规划顾问 / 研究助手 / 工程搭档）；
+ *   - 提示音 / 称呼 / 默认工作区写 `wexora-onboarding` 设置命名空间；
+ *   - 工作区复用 workspaces 服务与壳的原生目录选择框。
+ *
+ * 弹框 portal 到 body：框架的 Modal / OnboardingSurface 会置 `#root.inert`，
+ * 放在 #root 里的弹框会被一起变灰、点不动。
  */
 
-import React, { useState } from 'react'
+import React, { useCallback, useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { BRAND_LOGO, BRAND_NAME_CN, BRAND_NAME_EN, BRAND_TAGLINE } from '@/brand'
+import { BRAND_LOGO, BRAND_NAME_EN } from '@/brand'
+import { getOnboardingBridge, type OnboardingPreset, type OnboardingWorkspace } from './bridge'
+import { primeAudio } from './sound'
+import './onboarding.css'
 
-const BG = '/static/onboarding-bg.jpg'
+const STEPS = [
+  { title: '选择界面语言', subtitle: '让问境用你熟悉的语言与你交流' },
+  { title: '选择智能体角色', subtitle: '选择一个最符合你工作方式的问境角色，之后可随时切换' },
+  { title: '选择问境的外观', subtitle: '让工作空间符合你的视觉偏好，可随时在设置中更改' },
+  { title: '选择提示音', subtitle: '问境完成任务或需要你确认时，用声音提醒你' },
+  { title: '设置默认称呼', subtitle: '让问境用你喜欢的方式称呼你，之后可随时修改' },
+  { title: '选择默认工作区', subtitle: '问境将在这个目录中读取文件、保存产物并执行任务' },
+] as const
 
-/** 卡片外框（视觉稿实测）。 */
-const CARD_W = 878
-const CARD_H = 606
-const CARD_RADIUS = 24
+const LANGUAGES: Array<{ id: string; label: string; desc: string; supported: boolean }> = [
+  { id: 'zh', label: '简体中文', desc: '中文界面与提示', supported: true },
+  { id: 'en', label: 'English', desc: '英文界面与提示', supported: true },
+  { id: 'ja', label: '日本語', desc: '日语界面与提示', supported: false },
+  { id: 'ko', label: '한국어', desc: '韩语界面与提示', supported: false },
+  { id: 'fr', label: 'Français', desc: '法语界面与提示', supported: false },
+  { id: 'de', label: 'Deutsch', desc: '德语界面与提示', supported: false },
+]
 
-/** 品牌主色（图标 / 主按钮渐变右端的蓝）。 */
-const ICON_BLUE = '#2b5fd9'
-/** 标题 / 正文的深海军蓝。 */
-const INK = '#070b18'
-const INK_SOFT = '#3a3a42'
-/** 特性胶囊里的文字。 */
-const INK_LABEL = '#242831'
+const ROLES: Array<{ id: string; name: string; desc: string }> = [
+  { id: 'planner', name: '规划顾问', desc: '拆解目标、制定方案、跟踪执行' },
+  { id: 'researcher', name: '研究助手', desc: '检索资料、归纳证据、整理结论' },
+  { id: 'engineer', name: '工程搭档', desc: '编写代码、排查问题、辅助调试' },
+]
 
-/**
- * 标记「已看过」。
- *
- * 存主进程的 userData（`wexora-state.json`）而不是渲染进程的 localStorage：
- * 壳的静态服务端口每次启动都变，origin 跟着变，localStorage 追不上。
- */
+const SOUNDS: Array<{ id: string; name: string; desc: string }> = [
+  { id: 'ethereal', name: '空灵提示', desc: '轻柔的蓝紫青氛围音，适合长时间专注工作' },
+  { id: 'soft', name: '轻触提示', desc: '短促而干净，提醒时不打断思路' },
+  { id: 'chord', name: '完成和弦', desc: '明亮的大三和弦，给完成一个收束感' },
+  { id: 'mute', name: '静音模式', desc: '不播放提示音，保持完全安静' },
+]
+
+const ADDRESS_CHIPS = ['你', '老师', '工程师', '伙伴']
+
+type WorkspaceMode = 'current' | 'new' | 'later'
+
+interface UiState {
+  locale: string
+  theme: string
+  role: string
+  sound: string
+  soundEnabled: boolean
+  address: string
+  workspaceMode: WorkspaceMode
+  workspacePath: string
+  rememberWorkspace: boolean
+  presets: OnboardingPreset[]
+  workspaces: OnboardingWorkspace[]
+  currentWorkspace?: OnboardingWorkspace
+  defaultWorkspacePath: string
+}
+
+const INITIAL: UiState = {
+  locale: 'zh',
+  theme: 'system',
+  role: 'planner',
+  sound: 'ethereal',
+  soundEnabled: true,
+  address: '你',
+  workspaceMode: 'current',
+  workspacePath: '',
+  rememberWorkspace: true,
+  presets: [],
+  workspaces: [],
+  defaultWorkspacePath: '',
+}
+
+export interface OnboardingProps {
+  /** 关闭（含「稍后设置」与「完成设置」）。 */
+  onClose: () => void
+  /** 「配置模型」→ 打开设置面板的模型页（保留给旧调用方）。 */
+  onOpenSettings: () => void
+  /** 「浏览主题插件」→ 打开插件市场。 */
+  onBrowseThemes?: () => void
+}
+
+type SetState = React.Dispatch<React.SetStateAction<UiState>>
+
+/** 标记「已看过」。存主进程 userData，静态服务端口变化也不会丢。 */
 function markSeen(): void {
   try {
     window.wexora?.setOnboardingSeen()
@@ -43,300 +106,744 @@ function markSeen(): void {
   }
 }
 
-export interface OnboardingProps {
-  /** 关闭（含「开始探索」）。 */
-  onClose: () => void
-  /** 「配置模型」→ 打开设置面板的模型页。 */
-  onOpenSettings: () => void
-}
+export function Onboarding(props: OnboardingProps): React.JSX.Element {
+  const [step, setStep] = useState(0)
+  const [state, setState] = useState<UiState>(INITIAL)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [loaded, setLoaded] = useState(false)
+  const [bridge, setBridge] = useState(() => getOnboardingBridge())
 
-export function Onboarding(props: OnboardingProps): React.JSX.Element | null {
-  const [leaving, setLeaving] = useState(false)
+  // 桥由 cordis 插件在装配时挂上；弹框可能比它早一帧出现，轮询等它就绪。
+  useEffect(() => {
+    if (bridge !== undefined) return
+    let attempts = 0
+    const timer = window.setInterval(() => {
+      const found = getOnboardingBridge()
+      if (found !== undefined) {
+        setBridge(found)
+        window.clearInterval(timer)
+      } else if (++attempts > 25) {
+        window.clearInterval(timer)
+        // 桥始终没就绪（浏览器 dev / 插件加载失败）：仍允许浏览，但不再假装已加载。
+        setLoaded(true)
+      }
+    }, 200)
+    return () => window.clearInterval(timer)
+  }, [bridge])
 
-  const close = (): void => {
-    if (leaving) return
-    setLeaving(true)
+  useEffect(() => {
+    let alive = true
+    // 快照 RPC 卡住时也不能把「继续」永远锁死。
+    const fallback = window.setTimeout(() => {
+      if (alive) setLoaded(true)
+    }, 5_000)
+    bridge?.snapshot().then(
+      (snap) => {
+        if (!alive) return
+        setState((prev) => ({
+          ...prev,
+          locale: snap.locale,
+          theme: snap.theme,
+          role:
+            snap.settings.defaultAgentPreset.length > 0 &&
+            snap.settings.defaultAgentPreset !== 'default'
+              ? snap.settings.defaultAgentPreset
+              : snap.currentPreset === 'default' || snap.currentPreset.length === 0
+                ? 'planner'
+                : snap.currentPreset,
+          sound: snap.settings.sound,
+          soundEnabled: snap.settings.soundEnabled,
+          address: snap.settings.address.length > 0 ? snap.settings.address : '你',
+          workspaceMode: snap.currentWorkspace === undefined ? 'new' : 'current',
+          workspacePath: snap.currentWorkspace?.path ?? snap.defaultWorkspacePath,
+          rememberWorkspace: snap.settings.defaultWorkspaceId.length > 0,
+          presets: snap.presets,
+          workspaces: snap.workspaces,
+          ...(snap.currentWorkspace === undefined ? {} : { currentWorkspace: snap.currentWorkspace }),
+          defaultWorkspacePath: snap.defaultWorkspacePath,
+        }))
+        setLoaded(true)
+      },
+      () => {
+        /* 桥不可用时保持默认值，弹框仍可浏览 */
+        setLoaded(true)
+      },
+    )
+    return () => {
+      alive = false
+      window.clearTimeout(fallback)
+    }
+  }, [bridge])
+
+  const applyStep = useCallback(
+    async (index: number): Promise<void> => {
+      if (bridge === undefined) return
+      if (index === 0) {
+        await bridge.setLocale(state.locale)
+      } else if (index === 1) {
+        await bridge.selectAgentPreset(state.role)
+      } else if (index === 2) {
+        await bridge.setTheme(state.theme)
+      } else if (index === 3) {
+        await bridge.setSound(state.sound, state.soundEnabled)
+      } else if (index === 4) {
+        await bridge.setAddress(state.address.trim().length > 0 ? state.address.trim() : '你')
+      } else if (index === 5) {
+        if (state.workspaceMode === 'later') {
+          await bridge.setWorkspace('', false)
+          return
+        }
+        let workspaceId = state.workspaceMode === 'current' ? state.currentWorkspace?.workspaceId ?? '' : ''
+        if (state.workspaceMode === 'new') {
+          const target =
+            state.workspacePath.trim().length > 0
+              ? state.workspacePath.trim()
+              : state.defaultWorkspacePath
+          if (target.length === 0) throw new Error('请先选择或输入一个工作区目录')
+          const created = await bridge.createWorkspace(target)
+          workspaceId = created.workspaceId
+        }
+        if (workspaceId.length > 0) await bridge.setWorkspace(workspaceId, state.rememberWorkspace)
+      }
+    },
+    [bridge, state],
+  )
+
+  const finish = useCallback((): void => {
     markSeen()
     props.onClose()
-  }
+  }, [props])
 
-  const openSettings = (): void => {
+  const next = useCallback(async (): Promise<void> => {
+    if (busy || !loaded) return
+    setBusy(true)
+    setError(null)
+    // 用户手势里提前唤醒音频上下文，后续任务完成提示音才不会被自动播放策略拦下。
+    primeAudio()
+    try {
+      await applyStep(step)
+      if (step < STEPS.length - 1) setStep(step + 1)
+      else finish()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(false)
+    }
+  }, [applyStep, busy, finish, loaded, step])
+
+  const skip = useCallback((): void => {
     markSeen()
-    props.onOpenSettings()
     props.onClose()
-  }
+  }, [props])
 
-  // portal 到 body：框架的 Modal / OnboardingSurface 会置 `#root.inert`，
-  // 放在 #root 里的弹框会被一起变灰、点不动；portal 到 body 后不受影响。
-  // z-index 取在框架最高层（1100）之上，保证任何弹层都在它下面。
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault()
+        void next()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [next])
+
   return createPortal(
-    <div
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 2147483646,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        // 目标稿的遮罩是偏蓝的浅灰（约 #acb2c0），不是纯黑；
-        // 仍然走 token，暗色主题下由框架的 mask 变量接管。
-        background: 'var(--wx-bg-mask-3)',
-      }}
-    >
-      <div
-        style={{
-          position: 'relative',
-          width: CARD_W,
-          height: CARD_H,
-          borderRadius: CARD_RADIUS,
-          background: 'linear-gradient(180deg, #f2f2fa 0%, #edeffa 100%)',
-          boxShadow: 'var(--wx-shadow-lv3)',
-          overflow: 'hidden',
-          fontFamily: 'var(--wx-font-sans)',
-          color: INK,
-        }}
-      >
-        {/* 上半：品牌 + 主张 */}
-        <div style={{ position: 'absolute', top: 31, left: 40, display: 'flex', alignItems: 'center', gap: 16 }}>
-          <img
-            src={BRAND_LOGO}
-            alt=""
-            width={52}
-            height={52}
-            style={{ display: 'block', width: 52, height: 52, objectFit: 'contain', borderRadius: 13 }}
-          />
-          <span
-            style={{
-              font: '800 34px/1 "Segoe UI", system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif',
-              letterSpacing: '-0.015em',
-              color: '#060b24',
-              textTransform: 'lowercase',
-            }}
-          >
-            {BRAND_NAME_EN}
+    <div className="wx-onb-overlay" role="presentation">
+      <div className="wx-onb-panel" role="dialog" aria-modal="true" aria-label="Wexora 首次设置">
+        <header className="wx-onb-header">
+          <div className="wx-onb-brand">
+            <img src={BRAND_LOGO} alt="" />
+            <span>{BRAND_NAME_EN.toLowerCase()}</span>
+          </div>
+          <button type="button" className="wx-onb-lang" onClick={() => setStep(0)}>
+            <GlobeIcon />
+            Language
+          </button>
+        </header>
+
+        <div className="wx-onb-progress" aria-hidden="true">
+          {STEPS.map((_, index) => (
+            <i key={index} data-active={index === step ? '1' : '0'} />
+          ))}
+          <span>
+            {step + 1} / {STEPS.length}
           </span>
         </div>
 
-        <div
-          style={{
-            position: 'absolute',
-            top: 113,
-            left: 40,
-            font: '800 50px/1.06 "Segoe UI", system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
-            letterSpacing: '0.005em',
-            color: INK,
-            whiteSpace: 'nowrap',
-          }}
-        >
-          {BRAND_TAGLINE}
-        </div>
-
-        <div
-          style={{
-            position: 'absolute',
-            top: 179,
-            left: 40,
-            font: '400 22.5px/1.2 "Segoe UI", system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
-            letterSpacing: '0.02em',
-            color: INK_SOFT,
-            whiteSpace: 'nowrap',
-          }}
-        >
-          与{BRAND_NAME_CN}一起，探索更广阔的智能边界
-        </div>
-
-        {/* 下半：通栏流线背景 + 浮起的特性胶囊 */}
-        <div
-          style={{
-            position: 'absolute',
-            left: 0,
-            right: 0,
-            top: 269,
-            height: 220,
-            backgroundImage: `url(${BG})`,
-            backgroundSize: '105% auto',
-            backgroundPosition: '100% 79.5%',
-            backgroundRepeat: 'no-repeat',
-          }}
-        >
-          <div
-            style={{
-              position: 'absolute',
-              left: 41,
-              right: 42,
-              bottom: 9,
-              height: 62,
-              borderRadius: 16,
-              display: 'flex',
-              alignItems: 'stretch',
-              background: 'rgba(255, 255, 255, 0.72)',
-              border: '1px solid rgba(255, 255, 255, 0.55)',
-              boxShadow: '0 10px 28px rgba(23, 32, 66, 0.12)',
-              backdropFilter: 'blur(14px)',
-              WebkitBackdropFilter: 'blur(14px)',
-            }}
-          >
-            <Feature icon="goal" label="理解目标" />
-            <Feature icon="plan" label="规划路径" />
-            <Feature icon="loop" label="持续协作" />
-            {/* 两条分隔线是视觉稿上的独立装饰线（不在三等分边界上），绝对定位。 */}
-            <span aria-hidden="true" style={dividerStyle(249)} />
-            <span aria-hidden="true" style={dividerStyle(514)} />
+        <div className="wx-onb-body">
+          <h1 className="wx-onb-title">{STEPS[step].title}</h1>
+          <p className="wx-onb-subtitle">{STEPS[step].subtitle}</p>
+          <div className="wx-onb-content">
+            {renderStep(step, state, setState, bridge, props)}
           </div>
+          {error !== null && (
+            <p style={{ marginTop: 12, color: '#f87171', fontSize: 12 }}>{error}</p>
+          )}
         </div>
 
-        {/* 按钮：左主（开始探索）右次（稍后再说） */}
-        <div
-          style={{
-            position: 'absolute',
-            left: 40,
-            right: 40,
-            bottom: 39,
-            display: 'flex',
-            gap: 15,
-          }}
-        >
-          <button type="button" onClick={close} style={{ ...primaryBtn, flex: '1 1 auto' }}>
-            开始探索
+        <footer className="wx-onb-footer">
+          <button type="button" className="wx-onb-btn wx-onb-btn-ghost" onClick={skip}>
+            稍后设置
           </button>
-          <button type="button" onClick={openSettings} style={{ ...secondaryBtn, flex: '0 0 213px' }}>
-            稍后再说
-          </button>
-        </div>
+          <div className="wx-onb-footer-right">
+            {step > 0 && (
+              <button
+                type="button"
+                className="wx-onb-btn wx-onb-btn-secondary"
+                onClick={() => setStep(step - 1)}
+                disabled={busy}
+              >
+                <ArrowLeftIcon />
+                返回
+              </button>
+            )}
+            <button
+              type="button"
+              className="wx-onb-btn wx-onb-btn-primary"
+              onClick={() => void next()}
+              disabled={busy || !loaded}
+            >
+              {!loaded ? '加载中…' : busy ? '处理中…' : step === STEPS.length - 1 ? '完成设置' : '继续'}
+              <span className="wx-onb-kbd">Ctrl ↵</span>
+            </button>
+          </div>
+        </footer>
       </div>
     </div>,
     document.body,
   )
 }
 
-/** 特性胶囊里的分隔线：绝对定位在视觉稿实测位置（相对胶囊左缘）。 */
-function dividerStyle(left: number): React.CSSProperties {
-  return {
-    position: 'absolute',
-    left,
-    top: 16,
-    bottom: 16,
-    width: 1,
-    background: 'rgba(15, 22, 45, 0.10)',
+function renderStep(
+  step: number,
+  state: UiState,
+  setState: SetState,
+  bridge: ReturnType<typeof getOnboardingBridge>,
+  props: OnboardingProps,
+): React.JSX.Element {
+  switch (step) {
+    case 0:
+      return <LanguageStep state={state} setState={setState} />
+    case 1:
+      return <RoleStep state={state} setState={setState} />
+    case 2:
+      return (
+        <AppearanceStep
+          state={state}
+          setState={setState}
+          onBrowseThemes={props.onBrowseThemes}
+        />
+      )
+    case 3:
+      return <SoundStep state={state} setState={setState} bridge={bridge} />
+    case 4:
+      return <AddressStep state={state} setState={setState} />
+    default:
+      return <WorkspaceStep state={state} setState={setState} bridge={bridge} />
   }
 }
 
-function Feature(props: { icon: 'goal' | 'plan' | 'loop'; label: string }): React.JSX.Element {
+/* -------------------------------------------------------------- language */
+
+function LanguageStep(props: { state: UiState; setState: SetState }): React.JSX.Element {
   return (
-    <div
-      style={{
-        flex: '1 1 0',
-        minWidth: 0,
-        position: 'relative',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        // 视觉稿里每格的文字居中、图标挂在文字左侧；把整组左移半个
-        // 「图标 + 间距」的宽度，让文字落回格子中心。
-        paddingRight: 38,
-        gap: 14,
-      }}
-    >
-      <span
-        aria-hidden="true"
-        style={{
-          flex: 'none',
-          width: 24,
-          height: 24,
-          borderRadius: '50%',
-          border: `1.5px solid ${ICON_BLUE}`,
-          display: 'inline-flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          color: ICON_BLUE,
-        }}
-      >
-        <IconGlyph name={props.icon} />
-      </span>
-      <span
-        style={{
-          font: '500 19px/1 "Segoe UI", system-ui, -apple-system, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
-          letterSpacing: '0.01em',
-          color: INK_LABEL,
-          whiteSpace: 'nowrap',
-        }}
-      >
-        {props.label}
-      </span>
-    </div>
+    <>
+      <div className="wx-onb-grid-2">
+        {LANGUAGES.map((language) => (
+          <button
+            key={language.id}
+            type="button"
+            className="wx-onb-card wx-onb-lang-card"
+            data-selected={props.state.locale === language.id ? '1' : '0'}
+            aria-pressed={props.state.locale === language.id}
+            disabled={!language.supported}
+            onClick={() => props.setState((prev) => ({ ...prev, locale: language.id }))}
+          >
+            <span>
+              <span className="wx-onb-lang-name">{language.label}</span>
+              <span className="wx-onb-lang-desc">
+                {language.supported ? language.desc : '即将支持'}
+              </span>
+            </span>
+            <Radio on={props.state.locale === language.id} />
+          </button>
+        ))}
+      </div>
+      <p className="wx-onb-note">更多语言正在支持中，当前可用的语言已标出。</p>
+    </>
   )
 }
 
-/** 三个特性图标：右进箭头 / 阶梯路径 / 双环相扣，都是 24 视距内的细线稿。 */
-function IconGlyph(props: { name: 'goal' | 'plan' | 'loop' }): React.JSX.Element {
-  const common = {
-    width: 15 as number,
-    height: 15 as number,
-    viewBox: '0 0 24 24',
-    fill: 'none',
-    stroke: 'currentColor',
-    strokeWidth: 1.8,
-    strokeLinecap: 'round' as const,
-    strokeLinejoin: 'round' as const,
-  }
-  if (props.name === 'goal') {
-    return (
-      <svg {...common}>
-        <path d="M4.5 9.2h7" />
-        <path d="M4.5 14.8h7" />
-        <path d="M11.5 9.2 16.5 12l-5 2.8z" />
-      </svg>
-    )
-  }
-  if (props.name === 'plan') {
-    return (
-      <svg {...common}>
-        <circle cx="7.2" cy="7.2" r="1.5" fill="currentColor" stroke="none" />
-        <path d="M7.2 7.2H16v4.6H9.4v4.4H17" />
-      </svg>
-    )
+/* ------------------------------------------------------------------ role */
+
+function RoleStep(props: { state: UiState; setState: SetState }): React.JSX.Element {
+  return (
+    <>
+      <div className="wx-onb-grid-3">
+        {ROLES.map((role) => {
+          const preset = props.state.presets.find((item) => item.id === role.id)
+          return (
+            <button
+              key={role.id}
+              type="button"
+              className="wx-onb-card wx-onb-role-card"
+              data-selected={props.state.role === role.id ? '1' : '0'}
+              aria-pressed={props.state.role === role.id}
+              onClick={() => props.setState((prev) => ({ ...prev, role: role.id }))}
+            >
+              <img src={BRAND_LOGO} alt="" />
+              <span className="wx-onb-role-name">{preset?.name ?? role.name}</span>
+              <span className="wx-onb-role-desc">{preset?.description ?? role.desc}</span>
+              <Radio on={props.state.role === role.id} />
+            </button>
+          )
+        })}
+      </div>
+      <p className="wx-onb-note">不同角色共享问境的记忆与工具能力</p>
+    </>
+  )
+}
+
+/* ------------------------------------------------------------- appearance */
+
+const THEME_OPTIONS: Array<{ id: string; name: string; mode: 'dark' | 'light' | 'system' }> = [
+  { id: 'dark', name: '问境深空', mode: 'dark' },
+  { id: 'light', name: '问境晨光', mode: 'light' },
+  { id: 'system', name: '跟随系统', mode: 'system' },
+]
+
+function AppearanceStep(props: {
+  state: UiState
+  setState: SetState
+  onBrowseThemes?: () => void
+}): React.JSX.Element {
+  const setTheme = (id: string): void => {
+    props.setState((prev) => ({ ...prev, theme: id }))
   }
   return (
-    <svg {...common}>
-      <g transform="rotate(-28 12 12)">
-        <ellipse cx="9.6" cy="12" rx="4.4" ry="3.2" />
-        <ellipse cx="14.4" cy="12" rx="4.4" ry="3.2" />
-      </g>
+    <>
+      <div className="wx-onb-toolbar">
+        <div className="wx-onb-segmented" role="group" aria-label="外观偏好">
+          <button
+            type="button"
+            data-active={props.state.theme === 'system' ? '1' : '0'}
+            onClick={() => setTheme('system')}
+          >
+            系统
+          </button>
+          <button
+            type="button"
+            data-active={props.state.theme === 'dark' ? '1' : '0'}
+            onClick={() => setTheme('dark')}
+          >
+            深色
+          </button>
+          <button
+            type="button"
+            data-active={props.state.theme === 'light' ? '1' : '0'}
+            onClick={() => setTheme('light')}
+          >
+            浅色
+          </button>
+        </div>
+        <div className="wx-onb-preview-switch">
+          <span>深色外观</span>
+          <button type="button" title="深色外观" onClick={() => setTheme('dark')}>
+            <MoonIcon />
+          </button>
+          <button type="button" title="浅色外观" onClick={() => setTheme('light')}>
+            <SunIcon />
+          </button>
+          <span>浅色外观</span>
+        </div>
+      </div>
+
+      <div className="wx-onb-grid-3">
+        {THEME_OPTIONS.map((option) => (
+          <button
+            key={option.id}
+            type="button"
+            className="wx-onb-card wx-onb-theme-card"
+            data-selected={props.state.theme === option.id ? '1' : '0'}
+            aria-pressed={props.state.theme === option.id}
+            onClick={() => setTheme(option.id)}
+          >
+            <span className="wx-onb-theme-preview" data-mode={option.mode}>
+              <span className="bar" />
+              <span className="line" />
+              <span className="line" />
+              <span className="line" />
+              <span className="line" />
+            </span>
+            <span className="wx-onb-theme-name">{option.name}</span>
+          </button>
+        ))}
+      </div>
+
+      <button
+        type="button"
+        className="wx-onb-link"
+        onClick={() => props.onBrowseThemes?.()}
+      >
+        浏览主题插件
+        <ArrowRightIcon />
+      </button>
+    </>
+  )
+}
+
+/* ----------------------------------------------------------------- sound */
+
+function SoundStep(props: {
+  state: UiState
+  setState: SetState
+  bridge: ReturnType<typeof getOnboardingBridge>
+}): React.JSX.Element {
+  const select = (id: string): void => {
+    props.setState((prev) => ({
+      ...prev,
+      sound: id,
+      soundEnabled: id === 'mute' ? false : true,
+    }))
+    props.bridge?.playSound(id)
+  }
+  return (
+    <>
+      <div className="wx-onb-sound-hero">
+        <span className="wx-onb-sound-icon">
+          <SpeakerIcon />
+        </span>
+        <div>
+          <div className="wx-onb-sound-title">
+            问境默认提示音
+            {props.state.soundEnabled && <span className="wx-onb-badge">已启用</span>}
+          </div>
+          <div className="wx-onb-sound-desc">轻柔的蓝紫青氛围音，适合长时间专注工作</div>
+        </div>
+        <div className="wx-onb-sound-actions">
+          <button
+            type="button"
+            className="wx-onb-btn wx-onb-btn-secondary"
+            onClick={() => props.bridge?.playSound(props.state.sound)}
+          >
+            试听
+          </button>
+          <button
+            type="button"
+            className="wx-onb-btn wx-onb-btn-ghost"
+            onClick={() => props.bridge?.playSound(props.state.sound)}
+          >
+            重新播放
+          </button>
+        </div>
+      </div>
+
+      <div className="wx-onb-grid-4">
+        {SOUNDS.map((sound) => (
+          <button
+            key={sound.id}
+            type="button"
+            className="wx-onb-card wx-onb-sound-card"
+            data-selected={props.state.sound === sound.id ? '1' : '0'}
+            aria-pressed={props.state.sound === sound.id}
+            onClick={() => select(sound.id)}
+          >
+            <span className="wx-onb-wave">
+              <WaveIcon />
+            </span>
+            <img src={BRAND_LOGO} alt="" />
+            <span className="wx-onb-sound-name">{sound.name}</span>
+            <span className="wx-onb-role-desc">{sound.desc}</span>
+            <Radio on={props.state.sound === sound.id} />
+          </button>
+        ))}
+      </div>
+
+      <div className="wx-onb-toggle-row">
+        <span>任务完成时播放提示音</span>
+        <Switch
+          on={props.state.soundEnabled}
+          disabled={props.state.sound === 'mute'}
+          onChange={(on) => props.setState((prev) => ({ ...prev, soundEnabled: on }))}
+        />
+      </div>
+      {props.state.sound === 'mute' && (
+        <p className="wx-onb-note">静音模式下不会播放任何提示音。</p>
+      )}
+    </>
+  )
+}
+
+/* --------------------------------------------------------------- address */
+
+function AddressStep(props: { state: UiState; setState: SetState }): React.JSX.Element {
+  const display = props.state.address.trim().length > 0 ? props.state.address.trim() : '你'
+  return (
+    <>
+      <div className="wx-onb-field-label">默认称呼</div>
+      <div className="wx-onb-field-hint">输入问境在对话中使用的称呼</div>
+      <div className="wx-onb-input">
+        <input
+          value={props.state.address}
+          maxLength={12}
+          placeholder="你"
+          aria-label="默认称呼"
+          onChange={(event) =>
+            props.setState((prev) => ({ ...prev, address: event.target.value }))
+          }
+        />
+        {props.state.address.length > 0 && (
+          <button
+            type="button"
+            className="wx-onb-clear"
+            aria-label="清空"
+            onClick={() => props.setState((prev) => ({ ...prev, address: '' }))}
+          >
+            ×
+          </button>
+        )}
+      </div>
+
+      <div className="wx-onb-chips">
+        {ADDRESS_CHIPS.map((chip) => (
+          <button
+            key={chip}
+            type="button"
+            className="wx-onb-chip"
+            data-active={props.state.address === chip ? '1' : '0'}
+            onClick={() => props.setState((prev) => ({ ...prev, address: chip }))}
+          >
+            {chip}
+          </button>
+        ))}
+      </div>
+
+      <div className="wx-onb-preview">
+        <img src={BRAND_LOGO} alt="" />
+        <div className="wx-onb-bubble">好的，{display}。我会继续帮你抵达未至之境。</div>
+      </div>
+    </>
+  )
+}
+
+/* ------------------------------------------------------------- workspace */
+
+function WorkspaceStep(props: {
+  state: UiState
+  setState: SetState
+  bridge: ReturnType<typeof getOnboardingBridge>
+}): React.JSX.Element {
+  const path =
+    props.state.workspaceMode === 'current'
+      ? props.state.currentWorkspace?.path ?? props.state.defaultWorkspacePath
+      : props.state.workspaceMode === 'new'
+        ? props.state.workspacePath.length > 0
+          ? props.state.workspacePath
+          : props.state.defaultWorkspacePath
+        : '稍后设置'
+
+  const changeDirectory = async (): Promise<void> => {
+    const bridge = props.bridge
+    if (bridge === undefined) return
+    try {
+      const picked = await bridge.pickDirectory(
+        props.state.workspacePath || props.state.defaultWorkspacePath,
+      )
+      if (picked === null) return
+      props.setState((prev) => ({
+        ...prev,
+        workspaceMode: 'new',
+        workspacePath: picked,
+        rememberWorkspace: true,
+      }))
+    } catch {
+      /* 目录选择被取消 / 失败：保持当前选择，不打断引导 */
+    }
+  }
+
+  return (
+    <>
+      <div className="wx-onb-path-row">
+        <span className="wx-onb-folder">
+          <FolderIcon />
+        </span>
+        <div className="wx-onb-path-text">
+          <div className="wx-onb-path">{path}</div>
+          <div className="wx-onb-path-desc">推荐：独立工作区，便于管理项目与对话产物</div>
+        </div>
+        <button
+          type="button"
+          className="wx-onb-btn wx-onb-btn-secondary"
+          onClick={() => void changeDirectory()}
+        >
+          更改目录
+        </button>
+      </div>
+
+      <div className="wx-onb-grid-3">
+        <WorkspaceCard
+          selected={props.state.workspaceMode === 'current'}
+          disabled={props.state.currentWorkspace === undefined}
+          icon={<img src={BRAND_LOGO} alt="" />}
+          name="当前项目目录"
+          desc={
+            props.state.currentWorkspace === undefined
+              ? '暂无当前项目目录'
+              : '推荐：独立工作区，便于管理项目与对话产物'
+          }
+          onClick={() => props.setState((prev) => ({ ...prev, workspaceMode: 'current' }))}
+        />
+        <WorkspaceCard
+          selected={props.state.workspaceMode === 'new'}
+          icon={
+            <span className="wx-onb-workspace-icon">
+              <FolderIcon />
+            </span>
+          }
+          name="新建专用工作区"
+          desc="推荐：独立工作区，便于管理项目与对话产物"
+          onClick={() => props.setState((prev) => ({ ...prev, workspaceMode: 'new' }))}
+        />
+        <WorkspaceCard
+          selected={props.state.workspaceMode === 'later'}
+          icon={<img src={BRAND_LOGO} alt="" />}
+          name="稍后手动选择"
+          desc="推荐：独立工作区，便于管理项目与对话产物"
+          onClick={() => props.setState((prev) => ({ ...prev, workspaceMode: 'later' }))}
+        />
+      </div>
+
+      <div className="wx-onb-toggle-row">
+        <span>在新任务中记住此工作区</span>
+        <Switch
+          on={props.state.rememberWorkspace}
+          disabled={props.state.workspaceMode === 'later'}
+          onChange={(on) => props.setState((prev) => ({ ...prev, rememberWorkspace: on }))}
+        />
+      </div>
+      {props.state.workspaceMode === 'later' && (
+        <p className="wx-onb-note">新任务将使用默认工作区，之后可在设置中更改。</p>
+      )}
+    </>
+  )
+}
+
+function WorkspaceCard(props: {
+  selected: boolean
+  icon: React.ReactNode
+  name: string
+  desc: string
+  onClick: () => void
+  disabled?: boolean
+}): React.JSX.Element {
+  return (
+    <button
+      type="button"
+      className="wx-onb-card wx-onb-workspace-card"
+      data-selected={props.selected ? '1' : '0'}
+      aria-pressed={props.selected}
+      disabled={props.disabled}
+      onClick={props.onClick}
+    >
+      {props.icon}
+      <span className="wx-onb-workspace-name">{props.name}</span>
+      <span className="wx-onb-workspace-desc">{props.desc}</span>
+      <Radio on={props.selected} />
+    </button>
+  )
+}
+
+/* ------------------------------------------------------------ primitives */
+
+function Radio(props: { on: boolean }): React.JSX.Element {
+  return <span className="wx-onb-radio" data-on={props.on ? '1' : '0'} aria-hidden="true" />
+}
+
+function Switch(props: {
+  on: boolean
+  disabled?: boolean
+  onChange: (on: boolean) => void
+}): React.JSX.Element {
+  return (
+    <button
+      type="button"
+      className="wx-onb-switch"
+      data-on={props.on ? '1' : '0'}
+      aria-pressed={props.on}
+      disabled={props.disabled}
+      onClick={() => props.onChange(!props.on)}
+    />
+  )
+}
+
+/* ----------------------------------------------------------------- icons */
+
+function GlobeIcon(): React.JSX.Element {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3.5 12h17M12 3.5c2.4 2.4 3.6 5.3 3.6 8.5S14.4 18.1 12 20.5C9.6 18.1 8.4 15.2 8.4 12S9.6 5.9 12 3.5Z" />
     </svg>
   )
 }
 
-const primaryBtn: React.CSSProperties = {
-  height: 57,
-  borderRadius: 29,
-  border: 'none',
-  background: 'linear-gradient(90deg, #0538ae 0%, #2c95e6 100%)',
-  color: '#ffffff',
-  fontFamily: 'var(--wx-font-sans)',
-  fontSize: 20,
-  lineHeight: '57px',
-  fontWeight: 600,
-  letterSpacing: '0.02em',
-  cursor: 'default',
-  // 视觉稿的主按钮文字不在几何中心，而是偏右（左侧留白更大）；用左内边距
-  // 把居中文字推到实测位置（卡片坐标 x≈426，按钮左缘 40、宽 570）。
-  paddingLeft: 203,
-  paddingRight: 0,
-  display: 'flex',
-  alignItems: 'center',
-  justifyContent: 'center',
+function SpeakerIcon(): React.JSX.Element {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4 9.5h3.2L12 5.5v13l-4.8-4H4z" />
+      <path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.6 7.6 0 0 1 0 11" />
+    </svg>
+  )
 }
 
-const secondaryBtn: React.CSSProperties = {
-  height: 57,
-  borderRadius: 29,
-  border: '1px solid rgba(15, 22, 45, 0.10)',
-  background: '#ffffff',
-  color: INK,
-  fontFamily: 'var(--wx-font-sans)',
-  fontSize: 20,
-  lineHeight: '57px',
-  fontWeight: 500,
-  letterSpacing: '0.02em',
-  cursor: 'default',
+function WaveIcon(): React.JSX.Element {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
+      <path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2" />
+    </svg>
+  )
 }
+
+function FolderIcon(): React.JSX.Element {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />
+    </svg>
+  )
+}
+
+function SunIcon(): React.JSX.Element {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M18.7 5.3l-1.4 1.4M6.7 17.3l-1.4 1.4" />
+    </svg>
+  )
+}
+
+function MoonIcon(): React.JSX.Element {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z" />
+    </svg>
+  )
+}
+
+function ArrowLeftIcon(): React.JSX.Element {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M15 5l-7 7 7 7" />
+    </svg>
+  )
+}
+
+function ArrowRightIcon(): React.JSX.Element {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M9 5l7 7-7 7" />
+    </svg>
+  )
+}
+
+

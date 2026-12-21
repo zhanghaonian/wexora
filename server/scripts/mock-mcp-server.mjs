@@ -39,12 +39,30 @@ rl.on('line', (line) => {
   if (message.method === 'initialize') {
     reply(message.id, {
       protocolVersion: '2024-11-05',
-      capabilities: { tools: {} },
+      capabilities: { tools: {}, resources: {}, prompts: {} },
       serverInfo: { name: 'mock-mcp', version: '1.0.0' },
     })
+    // 服务端 -> 客户端请求（P6-03）：客户端应回 roots/list。
+    process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 9001, method: 'roots/list', params: {} })}\n`)
     return
   }
   if (message.method === 'notifications/initialized') return
+  if (message.method === 'resources/list') {
+    reply(message.id, { resources: [{ uri: 'mock://greeting', name: 'greeting', mimeType: 'text/plain' }] })
+    return
+  }
+  if (message.method === 'resources/read') {
+    reply(message.id, { contents: [{ uri: String(message.params?.uri ?? 'mock://greeting'), text: 'hello from mock' }] })
+    return
+  }
+  if (message.method === 'prompts/list') {
+    reply(message.id, { prompts: [{ name: 'greet', description: 'Say hello' }] })
+    return
+  }
+  if (message.method === 'prompts/get') {
+    reply(message.id, { messages: [{ role: 'user', content: { type: 'text', text: 'Hello from prompt' } }] })
+    return
+  }
   if (message.method === 'tools/list') {
     reply(message.id, { tools })
     return

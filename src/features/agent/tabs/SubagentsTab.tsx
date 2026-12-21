@@ -39,6 +39,15 @@ export function SubagentsTab(props: SubagentsTabProps): React.ReactNode {
   const [error, setError] = React.useState('')
   const [notice, setNotice] = React.useState('')
   const [busy, setBusy] = React.useState(false)
+  const [trace, setTrace] = React.useState<
+    | {
+        entry: { childSessionId: string; label: string; status: string }
+        events: unknown[]
+        toolCalls: Array<{ callId: string; name: string; arguments: unknown }>
+        tokens: number
+      }
+    | undefined
+  >(undefined)
 
   const load = React.useCallback(async (): Promise<void> => {
     if (sessionId === undefined) {
@@ -68,6 +77,27 @@ export function SubagentsTab(props: SubagentsTabProps): React.ReactNode {
       .subagentInterrupt({ parentSessionId: sessionId, childSessionId })
       .then(() => {
         setNotice(t('subagentInterrupted'))
+        return load()
+      })
+      .catch((cause) => setError(messageOf(cause, t)))
+      .finally(() => setBusy(false))
+  }
+
+  const showTrace = (childSessionId: string): void => {
+    void host
+      .subagentTrace(childSessionId)
+      .then((value) => setTrace(value))
+      .catch((cause) => setError(messageOf(cause, t)))
+  }
+
+  const promote = (childSessionId: string): void => {
+    if (busy) return
+    setBusy(true)
+    void host
+      .subagentPromote(childSessionId)
+      .then(() => {
+        setNotice(t('subagentPromoted'))
+        setTrace(undefined)
         return load()
       })
       .catch((cause) => setError(messageOf(cause, t)))
@@ -124,9 +154,37 @@ export function SubagentsTab(props: SubagentsTabProps): React.ReactNode {
                     onClick={() => interrupt(row.id)}
                   />
                 )}
+                {row.kind === 'child' && (
+                  <>
+                    <AgentButton label={t('subagentTrace')} disabled={busy} onClick={() => showTrace(row.id)} />
+                    <AgentButton label={t('subagentPromote')} disabled={busy} onClick={() => promote(row.id)} />
+                  </>
+                )}
               </div>
             )
           })}
+        </div>
+      )}
+
+      {trace !== undefined && (
+        <div className="wx-agent-card" style={{ marginTop: 12 }}>
+          <div className="wx-agent-row">
+            <div className="wx-agent-row-main">
+              <span className="wx-agent-row-title">{trace.entry.label || trace.entry.childSessionId}</span>
+              <span className="wx-agent-row-meta">
+                {trace.entry.status}
+                {` · ${t('subagentTokens')}: ${trace.tokens}`}
+                {` · ${t('subagentToolCalls')}: ${trace.toolCalls.length}`}
+              </span>
+            </div>
+            <AgentButton label={t('close')} onClick={() => setTrace(undefined)} />
+          </div>
+          {trace.toolCalls.length > 0 && (
+            <details className="wx-agent-approval-args">
+              <summary>{t('subagentToolCalls')}</summary>
+              <pre>{JSON.stringify(trace.toolCalls, null, 2)}</pre>
+            </details>
+          )}
         </div>
       )}
     </section>

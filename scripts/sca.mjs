@@ -18,7 +18,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..')
 const allowHigh = process.argv.includes('--allow-high')
 
-const result = spawnSync('npm', ['audit', '--json'], {
+const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+const result = spawnSync(npmBin, ['audit', '--json'], {
   cwd: ROOT,
   encoding: 'utf8',
   windowsHide: true,
