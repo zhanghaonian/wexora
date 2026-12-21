@@ -6,6 +6,25 @@
   "main": "shell/dist/main.js",
   "author": "Wexora",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://gitee.com/ss-132121242/wexora.git"
+  },
+  "homepage": "https://gitee.com/ss-132121242/wexora",
+  "bugs": {
+    "url": "https://gitee.com/ss-132121242/wexora/issues"
+  },
+  "keywords": [
+    "agent",
+    "ai",
+    "electron",
+    "local-first",
+    "mcp",
+    "plugin-market"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "dev": "concurrently -k -n web,shell \"npm:dev:web\" \"npm:dev:shell\"",
     "dev:web": "vite",

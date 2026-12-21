@@ -1,0 +1,34 @@
+# 统一换行：仓库内存 LF，检出时按平台处理
+* text=auto eol=lf
+
+# 二进制资源不做换行转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.icns binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.zip binary
+*.exe binary
+*.dll binary
+*.pdb binary
+*.pfx binary
+*.p12 binary
+
+# 明确按文本处理
+*.ts text
+*.tsx text
+*.js text
+*.mjs text
+*.cjs text
+*.json text
+*.md text
+*.css text
+*.html text
+*.yml text
+*.yaml text
+*.ps1 text
+*.rs text
