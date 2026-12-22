@@ -9,6 +9,12 @@ export {
   setFullscreen,
   toggleFullscreen,
   openFilesTab,
+  openDeliverablesTab,
   openPreviewTab,
+  openTerminalTab,
+  openBrowserTab,
+  openToolsTab,
+  setCurrentSession,
+  getCurrentSession,
 } from './right-panel-store'
 export type { RightTab } from './right-panel-store'

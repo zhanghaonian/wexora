@@ -268,14 +268,14 @@ export function apply(ctx: ClientContext): void {
   const off = sessions.list.subscribe(sync)
   ctx.effect(() => off, 'wexora-onboarding: completion sound')
 
-  // 设置面板「问境引导」分区：让引导里的偏好之后可随时修改。
-  slots.inject('settings.section', () =>
+  // 设置面板「通用设置」里的「问境引导」行：让引导里的偏好之后可随时修改。
+  // 不再单独占一个设置 tab（settings.section），改为 settings.general.item。
+  slots.inject('settings.general.item', () =>
     slots.register(
       {
-        name: 'settings.section',
+        name: 'settings.general.item',
         id: 'wexora-onboarding',
-        order: 5,
-        label: '问境引导',
+        order: 30,
       },
       OnboardingSettingsSection,
     ),

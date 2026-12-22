@@ -6,7 +6,13 @@
  */
 
 import React from 'react'
-import type { AgentHost, PermissionRule, ToolPermissionMode, ToolPermissionView } from '../host'
+import type {
+  AgentHost,
+  PermissionRule,
+  PermissionTemplateId,
+  ToolPermissionMode,
+  ToolPermissionView,
+} from '../host'
 import {
   AgentButton,
   EmptyState,
@@ -25,13 +31,23 @@ export interface PermissionsTabProps {
 
 const MODES: ToolPermissionMode[] = ['default', 'allow', 'ask', 'deny']
 
+/** 模板 id → 文案 key。 */
+const TEMPLATE_LABEL_KEY: Record<PermissionTemplateId, 'permissionTemplateDev' | 'permissionTemplateOffice' | 'permissionTemplateReadonly' | 'permissionTemplateAudit'> = {
+  dev: 'permissionTemplateDev',
+  office: 'permissionTemplateOffice',
+  readonly: 'permissionTemplateReadonly',
+  audit: 'permissionTemplateAudit',
+}
+
 export function PermissionsTab(props: PermissionsTabProps): React.ReactNode {
   const { host, t } = props
   const [rows, setRows] = React.useState<ToolPermissionView[]>([])
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState('')
+  const [notice, setNotice] = React.useState('')
   const [busy, setBusy] = React.useState(false)
   const [query, setQuery] = React.useState('')
+  const [templates, setTemplates] = React.useState<PermissionTemplateId[]>([])
   const [rules, setRules] = React.useState<PermissionRule[]>([])
   const [ruleForm, setRuleForm] = React.useState({
     tool: '',
@@ -44,8 +60,14 @@ export function PermissionsTab(props: PermissionsTabProps): React.ReactNode {
   const load = React.useCallback(async (): Promise<void> => {
     setLoading(true)
     try {
-      setRows(await host.permissionList())
-      setRules(await host.permissionListRules())
+      const [list, ruleList, templateList] = await Promise.all([
+        host.permissionList(),
+        host.permissionListRules(),
+        host.permissionTemplates(),
+      ])
+      setRows(list)
+      setRules(ruleList)
+      setTemplates(templateList)
       setError('')
     } catch (cause) {
       setError(messageOf(cause, t))
@@ -80,6 +102,14 @@ export function PermissionsTab(props: PermissionsTabProps): React.ReactNode {
   const reset = (name: string): void => {
     void run(async () => {
       await host.permissionReset(name)
+    })
+  }
+
+  const applyTemplate = (template: PermissionTemplateId): void => {
+    setNotice('')
+    void run(async () => {
+      const result = await host.permissionApplyTemplate(template)
+      setNotice(t('permissionTemplateApplied', { template, count: String(result.applied) }))
     })
   }
 
@@ -128,6 +158,30 @@ export function PermissionsTab(props: PermissionsTabProps): React.ReactNode {
       </div>
 
       <ErrorText text={error} />
+      {notice.length > 0 && <p className="wx-agent-notice">{notice}</p>}
+
+      {templates.length > 0 && (
+        <>
+          <div className="wx-agent-section-head">
+            <Hint text={t('permissionTemplatesHint')} />
+          </div>
+          <div className="wx-agent-card">
+            {templates.map((template) => (
+              <div key={template} className="wx-agent-row">
+                <div className="wx-agent-row-main">
+                  <span className="wx-agent-row-title">{t(TEMPLATE_LABEL_KEY[template])}</span>
+                  <span className="wx-agent-row-meta">{template}</span>
+                </div>
+                <AgentButton
+                  label={t('permissionTemplateApply')}
+                  disabled={busy}
+                  onClick={() => applyTemplate(template)}
+                />
+              </div>
+            ))}
+          </div>
+        </>
+      )}
 
       {visible.length === 0 ? (
         loading

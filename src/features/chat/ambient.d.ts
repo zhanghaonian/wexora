@@ -29,6 +29,37 @@ declare module '@deepseek-ai/*/client' {
   export = mod
 }
 
+/**
+ * `js-yaml` 的最小类型面（包未自带类型，项目也未装 `@types/js-yaml`）。
+ * 只声明实际用到的 `load` / `dump`，其余保持 `any` 以免误用。
+ */
+declare module 'js-yaml' {
+  export interface DumpOptions {
+    noRefs?: boolean
+    lineWidth?: number
+    indent?: number
+    noCompatMode?: boolean
+    condenseFlow?: boolean
+    quotingType?: '"' | "'"
+    forceQuotes?: boolean
+  }
+  export interface LoadOptions {
+    filename?: string
+    schema?: unknown
+    json?: boolean
+    onWarning?: (warning: Error) => void
+  }
+  export function load(input: string, options?: LoadOptions): unknown
+  export function loadAll(input: string, iterator?: (doc: unknown) => void, options?: LoadOptions): unknown[]
+  export function dump(input: unknown, options?: DumpOptions): string
+  const mod: {
+    load: typeof load
+    loadAll: typeof loadAll
+    dump: typeof dump
+  }
+  export default mod
+}
+
 /** 壳桥（`shell/src/preload.ts` 暴露的 `window.wexora`）。浏览器 dev 模式下不存在。 */
 interface WexoraServerBridgeInfo {
   baseUrl: string

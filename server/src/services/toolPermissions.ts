@@ -105,7 +105,8 @@ function grantKey(sessionId?: string): string {
   return sessionId ?? ACCESS_MODE_SESSION.getStore() ?? ''
 }
 
-function isApproved(name: string, sessionId?: string): boolean {
+/** 某会话是否已授权某工具（终端开 shell 前要查，与执行闸门同一份授权表）。 */
+export function isApproved(name: string, sessionId?: string): boolean {
   return GRANTED.get(grantKey(sessionId))?.has(name) === true
 }
 /**

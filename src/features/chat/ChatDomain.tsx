@@ -20,10 +20,7 @@ import { SidebarNav } from '@/features/sidebar-nav/SidebarNav'
 import { openWexoraSettings } from '@/features/sidebar-nav/bridge'
 import { openPage } from '@/features/pages/store'
 import { CommandPalette } from './command-palette'
-import { AppearanceControls } from './appearance'
-import { ExampleTasks } from './examples'
-import { SessionTabs } from './session-tabs'
-import { SessionHeader } from './session-header'
+import { applyAppearance } from './appearance'
 
 type Status =
   | { phase: 'booting' }
@@ -141,6 +138,12 @@ export function ChatDomain(): React.JSX.Element {
     }
   }, [splashDone, status])
 
+  // 外观偏好（密度 / 字号 / 代码字体）在挂载时应用一次：设置入口已并入
+  // 「应用」菜单与设置页，不再在界面上留悬浮齿轮。
+  useEffect(() => {
+    applyAppearance()
+  }, [])
+
   // 把框架的主题色回报给主进程（窗口背景 / Windows caption 按钮色）。
   // 框架的 ThemePresenter 在主题切换时写 body[data-ds-dark-theme] 与根
   // color-scheme；这里观察该属性，并读 --wx-* 的计算值（桥接 --dsw-*）。
@@ -188,14 +191,10 @@ export function ChatDomain(): React.JSX.Element {
 
       {/* 框架的 UI renderer 挂载点：占满顶栏以下的高度 */}
       <div style={{ position: 'relative', flex: 1, minHeight: 0 }}>
-        {status.phase === 'ready' && <SessionHeader ctx={status.session.ctx} />}
-        {status.phase === 'ready' && <SessionTabs ctx={status.session.ctx} />}
-        <div ref={hostRef} style={{ position: 'absolute', inset: 0, top: status.phase === 'ready' ? 66 : 0 }} />
+        <div ref={hostRef} style={{ position: 'absolute', inset: 0, top: 0 }} />
         <SidebarNav />
         <HidePreviewBadge />
         <CommandPalette />
-        <AppearanceControls />
-        <ExampleTasks />
       </div>
 
       {onboarding && (

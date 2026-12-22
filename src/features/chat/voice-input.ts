@@ -96,7 +96,5 @@ export function apply(ctx: Context): void {
     recognition.start()
   })
 
-  ctx.effect(() => {
-    button.remove()
-  }, 'wexora voice input')
+  ctx.effect(() => () => button.remove(), 'wexora voice input')
 }

@@ -42,10 +42,11 @@
     "build:server": "tsc -p server/tsconfig.json",
     "build:web": "vite build",
     "build:shell": "tsc -p shell/tsconfig.json && node -e \"require('fs').copyFileSync('shell/package.json','shell/dist/package.json')\"",
+    "collect:server": "node scripts/collect-server-deps.mjs",
     "icon": "node scripts/make-icon.mjs",
     "build:launcher": "rustc -O --edition 2021 shell/launcher/main.rs -o shell/launcher/wexora-launcher.exe",
-    "pack": "npm run build && npm run build:launcher && electron-builder --win --dir",
-    "dist": "npm run build && npm run build:launcher && electron-builder --win nsis",
+    "pack": "npm run build && npm run collect:server && npm run build:launcher && electron-builder --win --dir",
+    "dist": "npm run build && npm run collect:server && npm run build:launcher && electron-builder --win nsis",
     "alpha:smoke": "node scripts/run-alpha-backend.mjs --smoke"
   },
   "dependencies": {
@@ -107,6 +108,7 @@
     "@deepseek-ai/dsh-timeout": "^0.1.1-rc.2",
     "@deepseek-ai/dsh-typert-registry": "^0.1.1-rc.2",
     "@deepseek-ai/schemastery": "3.18.1",
+    "@xterm/xterm": "5.5.0",
     "clsx": "2.1.1",
     "docx-preview": "^0.4.1",
     "exceljs": "^4.4.0",
@@ -154,6 +156,10 @@
       {
         "from": "server/package.json",
         "to": "server/package.json"
+      },
+      {
+        "from": "server/node_modules",
+        "to": "server/node_modules"
       }
     ],
     "win": {
@@ -161,14 +167,18 @@
       "publisherName": "Wexora",
       "signAndEditExecutable": true,
       "target": [
-        "nsis",
-        "portable"
+        "nsis"
       ]
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "shortcutName": "Wexora"
+    },
+    "portable": {
+      "artifactName": "Wexora ${version}.exe",
+      "unpackDirName": "wexora-portable",
+      "useZip": true
     }
   }
 }

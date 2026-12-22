@@ -52,12 +52,19 @@ import {
   checkExecutionGate,
   currentToolSession,
   getAgentDepth,
+  getSessionAccessMode,
   grantApproval,
+  isApproved,
   restoreSessionAccessModes,
   runWithAccessModeSession,
   setJsonMode,
   setPlanMode,
 } from './services/toolPermissions.js'
+import {
+  closeShellSession,
+  createShellSession,
+  getShellSession,
+} from './services/terminal.js'
 import { filterTools } from './services/memory.js'
 import { setPlanSessionEventSink } from './services/plans.js'
 import { TODO_TOOL, setTodoSessionEventSink, runWithTodoSession, todoService } from './services/todos.js'
@@ -174,7 +181,7 @@ async function main(): Promise<void> {
         reasoningEffort: { type: 'string', meta: {} },
       }),
     ),
-    base: { provider: 'deepseek', model: 'deepseek-chat' },
+    base: {},
     applies: 'live',
   })
 
@@ -188,7 +195,7 @@ async function main(): Promise<void> {
           model: { type: 'string', meta: {} },
         }),
       ),
-      base: { provider: 'deepseek', model: 'deepseek-chat' },
+      base: {},
       applies: 'live',
     })
   }
@@ -214,7 +221,11 @@ async function main(): Promise<void> {
     settings.register({
       ns,
       schema: compileSchema(objectNode()),
-      base: {},
+      // 框架的「内测声明」按 welcomeNoticeVersion 精确匹配判定是否已确认。
+      // 预置当前版本 = 默认已确认，不再每次启动弹「内测声明」。
+      // 框架升级改了版本号时，这里同步改（见 dsh-client-ui-settings-models
+      // 的 WELCOME_NOTICE_VERSION）。
+      base: ns === 'ui-onboarding' ? { welcomeNoticeVersion: '2026-08-13.1' } : {},
       applies: 'live',
     })
   }
@@ -255,14 +266,14 @@ async function main(): Promise<void> {
     },
     applies: 'live',
   })
-  // 工作流 LLM 选择（engine.ts 的 llm 节点用）；未配置时回退 deepseek。
+  // 工作流 LLM 选择（engine.ts 的 llm 节点用）；未配置时用第一个已登记供应商的默认模型。
   settings.register({
     ns: 'workflow',
     schema: compileSchema(objectNode({
       provider: { type: 'string', meta: {} },
       model: { type: 'string', meta: {} },
     })),
-    base: { provider: 'deepseek', model: 'deepseek-chat' },
+    base: {},
     applies: 'live',
   })
   // 工作流变量 / secret（P5-06）：节点里用 `{{secrets.KEY}}` 引用。
@@ -363,12 +374,16 @@ async function main(): Promise<void> {
     },
     llm: {
       chat: async (messages, system) => {
-        // 工作流 LLM 可配置：settings 里 workflow.provider / workflow.model
-        // 未提供时回退 deepseek/deepseek-chat（既有行为）。
+        // 工作流 LLM 可配置：settings 里 workflow.provider / workflow.model。
+        // 未提供时用「第一个已登记供应商的默认模型」，不再写死 deepseek。
         const view = settings.view('workflow')
         const raw = view.value as Record<string, unknown>
-        const provider = typeof raw.provider === 'string' && raw.provider.length > 0 ? raw.provider : 'deepseek'
-        const model = typeof raw.model === 'string' && raw.model.length > 0 ? raw.model : 'deepseek-chat'
+        const fallback = llm.defaultSelection()
+        const provider = typeof raw.provider === 'string' && raw.provider.length > 0 ? raw.provider : fallback?.provider
+        const model = typeof raw.model === 'string' && raw.model.length > 0 ? raw.model : fallback?.model
+        if (provider === undefined || model === undefined) {
+          throw new Error('工作流未配置模型，且当前没有已登记的供应商')
+        }
         const reply = await runLlm(provider, model, messages, system)
         return reply.text
       },
@@ -1855,10 +1870,8 @@ async function main(): Promise<void> {
     },
     // 上下文压缩：把被裁剪的旧消息交给 LLM 生成短摘要。
     summarize: async (sessionId, messages) => {
-      const selection =
-        sessionsRef?.currentSelection(sessionId) ??
-        llm.defaultSelection() ??
-        { provider: 'deepseek', model: 'deepseek-chat' }
+      const selection = sessionsRef?.currentSelection(sessionId) ?? llm.defaultSelection()
+      if (selection === undefined) throw new Error('尚未选择模型：请先在设置里登记并选择一个供应商')
       const text = messages
         .map((message) => `${message.role}: ${message.content}`)
         .join('\n')
@@ -1899,10 +1912,8 @@ async function main(): Promise<void> {
     },
     // 完成后自评：检查任务是否真正完成，结果落 session/reflection。
     reflect: async (sessionId, transcript) => {
-      const selection =
-        sessionsRef?.currentSelection(sessionId) ??
-        llm.defaultSelection() ??
-        { provider: 'deepseek', model: 'deepseek-chat' }
+      const selection = sessionsRef?.currentSelection(sessionId) ?? llm.defaultSelection()
+      if (selection === undefined) throw new Error('尚未选择模型：请先在设置里登记并选择一个供应商')
       const reply = await runLlm(selection.provider, selection.model, [
         {
           role: 'user',
@@ -1953,7 +1964,7 @@ async function main(): Promise<void> {
     executor,
     enhancements,
     // 默认模型：优先设置里选的（前提是它已登记），否则取第一个已登记可用的
-    // route。实在没有才回退 deepseek —— 那种情况下对话页会提示「请先选择模型」。
+    // route；都没有时返回 undefined —— 那种情况下对话页会提示「请先选择模型」。
     () => {
       const value = settings.value<{ provider?: string; model?: string; reasoningEffort?: string }>('agent-default-model')
       if (typeof value.provider === 'string' && typeof value.model === 'string' && llm.registered(value.provider)) {
@@ -1963,7 +1974,7 @@ async function main(): Promise<void> {
           ...(typeof value.reasoningEffort === 'string' ? { reasoningEffort: value.reasoningEffort } : {}),
         }
       }
-      return llm.defaultSelection() ?? { provider: 'deepseek', model: 'deepseek-chat' }
+      return llm.defaultSelection()
     },
     // 新会话挂到工作区，侧栏的工作区分组才有内容。
     (workspaceId, sessionId) => workspace.attachSession(workspaceId, sessionId),
@@ -2042,6 +2053,36 @@ async function main(): Promise<void> {
     webServer: pluginWebServer,
     triggers: { fire: (id, inputs) => triggers.fire(id, inputs) },
     shares: { get: (token) => sessions.shared(token) },
+    // 终端：右侧面板的 cmd 风格 shell。审批与 agent 执行命令同一套模型——
+    // 会话访问模式为「完全权限」时直接开，否则要求先授权。
+    terminal: {
+      open: (input) => {
+        const sessionId = input.sessionId ?? ''
+        const accessMode = sessionId.length > 0 ? getSessionAccessMode(sessionId) : undefined
+        if (
+          accessMode !== 'danger-full-access' &&
+          !isApproved('run_command', sessionId.length > 0 ? sessionId : undefined)
+        ) {
+          throw new Error('执行命令需要授权：请在终端里点「授权并运行」，或把会话切到「完全权限」')
+        }
+        const cwd = input.cwd ?? (sessionId.length > 0 ? sessions.cwdOf(sessionId) : '') ?? ''
+        const kind =
+          input.shell === 'powershell' || input.shell === 'pwsh' || input.shell === 'bash'
+            ? input.shell
+            : undefined
+        const session = createShellSession({
+          cwd,
+          ...(kind === undefined ? {} : { shell: kind }),
+        })
+        return { id: session.id, shell: session.shell, cwd: session.cwd }
+      },
+      write: (id, data) => getShellSession(id)?.write(data),
+      resize: (id, cols, rows) => getShellSession(id)?.resize(cols, rows),
+      interrupt: (id) => getShellSession(id)?.interrupt(),
+      close: (id) => closeShellSession(id),
+      onData: (id, listener) => getShellSession(id)?.onData(listener) ?? (() => {}),
+      onExit: (id, listener) => getShellSession(id)?.onExit(listener) ?? (() => {}),
+    },
     ...(serverToken === undefined || serverToken.length === 0 ? {} : { token: serverToken }),
     ...(plans === undefined
       ? {}

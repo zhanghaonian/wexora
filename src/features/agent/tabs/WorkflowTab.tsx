@@ -7,7 +7,7 @@
 
 import React from 'react'
 import yaml from 'js-yaml'
-import type { AgentHost } from '../host'
+import type { AgentHost, WorkflowHistoryEntry, WorkflowValidation } from '../host'
 import {
   AgentButton,
   EmptyState,
@@ -51,9 +51,12 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
   const [selectedRun, setSelectedRun] = React.useState<Record<string, unknown> | null>(null)
   const [events, setEvents] = React.useState<unknown[]>([])
   const [templates, setTemplates] = React.useState<Array<{ id: string; name: string; description: string }>>([])
+  const [history, setHistory] = React.useState<WorkflowHistoryEntry[]>([])
+  const [validation, setValidation] = React.useState<WorkflowValidation | undefined>(undefined)
   const [loading, setLoading] = React.useState(true)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState('')
+  const [notice, setNotice] = React.useState('')
 
   const loadSpec = React.useCallback(
     async (id: string): Promise<void> => {
@@ -64,6 +67,21 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
       try {
         const spec = await host.workflowGet(id)
         setSource(yaml.dump(spec, { noRefs: true, lineWidth: 120 }))
+      } catch (cause) {
+        setError(messageOf(cause, t))
+      }
+    },
+    [host, t],
+  )
+
+  const loadHistory = React.useCallback(
+    async (id: string): Promise<void> => {
+      if (id.length === 0) {
+        setHistory([])
+        return
+      }
+      try {
+        setHistory(await host.workflowHistory(id))
       } catch (cause) {
         setError(messageOf(cause, t))
       }
@@ -91,6 +109,7 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
       setSelectedId(first)
       await loadSpec(first)
       await loadRuns(first)
+      await loadHistory(first)
       setTemplates(await host.workflowTemplateList())
       setError('')
     } catch (cause) {
@@ -98,7 +117,7 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
     } finally {
       setLoading(false)
     }
-  }, [host, loadRuns, loadSpec, t])
+  }, [host, loadHistory, loadRuns, loadSpec, t])
 
   React.useEffect(() => {
     void load()
@@ -108,13 +127,17 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
     setSelectedId(id)
     setSelectedRun(null)
     setEvents([])
+    setValidation(undefined)
+    setNotice('')
     void loadSpec(id)
     void loadRuns(id)
+    void loadHistory(id)
   }
 
   const save = (): void => {
     if (busy) return
     setBusy(true)
+    setNotice('')
     void (async () => {
       try {
         const parsed = yaml.load(source)
@@ -122,6 +145,82 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
           throw new Error('YAML 顶层必须是对象')
         }
         await host.workflowSave(parsed as Record<string, unknown>)
+        await load()
+      } catch (cause) {
+        setError(messageOf(cause, t))
+      } finally {
+        setBusy(false)
+      }
+    })()
+  }
+
+  const validate = (): void => {
+    if (busy) return
+    setBusy(true)
+    setNotice('')
+    void (async () => {
+      try {
+        const parsed = yaml.load(source)
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('YAML 顶层必须是对象')
+        }
+        setValidation(await host.workflowValidate(parsed as Record<string, unknown>))
+      } catch (cause) {
+        setError(messageOf(cause, t))
+      } finally {
+        setBusy(false)
+      }
+    })()
+  }
+
+  const remove = (): void => {
+    if (busy || selectedId.length === 0) return
+    if (!window.confirm(t('workflowDeleteConfirm'))) return
+    setBusy(true)
+    setNotice('')
+    void (async () => {
+      try {
+        await host.workflowRemove(selectedId)
+        setNotice(t('workflowDeleted'))
+        setSelectedRun(null)
+        setEvents([])
+        setValidation(undefined)
+        await load()
+      } catch (cause) {
+        setError(messageOf(cause, t))
+      } finally {
+        setBusy(false)
+      }
+    })()
+  }
+
+  const resume = (runId: string): void => {
+    if (busy) return
+    setBusy(true)
+    setNotice('')
+    void (async () => {
+      try {
+        await host.workflowResume(runId)
+        setNotice(t('workflowResumed'))
+        await loadRuns(selectedId)
+        await showRun(runId)
+      } catch (cause) {
+        setError(messageOf(cause, t))
+      } finally {
+        setBusy(false)
+      }
+    })()
+  }
+
+  const rollback = (version: string): void => {
+    if (busy || selectedId.length === 0) return
+    setBusy(true)
+    setNotice('')
+    void (async () => {
+      try {
+        const workflow = await host.workflowRollback(selectedId, version)
+        setNotice(t('workflowRolledBack', { version }))
+        setSource(yaml.dump(workflow, { noRefs: true, lineWidth: 120 }))
         await load()
       } catch (cause) {
         setError(messageOf(cause, t))
@@ -187,11 +286,31 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
           ))}
         </select>
         <AgentButton label={t('workflowSave')} variant="primary" disabled={busy || loading} onClick={save} />
+        <AgentButton label={t('workflowValidate')} disabled={busy || loading} onClick={validate} />
         <AgentButton label={t('workflowRun')} disabled={busy || loading || selectedId.length === 0} onClick={run} />
+        <AgentButton
+          label={t('workflowDelete')}
+          variant="danger"
+          disabled={busy || loading || selectedId.length === 0}
+          onClick={remove}
+        />
         <AgentButton label={t('refresh')} disabled={loading} onClick={() => void load()} />
       </div>
 
       <ErrorText text={error} />
+      {notice.length > 0 && <p className="wx-agent-notice">{notice}</p>}
+
+      {validation !== undefined && (
+        <div className="wx-agent-toolbar">
+          <StatusChip
+            label={validation.ok ? t('workflowValid') : t('workflowInvalid')}
+            color={validation.ok ? 'var(--wx-success)' : 'var(--wx-error)'}
+          />
+          {validation.error !== undefined && validation.error.length > 0 && (
+            <span className="wx-agent-row-meta">{validation.error}</span>
+          )}
+        </div>
+      )}
 
       {workflows.length === 0 && !loading ? (
         <EmptyState text={t('workflowEmpty')} />
@@ -241,8 +360,45 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
               </div>
               <StatusChip label={text(run.status)} color="var(--wx-label-tertiary)" />
               <AgentButton label={t('workflowDetail')} disabled={busy} onClick={() => void showRun(text(run.runId))} />
+              {text(run.status) !== 'finished' && (
+                <AgentButton
+                  label={t('workflowResume')}
+                  disabled={busy}
+                  onClick={() => resume(text(run.runId))}
+                />
+              )}
             </div>
           ))
+        )}
+      </div>
+
+      <div className="wx-agent-section-head" style={{ marginTop: 12 }}>
+        <Hint text={t('workflowHistory')} />
+      </div>
+      <div className="wx-agent-card">
+        {history.length === 0 ? (
+          <Hint text={t('workflowHistoryEmpty')} />
+        ) : (
+          history
+            .slice()
+            .reverse()
+            .map((entry) => (
+              <div key={entry.version} className="wx-agent-row">
+                <div className="wx-agent-row-main">
+                  <span className="wx-agent-row-title">
+                    {`${t('workflowVersion')} ${entry.version}`}
+                  </span>
+                  <span className="wx-agent-row-meta">
+                    {`${t('workflowSavedAt')} ${new Date(entry.saved_at * 1000).toLocaleString()}`}
+                  </span>
+                </div>
+                <AgentButton
+                  label={t('workflowRollback')}
+                  disabled={busy}
+                  onClick={() => rollback(entry.version)}
+                />
+              </div>
+            ))
         )}
       </div>
 

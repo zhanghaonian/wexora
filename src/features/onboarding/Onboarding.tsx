@@ -670,7 +670,13 @@ function WorkspaceStep(props: {
         </span>
         <div className="wx-onb-path-text">
           <div className="wx-onb-path">{path}</div>
-          <div className="wx-onb-path-desc">推荐：独立工作区，便于管理项目与对话产物</div>
+          <div className="wx-onb-path-desc">
+            {props.state.workspaceMode === 'current'
+              ? '新任务将在这个目录中读取文件、保存产物并执行任务'
+              : props.state.workspaceMode === 'new'
+                ? '目录不存在时会自动创建'
+                : '新任务将使用默认工作区'}
+          </div>
         </div>
         <button
           type="button"
@@ -690,7 +696,7 @@ function WorkspaceStep(props: {
           desc={
             props.state.currentWorkspace === undefined
               ? '暂无当前项目目录'
-              : '推荐：独立工作区，便于管理项目与对话产物'
+              : '沿用当前会话所在的目录'
           }
           onClick={() => props.setState((prev) => ({ ...prev, workspaceMode: 'current' }))}
         />
@@ -702,14 +708,25 @@ function WorkspaceStep(props: {
             </span>
           }
           name="新建专用工作区"
-          desc="推荐：独立工作区，便于管理项目与对话产物"
-          onClick={() => props.setState((prev) => ({ ...prev, workspaceMode: 'new' }))}
+          desc="为这个项目单独建一个目录"
+          onClick={() =>
+            props.setState((prev) => ({
+              ...prev,
+              workspaceMode: 'new',
+              // 从「当前项目目录」切过来时，默认落在 ~/Wexora/Workspace，
+              // 而不是把当前目录再建一遍（create 是幂等的，会直接复用）。
+              workspacePath:
+                prev.workspacePath.length > 0 && prev.workspacePath !== prev.currentWorkspace?.path
+                  ? prev.workspacePath
+                  : prev.defaultWorkspacePath,
+            }))
+          }
         />
         <WorkspaceCard
           selected={props.state.workspaceMode === 'later'}
           icon={<img src={BRAND_LOGO} alt="" />}
           name="稍后手动选择"
-          desc="推荐：独立工作区，便于管理项目与对话产物"
+          desc="不指定目录，稍后在设置中更改"
           onClick={() => props.setState((prev) => ({ ...prev, workspaceMode: 'later' }))}
         />
       </div>

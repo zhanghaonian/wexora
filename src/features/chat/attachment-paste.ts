@@ -56,7 +56,7 @@ export function apply(ctx: Context): void {
     const imageItem = [...items].find((item) => item.kind === 'file' && item.type.startsWith('image/'))
     if (imageItem === undefined) return
     const file = imageItem.getAsFile()
-    if (file === undefined) return
+    if (file === null) return
     event.preventDefault()
     const sessionId = sessions?.list?.getSnapshot().current
     if (sessionId === undefined) return
@@ -79,7 +79,8 @@ export function apply(ctx: Context): void {
   }
 
   window.addEventListener('paste', onPaste)
-  ctx.effect(() => {
-    window.removeEventListener('paste', onPaste)
-  }, 'wexora attachment paste')
+  ctx.effect(
+    () => () => window.removeEventListener('paste', onPaste),
+    'wexora attachment paste',
+  )
 }

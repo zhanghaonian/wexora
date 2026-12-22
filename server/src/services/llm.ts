@@ -139,17 +139,14 @@ export class LlmService {
   }
 
   /**
-   * route 是否「已登记」：用户在设置里加过它（有 profile），或它的环境凭据已就位。
+   * route 是否「已登记」：只有用户在设置里显式添加过（有 profile）才算。
    *
-   * 内置目录只是「可以添加的候选」，不该出现在对话的模型选择器里 ——
-   * 那里只列用户真正配置过的提供方。设置页照旧列出全部候选供添加。
+   * 环境变量只作为凭据来源，不再自动把内置 provider 登记进模型列表 ——
+   * 否则机器上存在 DEEPSEEK_API_KEY 时，对话里就会凭空冒出 deepseek 模型。
+   * 内置目录只是「可以添加的候选」，设置页照旧列出全部候选供添加。
    */
   private isRegistered(provider: string): boolean {
-    const stored = this.storedProviders()
-    if (stored[provider] !== undefined) return true
-    const builtin = builtinProvider(provider)
-    if (builtin?.envKey === undefined) return false
-    return this.credentials.resolve(builtin.envKey) !== undefined
+    return this.storedProviders()[provider] !== undefined
   }
 
   /** 供会话层判断「这个 route 是不是用户登记过的」。 */
@@ -280,8 +277,8 @@ export class LlmService {
   resolveRoute(provider: string): { api: string; baseURL: string; apiKey: string | undefined; models: DiscoveredModel[] } {
     const stored = this.storedProviders()
     const profile = this.resolveProfile(provider, stored[provider])
-    // 只用环境变量配置的内置 provider：isRegistered() 认它，这里也必须回退到
-    // 内置 envKey，否则设置页显示「已登记」、对话时 apiKey 却是 undefined。
+    // 用户登记时没填 apiKeyEnv 的内置 provider：回退到内置 envKey，
+    // 否则设置页显示「已登记」、对话时 apiKey 却是 undefined。
     const apiKey = this.credentials.resolve(stored[provider]?.apiKeyEnv ?? builtinProvider(provider)?.envKey)
     return { api: profile.api, baseURL: profile.baseURL, apiKey, models: profile.models }
   }

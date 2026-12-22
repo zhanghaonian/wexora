@@ -4,13 +4,18 @@
  * 文本 / Markdown / 代码走 `workspaceFiles.read`（分页，累计到 eof）；
  * 图片 / PDF / HTML 走 `workspaceFiles.readBytes`（完整字节、Blob URL）；
  * Office（docx / xlsx / pptx）由 `OfficePreview` 在浏览器本地解析。
+ *
+ * 顶部有一条文件头（`PreviewHeader`）：类型图标 + 文件名 + 大小 / 修改时间 +
+ * 「在应用中打开」/「复制路径」，让预览面板读起来像一个真正的文件查看器。
  */
 
 import React, { useEffect, useState } from 'react'
 import * as P from '@deepseek-ai/dsh-client-ui-primitives'
 import { openExternally } from './store'
+import { openDeliverablesTab } from './right-panel-store'
 import { callPreviewRpc } from './rpc'
 import { OfficePreview } from './OfficePreview'
+import { KIND_LABELS, KindIcon, baseName, formatSize, kindOf } from './deliverable-meta'
 
 async function callRpc<T>(method: string, payload: unknown, signal?: AbortSignal): Promise<T> {
   return callPreviewRpc<T>(method, payload, signal)
@@ -61,17 +66,6 @@ function extensionOf(path: string): string {
   return match === null ? '' : match[1].toLowerCase()
 }
 
-function baseName(path: string): string {
-  const parts = path.split(/[/\\]/)
-  return parts[parts.length - 1] || path
-}
-
-function formatSize(size: number): string {
-  if (size < 1024) return `${size} B`
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
-  return `${(size / 1024 / 1024).toFixed(1)} MB`
-}
-
 const CODE_LABELS = { copy: '复制', copied: '已复制' }
 
 export interface FilePreviewProps {
@@ -104,9 +98,22 @@ export function FilePreview({ path, sessionId }: FilePreviewProps): React.JSX.El
   }
   if (stat === null) {
     return (
-      <div style={wrapStyle}>
-        <P.StateDot size={28} />
-        <div style={hintStyle}>正在读取文件…</div>
+      <div className="wxpv" data-wexora-preview="">
+        <div className="wxpv-header wxpv-header--skeleton">
+          <span className="wxpv-headerIcon" aria-hidden="true">
+            <P.StateDot size={18} />
+          </span>
+          <span className="wxpv-headerText">
+            <span className="wxpv-headerName">{baseName(path)}</span>
+            <span className="wxpv-headerMeta">正在读取文件…</span>
+          </span>
+        </div>
+        <div className="wxpv-body">
+          <div style={wrapStyle}>
+            <P.StateDot size={28} />
+            <div style={hintStyle}>正在读取文件…</div>
+          </div>
+        </div>
       </div>
     )
   }
@@ -115,14 +122,93 @@ export function FilePreview({ path, sessionId }: FilePreviewProps): React.JSX.El
   }
 
   const ext = extensionOf(stat.path)
-  if (IMAGE_EXTENSIONS.has(ext)) return <ImagePreview path={path} sessionId={sessionId} stat={stat} />
-  if (ext === 'pdf') return <PdfPreview path={path} sessionId={sessionId} stat={stat} />
-  if (ext === 'html' || ext === 'htm') return <HtmlPreview path={path} sessionId={sessionId} stat={stat} />
-  if (TEXT_EXTENSIONS.has(ext)) return <TextPreview path={path} sessionId={sessionId} stat={stat} />
-  if (ext === 'doc' || ext === 'docx' || ext === 'ppt' || ext === 'pptx' || ext === 'xls' || ext === 'xlsx') {
-    return <OfficePreview path={path} sessionId={sessionId} ext={ext} />
+  return (
+    <div className="wxpv" data-wexora-preview="">
+      <PreviewHeader stat={stat} sessionId={sessionId} />
+      <div className="wxpv-body">
+        {IMAGE_EXTENSIONS.has(ext) && <ImagePreview path={path} sessionId={sessionId} stat={stat} />}
+        {ext === 'pdf' && <PdfPreview path={path} sessionId={sessionId} stat={stat} />}
+        {(ext === 'html' || ext === 'htm') && <HtmlPreview path={path} sessionId={sessionId} stat={stat} />}
+        {TEXT_EXTENSIONS.has(ext) && <TextPreview path={path} sessionId={sessionId} stat={stat} />}
+        {(ext === 'doc' || ext === 'docx' || ext === 'ppt' || ext === 'pptx' || ext === 'xls' || ext === 'xlsx') && (
+          <OfficePreview path={path} sessionId={sessionId} ext={ext} />
+        )}
+        {!IMAGE_EXTENSIONS.has(ext) &&
+          ext !== 'pdf' &&
+          ext !== 'html' &&
+          ext !== 'htm' &&
+          !TEXT_EXTENSIONS.has(ext) &&
+          !(ext === 'doc' || ext === 'docx' || ext === 'ppt' || ext === 'pptx' || ext === 'xls' || ext === 'xlsx') && (
+            <Message title="该格式暂不支持在线预览" detail={`${stat.name} · ${formatSize(stat.size)}`} path={path} />
+          )}
+      </div>
+    </div>
+  )
+}
+
+/** 文件头：类型图标 + 文件名 + 大小 / 修改时间 + 操作。 */
+function PreviewHeader({ stat, sessionId }: { stat: FileStat; sessionId?: string }): React.JSX.Element {
+  const kind = kindOf(stat.path)
+  const [copied, setCopied] = useState(false)
+
+  const copyPath = (): void => {
+    void navigator.clipboard?.writeText(stat.path).then(
+      () => {
+        setCopied(true)
+        window.setTimeout(() => setCopied(false), 1500)
+      },
+      () => undefined,
+    )
   }
-  return <Message title="该格式暂不支持在线预览" detail={`${stat.name} · ${formatSize(stat.size)}`} path={path} />
+
+  return (
+    <div className="wxpv-header">
+      <span className="wxpv-headerIcon" aria-hidden="true">
+        <KindIcon kind={kind} size={18} />
+      </span>
+      <span className="wxpv-headerText">
+        <span className="wxpv-headerName" title={stat.path}>
+          {stat.name}
+        </span>
+        <span className="wxpv-headerMeta">
+          {KIND_LABELS[kind]}
+          {stat.size > 0 && <span className="wxpv-headerSep">·</span>}
+          {stat.size > 0 && formatSize(stat.size)}
+          {stat.mtime !== '' && <span className="wxpv-headerSep">·</span>}
+          {stat.mtime !== '' && <span>{formatMtime(stat.mtime)}</span>}
+        </span>
+      </span>
+      <span className="wxpv-headerActions">
+        <button
+          type="button"
+          className="wxpv-headerButton"
+          title="返回交付物列表"
+          onClick={() => openDeliverablesTab(sessionId)}
+        >
+          交付物
+        </button>
+        <button type="button" className="wxpv-headerButton" title="复制路径" onClick={copyPath}>
+          {copied ? '已复制' : '复制路径'}
+        </button>
+        <button
+          type="button"
+          className="wxpv-headerButton"
+          title="在应用中打开"
+          onClick={() => void openExternally(stat.path)}
+        >
+          在应用中打开
+        </button>
+      </span>
+    </div>
+  )
+}
+
+/** ISO 时间 → 「2026-12-21 14:30」。 */
+function formatMtime(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 function TextPreview({ path, sessionId, stat }: { path: string; sessionId?: string; stat: FileStat }): React.JSX.Element {

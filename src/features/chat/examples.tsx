@@ -24,7 +24,7 @@ const EXAMPLES: Array<{ title: string; prompt: string }> = [
 
 function insert(text: string): void {
   const textarea = document.querySelector<HTMLTextAreaElement>('textarea')
-  if (textarea === undefined) return
+  if (textarea === null) return
   textarea.focus()
   const start = textarea.selectionStart
   const end = textarea.selectionEnd

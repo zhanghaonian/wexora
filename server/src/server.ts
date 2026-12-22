@@ -16,7 +16,7 @@ import type { Duplex } from 'node:stream'
 import { dispatch, hasMethod } from './rpc/router.js'
 import { isClientRequest, type ClientResponse, type RpcResult, type ServerResponse } from './rpc/protocol.js'
 import { eventBus, type EventStream } from './services/events.js'
-import { acceptDownlink, type WsDownlink } from './ws.js'
+import { acceptDownlink, acceptLink, type WsDownlink } from './ws.js'
 import type { PluginWebServerService } from './services/pluginWebServer.js'
 import type { PlanService } from './services/plans.js'
 
@@ -48,6 +48,30 @@ export interface ServerOptions {
   triggers?: { fire(id: string, inputs: Record<string, unknown>): Promise<unknown> }
   /** 会话分享（P8-04）：GET /api/share/<token>。 */
   shares?: { get(token: string): { title: string; markdown: string } | undefined }
+  /**
+   * 终端（右侧面板的 cmd 风格 shell）：WS `/api/terminal`。
+   * 由 index.ts 注入，因为要按会话访问模式把关（与 agent 执行命令同一套）。
+   */
+  terminal?: {
+    /** 打开一个 shell 会话；返回会话 id 与初始信息。 */
+    open(input: { sessionId?: string; shell?: string; cwd?: string }): {
+      id: string
+      shell: string
+      cwd: string
+    }
+    /** 写输入。 */
+    write(id: string, data: string): void
+    /** 改尺寸。 */
+    resize(id: string, cols: number, rows: number): void
+    /** 中断前台进程。 */
+    interrupt(id: string): void
+    /** 关闭会话。 */
+    close(id: string): void
+    /** 订阅输出。 */
+    onData(id: string, listener: (text: string) => void): () => void
+    /** 订阅退出。 */
+    onExit(id: string, listener: (code: number | null, signal: string | null) => void): () => void
+  }
 }
 
 /** 把可读流读成字符串。 */
@@ -396,6 +420,89 @@ export function createServer(options: ServerOptions): http.Server {
     const stream: EventStream | undefined =
       pathname === '/api/events.mux' ? 'mux' : pathname === '/api/events.host' ? 'host' : undefined
     if (stream === undefined) {
+      // 终端：双向 WS（客户端发输入，服务端推输出）。
+      if (pathname === '/api/terminal' && options.terminal !== undefined) {
+        const terminal = options.terminal
+        acceptLink(req, socket, head, (link) => {
+          let sessionId: string | undefined
+          let unsubscribeData: (() => void) | undefined
+          let unsubscribeExit: (() => void) | undefined
+
+          const cleanup = (): void => {
+            unsubscribeData?.()
+            unsubscribeExit?.()
+            unsubscribeData = undefined
+            unsubscribeExit = undefined
+          }
+
+          link.onMessage((text) => {
+            let message: { type?: unknown; sessionId?: unknown; shell?: unknown; cwd?: unknown; data?: unknown; cols?: unknown; rows?: unknown }
+            try {
+              message = JSON.parse(text) as typeof message
+            } catch {
+              return
+            }
+            switch (message.type) {
+              case 'open': {
+                cleanup()
+                try {
+                  const session = terminal.open({
+                    ...(typeof message.sessionId === 'string' ? { sessionId: message.sessionId } : {}),
+                    ...(typeof message.shell === 'string' ? { shell: message.shell } : {}),
+                    ...(typeof message.cwd === 'string' ? { cwd: message.cwd } : {}),
+                  })
+                  sessionId = session.id
+                  link.send(JSON.stringify({ type: 'open', ...session }))
+                  unsubscribeData = terminal.onData(session.id, (text) => {
+                    link.send(JSON.stringify({ type: 'data', data: text }))
+                  })
+                  unsubscribeExit = terminal.onExit(session.id, (code, signal) => {
+                    link.send(JSON.stringify({ type: 'exit', code, signal }))
+                  })
+                } catch (error) {
+                  link.send(
+                    JSON.stringify({
+                      type: 'error',
+                      message: error instanceof Error ? error.message : String(error),
+                    }),
+                  )
+                }
+                return
+              }
+              case 'write':
+                if (sessionId !== undefined && typeof message.data === 'string') {
+                  terminal.write(sessionId, message.data)
+                }
+                return
+              case 'resize':
+                if (sessionId !== undefined) {
+                  terminal.resize(
+                    sessionId,
+                    typeof message.cols === 'number' ? message.cols : 80,
+                    typeof message.rows === 'number' ? message.rows : 24,
+                  )
+                }
+                return
+              case 'interrupt':
+                if (sessionId !== undefined) terminal.interrupt(sessionId)
+                return
+              case 'close':
+                if (sessionId !== undefined) terminal.close(sessionId)
+                cleanup()
+                link.close()
+                return
+              default:
+                return
+            }
+          })
+
+          link.onClose(() => {
+            cleanup()
+            if (sessionId !== undefined) terminal.close(sessionId)
+          })
+        })
+        return
+      }
       // 插件 upgrade 路由（框架 webServer 的 registerUpgrade）。
       const upgrade = options.webServer?.matchUpgrade(pathname)
       if (upgrade !== undefined && upgrade !== null) {

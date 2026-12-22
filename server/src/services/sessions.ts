@@ -302,8 +302,8 @@ export class SessionService {
   constructor(
     private readonly executor: LlmExecutor | undefined,
     private readonly enhancements?: SessionEnhancements,
-    /** 默认模型选择（设置里的 `agent-default-model`）；缺省走 deepseek-chat。 */
-    private readonly defaultSelection?: () => { provider: string; model: string; reasoningEffort?: string },
+    /** 默认模型选择（设置里的 `agent-default-model`）；缺省返回 undefined。 */
+    private readonly defaultSelection?: () => { provider: string; model: string; reasoningEffort?: string } | undefined,
     /** 会话建立后挂到工作区（工作区列表靠 sessionIds 分组）。 */
     private readonly attach?: (workspaceId: string | undefined, sessionId: string) => void,
     /** 工作区 id -> 目录：会话要带上 cwd，框架的 composer 靠它判断「已绑定」。 */
@@ -1046,7 +1046,7 @@ export class SessionService {
   }
 
   /** 本轮用哪个模型：prompt 显式指定 > 会话已选 > 设置默认。 */
-  private resolveSelection(record: SessionRecord, payload: { provider?: string; model?: string; reasoningEffort?: string }): { provider: string; model: string; reasoningEffort?: string } {
+  private resolveSelection(record: SessionRecord, payload: { provider?: string; model?: string; reasoningEffort?: string }): { provider: string; model: string; reasoningEffort?: string } | undefined {
     if (payload.provider !== undefined && payload.model !== undefined) {
       return { provider: payload.provider, model: payload.model, ...(payload.reasoningEffort === undefined ? {} : { reasoningEffort: payload.reasoningEffort }) }
     }
@@ -1071,20 +1071,21 @@ export class SessionService {
   }
 
   /** 当前会话的模型选择（session.models 用）。 */
-  currentSelection(sessionId: string): { provider: string; model: string; reasoningEffort?: string } {    const record = this.records.find((r) => r.sessionId === sessionId)
+  currentSelection(sessionId: string): { provider: string; model: string; reasoningEffort?: string } | undefined {
+    const record = this.records.find((r) => r.sessionId === sessionId)
     if (record?.model !== undefined) return record.model
     return this.fallbackSelection()
   }
 
-  /** 设置里的默认模型；读不到时回退 deepseek-chat。 */
-  private fallbackSelection(): { provider: string; model: string; reasoningEffort?: string } {
+  /** 设置里的默认模型；读不到或没有已登记供应商时返回 undefined。 */
+  private fallbackSelection(): { provider: string; model: string; reasoningEffort?: string } | undefined {
     try {
       const value = this.defaultSelection?.()
       if (value !== undefined && value.provider.length > 0 && value.model.length > 0) return value
     } catch {
-      /* 设置不可用时用内置默认 */
+      /* 设置不可用时不做任何回退，交由上层提示先选择模型 */
     }
-    return { provider: 'deepseek', model: 'deepseek-chat' }
+    return undefined
   }
 
   /** 会话绑定的 Agent 预设 id。 */
@@ -1184,6 +1185,9 @@ export class SessionService {
         }
 
         const selection = this.resolveSelection(record, payload)
+        if (selection === undefined) {
+          throw new Error('尚未选择模型：请先在设置里登记并选择一个供应商')
+        }
         const allTools = this.enhancements?.toolList(content, record.cwd) ?? []
         // 子智能体工具面裁剪：只保留 allowlist 内的工具。
         const tools =

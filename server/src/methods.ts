@@ -42,6 +42,9 @@ import { runModelCompare } from './services/modelCompare.js'
 import { exportCrashes, listCrashes } from './services/crash.js'
 import { listTelemetry, recordTelemetry, setTelemetryEnabled, telemetryEnabled } from './services/telemetry.js'
 import { chat } from './llm/executor.js'
+import { openBrowser } from './services/browser.js'
+import { runWithAccessModeSession, grantApproval } from './services/toolPermissions.js'
+import { runWithToolRoot } from './tools/registry.js'
 import {
   DEFAULT_SESSION_ACCESS_MODE,
   getSessionAccessMode,
@@ -196,8 +199,12 @@ export async function registerAllMethods(deps: {
     'eval.list': async () => listEvalCases(),
     'eval.save': async (payload) => saveEvalCases(Array.isArray(payload?.cases) ? payload.cases : []),
     'eval.run': async (payload) => {
-      const provider = typeof payload?.provider === 'string' ? payload.provider : 'deepseek'
-      const model = typeof payload?.model === 'string' ? payload.model : 'deepseek-chat'
+      const fallback = llm.defaultSelection()
+      const provider = typeof payload?.provider === 'string' ? payload.provider : fallback?.provider
+      const model = typeof payload?.model === 'string' ? payload.model : fallback?.model
+      if (provider === undefined || model === undefined) {
+        throw new RpcFailure('bad-request', '评估需要指定模型，且当前没有已登记的供应商', {})
+      }
       return runEval((prompt) => runModel(llm, provider, model, prompt), {
         ...(typeof payload?.limit === 'number' ? { limit: payload.limit } : {}),
       })
@@ -352,6 +359,74 @@ export async function registerAllMethods(deps: {
     ),
     'workspaceFiles.readBytes': async (payload) => workspaceFileReadBytes(fileCwd(sessions, payload?.sessionId), payload?.path),
 
+    // ---------------------------------------------------------- terminal / browser（右侧面板）
+    // 终端：复用工具注册中心的 `run_command`（超时 / 输出上限 / 进程树终止
+    // 都在那条路径里），面板只负责发命令与显示输出。
+    'terminal.run': async (payload) => {
+      const registry = deps.tools as { run?: (name: string, args: Record<string, unknown>) => Promise<unknown> } | undefined
+      if (registry === undefined || typeof registry.run !== 'function') {
+        throw new RpcFailure('unavailable', '工具注册中心未就绪', { issues: ['tools registry unavailable'] })
+      }
+      const command = typeof payload?.command === 'string' ? payload.command.trim() : ''
+      if (command.length === 0) {
+        throw new RpcFailure('bad-request', 'command is required', { issues: ['command is required'] })
+      }
+      const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId : ''
+      const cwd = fileCwd(sessions, sessionId)
+      // 与 agent 执行工具同一条上下文链：会话访问模式（完全权限 / 仅可查看 /
+      // 计划模式）+ 会话工作区根，否则终端里的命令会被无会话闸门拦成「需要审批」。
+      const run = (): Promise<unknown> =>
+        registry.run!('run_command', {
+          command,
+          ...(cwd.length > 0 ? { cwd } : {}),
+          ...(payload?.timeout_ms === undefined ? {} : { timeout_ms: Number(payload.timeout_ms) }),
+        })
+      const result = (await (sessionId.length > 0
+        ? runWithAccessModeSession(sessionId, () => runWithToolRoot(cwd.length > 0 ? cwd : undefined, run))
+        : run())) as {
+        isError?: boolean
+        output?: unknown
+        content?: string
+        error?: { code?: string; message?: string }
+      }
+      if (result?.isError === true) {
+        // 审批缺失是「可以解决」的状态：回一个结构化标记，前端据此给出
+        // 「授权后运行」按钮，而不是把后端文案当普通错误显示。
+        if (result.error?.code === 'TOOL_APPROVAL_REQUIRED') {
+          return {
+            ok: false,
+            approvalRequired: true,
+            message: result.error.message ?? '该命令需要人工审批',
+          }
+        }
+        throw new RpcFailure(result.error?.code ?? 'terminal-failed', result.error?.message ?? '命令执行失败', {
+          issues: [result.error?.message ?? '命令执行失败'],
+        })
+      }
+      return { ok: true, output: result?.output ?? null, content: result?.content ?? '' }
+    },
+    // 终端授权：把 run_command 授权给本会话（与 agent 的审批同一份授权表）。
+    'terminal.approve': async (payload) => {
+      const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId : ''
+      grantApproval('run_command', sessionId.length > 0 ? sessionId : undefined)
+      return { ok: true }
+    },
+    'browser.open': async (payload) => {
+      const url = typeof payload?.url === 'string' ? payload.url.trim() : ''
+      if (!/^https?:\/\//i.test(url)) {
+        throw new RpcFailure('bad-request', 'url must start with http:// or https://', {
+          issues: ['url must start with http:// or https://'],
+        })
+      }
+      const result = openBrowser(url)
+      if (!result.ok) {
+        throw new RpcFailure('browser-open-failed', result.error ?? '打开浏览器失败', {
+          issues: [result.error ?? '打开浏览器失败'],
+        })
+      }
+      return { ok: true, url }
+    },
+
     // ---------------------------------------------------------- session
     'session.list': async (payload) => sessions.list(payload),
     'session.search': async (payload) => sessions.search(String(payload?.query ?? '')),
@@ -394,8 +469,9 @@ export async function registerAllMethods(deps: {
       const sessionId = String(payload?.sessionId ?? '')
       const catalog = llm.models()
       const current = sessions.currentSelection(sessionId)
-      const routable = catalog.groups.some((group) => group.id === current.provider)
-      return { current, routable, groups: catalog.groups, failures: catalog.failures }
+      // 未选择模型时给 null（框架的「未选择」态），不能给 undefined（会被序列化丢掉）。
+      const routable = current !== undefined && catalog.groups.some((group) => group.id === current.provider)
+      return { current: current ?? null, routable, groups: catalog.groups, failures: catalog.failures }
     },
     'session.selectModel': async (payload) => sessions.selectModel(
       String(payload?.sessionId ?? ''),

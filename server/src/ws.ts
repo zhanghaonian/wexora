@@ -31,6 +31,172 @@ export interface WsDownlink {
   readonly closed: boolean
 }
 
+/** 一条双向连接（终端用）：既能推帧，也能收到客户端发来的文本帧。 */
+export interface WsLink {
+  /** 推一帧文本。 */
+  send(text: string): void
+  /** 主动断开。 */
+  close(): void
+  readonly closed: boolean
+  /** 收到客户端文本帧。 */
+  onMessage(listener: (text: string) => void): () => void
+  /** 连接关闭。 */
+  onClose(listener: () => void): () => void
+}
+
+/**
+ * 把一个 upgrade 请求升级成**双向**连接（终端用）。
+ *
+ * 与 `acceptDownlink` 的区别：这里会把客户端发来的文本帧交给 `onMessage`，
+ * 而不是一律忽略——终端要收 `{type:'write', data}` 这类输入。
+ */
+export function acceptLink(
+  req: IncomingMessage,
+  socket: Duplex,
+  head: Buffer,
+  onOpen: (link: WsLink) => void,
+): void {
+  const sock = socket as Socket
+  const key = req.headers['sec-websocket-key']
+  const upgrade = String(req.headers.upgrade ?? '').toLowerCase()
+  if (upgrade !== 'websocket' || typeof key !== 'string' || key.length === 0) {
+    socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+    socket.destroy()
+    return
+  }
+  const accept = crypto.createHash('sha1').update(`${key}${GUID}`).digest('base64')
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      `Sec-WebSocket-Accept: ${accept}\r\n` +
+      '\r\n',
+  )
+  sock.setNoDelay(true)
+
+  let closed = false
+  const messageListeners = new Set<(text: string) => void>()
+  const closeListeners = new Set<() => void>()
+
+  const link: WsLink = {
+    send(text: string): void {
+      if (closed) return
+      const ok = writeFrame(sock, 0x1, Buffer.from(text, 'utf8'))
+      if (!ok && sock.writableLength > 4 * 1024 * 1024) {
+        closed = true
+        sock.end()
+      }
+    },
+    close(): void {
+      if (closed) return
+      closed = true
+      try {
+        writeFrame(sock, 0x8, Buffer.alloc(0))
+      } catch {
+        /* 对端已经走了 */
+      }
+      sock.end()
+      for (const listener of [...closeListeners]) listener()
+      messageListeners.clear()
+      closeListeners.clear()
+    },
+    get closed(): boolean {
+      return closed
+    },
+    onMessage(listener): () => void {
+      messageListeners.add(listener)
+      return () => {
+        messageListeners.delete(listener)
+      }
+    },
+    onClose(listener): () => void {
+      closeListeners.add(listener)
+      return () => {
+        closeListeners.delete(listener)
+      }
+    },
+  }
+
+  let buffer = head
+  const onData = (chunk: Buffer): void => {
+    buffer = Buffer.concat([buffer, chunk])
+    if (buffer.length > MAX_BUFFER_BYTES) {
+      link.close()
+      return
+    }
+    for (const frame of takeFrames()) handleFrame(frame)
+  }
+  socket.on('data', onData)
+  socket.on('error', () => {
+    link.close()
+    socket.off('data', onData)
+  })
+  socket.on('close', () => {
+    link.close()
+    socket.off('data', onData)
+  })
+  onOpen(link)
+
+  function handleFrame(frame: { opcode: number; payload: Buffer }): void {
+    switch (frame.opcode) {
+      case 0x8:
+        link.close()
+        return
+      case 0x9:
+        if (!closed) writeFrame(sock, 0xa, frame.payload)
+        return
+      case 0xa:
+        return
+      case 0x1:
+        // 文本帧：交给上层（终端输入）。
+        for (const listener of [...messageListeners]) listener(frame.payload.toString('utf8'))
+        return
+      default:
+        return
+    }
+  }
+
+  function takeFrames(): Array<{ opcode: number; payload: Buffer }> {
+    const out: Array<{ opcode: number; payload: Buffer }> = []
+    while (true) {
+      const buf = buffer
+      if (buf.length < 2) break
+      const opcode = buf[0] & 0x0f
+      const masked = (buf[1] & 0x80) !== 0
+      let length = buf[1] & 0x7f
+      let offset = 2
+      if (length === 126) {
+        if (buf.length < offset + 2) break
+        length = buf.readUInt16BE(offset)
+        offset += 2
+      } else if (length === 127) {
+        if (buf.length < offset + 8) break
+        const big = buf.readBigUInt64BE(offset)
+        if (big > BigInt(MAX_FRAME_PAYLOAD)) {
+          socket.destroy()
+          return out
+        }
+        length = Number(big)
+        offset += 8
+      }
+      const maskLength = masked ? 4 : 0
+      if (buf.length < offset + maskLength + length) break
+      let payload = buf.subarray(offset + maskLength, offset + maskLength + length)
+      if (masked) {
+        const mask = buf.subarray(offset, offset + 4)
+        const unmasked = Buffer.allocUnsafe(length)
+        for (let index = 0; index < length; index += 1) {
+          unmasked[index] = payload[index] ^ mask[index & 3]
+        }
+        payload = unmasked
+      }
+      buffer = buf.subarray(offset + maskLength + length)
+      out.push({ opcode, payload })
+    }
+    return out
+  }
+}
+
 /** 把一个 upgrade 请求升级成下行连接；不是 WebSocket 握手就销毁 socket。 */
 export function acceptDownlink(req: IncomingMessage, socket: Duplex, head: Buffer, onOpen: (link: WsDownlink) => void): void {
   const sock = socket as Socket

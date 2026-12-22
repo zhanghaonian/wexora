@@ -176,7 +176,7 @@ export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
     // Wexora 预览器：对话区右侧面板，把文件链接 / 产出文件点击接管成应用内预览。
     // 排在 ui-conversation 之后（要补丁 workspaces.openPath，并注册 shell.overlay）。
     id: "@wexora/client-preview",
-    inject: ["slots","connection","workspaces","sessions","layout"],
+    inject: ["slots","connection","workspaces","sessions","layout","conversationEvents"],
     immediately: false,
     load: async () => {
       const mod = await import("@/features/preview/plugin")
@@ -408,12 +408,7 @@ export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
       })
     },
   },
-  {
-    id: "@deepseek-ai/dsh-client-ui-permission-presets",
-    inject: ["commandUi","sessions","slots","locale","connection","remote","settingsScope","settingsSchema"],
-    immediately: false,
-    load: () => import("@deepseek-ai/dsh-client-ui-permission-presets/client"),
-  },
+
   {
     id: "@deepseek-ai/dsh-client-ui-reference",
     inject: ["inputTriggers","locale","remote","remote.fileReferences","remote.sessionReferenceResolver"],

@@ -137,6 +137,43 @@ export interface MemoryEntry {
   hitCount: number
 }
 
+/** 工具分组（`tool.groups`）：组名 + 工具数 + 组内工具名。 */
+export interface ToolGroup {
+  group: string
+  count: number
+  tools: string[]
+}
+
+/** 工具预检结果（`tool.dryRun`，与 `registry.dryRun` 同形）。 */
+export interface ToolDryRunResult {
+  ok: boolean
+  tool: string
+  valid: boolean
+  error?: string
+  gate: { ok: boolean; code: string; message: string }
+  effects: string[]
+  diff?: string
+  risk?: { risk: string; reason: string }
+  target?: string
+}
+
+/** 权限模板 id（`toolPermission.templates` / `applyTemplate`）。 */
+export type PermissionTemplateId = 'dev' | 'office' | 'readonly' | 'audit'
+
+/** 工作流校验结果（`workflow.validate`）。 */
+export interface WorkflowValidation {
+  ok: boolean
+  spec?: Record<string, unknown>
+  error?: string
+}
+
+/** 工作流历史版本（`workflow.history`）。 */
+export interface WorkflowHistoryEntry {
+  version: string
+  nodes: unknown[]
+  saved_at: number
+}
+
 /** 工具审批结果（与 `server/src/services/plans.ts` 的 `ApprovalOutcome` 同形）。 */
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
 
@@ -330,10 +367,14 @@ export interface AgentHost {
   toolList(): Promise<ToolView[]>
   toolGet(name: string): Promise<ToolView>
   toolSetEnabled(name: string, enabled: boolean): Promise<ToolView>
+  toolGroups(): Promise<ToolGroup[]>
+  toolDryRun(name: string, args: Record<string, unknown>): Promise<ToolDryRunResult>
   // 工具权限
   permissionList(): Promise<ToolPermissionView[]>
   permissionSet(name: string, mode: ToolPermissionMode): Promise<ToolPermissionView>
   permissionReset(name: string): Promise<ToolPermissionView>
+  permissionTemplates(): Promise<PermissionTemplateId[]>
+  permissionApplyTemplate(template: PermissionTemplateId): Promise<{ template: PermissionTemplateId; applied: number }>
   permissionListRules(): Promise<PermissionRule[]>
   permissionSetRule(input: {
     tool: string
@@ -384,6 +425,11 @@ export interface AgentHost {
   workflowRunEvents(runId: string): Promise<unknown[]>
   workflowTemplateList(): Promise<Array<{ id: string; name: string; description: string; tags: string[] }>>
   workflowTemplateApply(id: string): Promise<void>
+  workflowValidate(workflow: Record<string, unknown>): Promise<WorkflowValidation>
+  workflowResume(runId: string): Promise<Record<string, unknown>>
+  workflowHistory(id: string): Promise<WorkflowHistoryEntry[]>
+  workflowRollback(id: string, version: string): Promise<Record<string, unknown>>
+  workflowRemove(id: string): Promise<void>
   // 可观测性 / 评估
   usageSummary(): Promise<{
     totalInputTokens: number
@@ -547,6 +593,14 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
       if (value?.tool === undefined) throw new Error('tool.setEnabled 未返回工具')
       return value.tool
     },
+    async toolGroups() {
+      const value = (await guard()('tool.groups', {})) as { groups?: ToolGroup[] } | undefined
+      const groups = value?.groups
+      return Array.isArray(groups) ? groups : []
+    },
+    async toolDryRun(name, args) {
+      return (await guard()('tool.dryRun', { name, args })) as ToolDryRunResult
+    },
     // -------------------------------------------------------------- 工具权限
     async permissionList() {
       const value = (await guard()('toolPermission.list', {})) as { permissions?: ToolPermissionView[] } | undefined
@@ -562,6 +616,17 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
       const value = (await guard()('toolPermission.reset', { name })) as { permission?: ToolPermissionView } | undefined
       if (value?.permission === undefined) throw new Error('toolPermission.reset 未返回权限')
       return value.permission
+    },
+    async permissionTemplates() {
+      const value = (await guard()('toolPermission.templates', {})) as { templates?: PermissionTemplateId[] } | undefined
+      const templates = value?.templates
+      return Array.isArray(templates) ? templates : []
+    },
+    async permissionApplyTemplate(template) {
+      return (await guard()('toolPermission.applyTemplate', { template })) as {
+        template: PermissionTemplateId
+        applied: number
+      }
     },
     async permissionListRules() {
       const value = (await guard()('toolPermission.listRules', {})) as { rules?: PermissionRule[] } | undefined
@@ -744,6 +809,25 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
     },
     async workflowTemplateApply(id) {
       await guard()('workflowTemplate.apply', { id })
+    },
+    async workflowValidate(workflow) {
+      return (await guard()('workflow.validate', { workflow })) as WorkflowValidation
+    },
+    async workflowResume(runId) {
+      return (await guard()('workflow.resume', { runId })) as Record<string, unknown>
+    },
+    async workflowHistory(id) {
+      const value = (await guard()('workflow.history', { id })) as { history?: WorkflowHistoryEntry[] } | undefined
+      const history = value?.history
+      return Array.isArray(history) ? history : []
+    },
+    async workflowRollback(id, version) {
+      const value = (await guard()('workflow.rollback', { id, version })) as { workflow?: Record<string, unknown> } | undefined
+      if (value?.workflow === undefined) throw new Error('workflow.rollback 未返回工作流')
+      return value.workflow
+    },
+    async workflowRemove(id) {
+      await guard()('workflow.remove', { id })
     },
     // -------------------------------------------------------------- 可观测性 / 评估
     async usageSummary() {

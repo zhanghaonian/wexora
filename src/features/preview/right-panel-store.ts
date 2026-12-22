@@ -16,7 +16,7 @@
 
 import { setFocusMode } from '@/features/layout/focus-mode'
 
-export type RightTabKind = 'guide' | 'files' | 'preview'
+export type RightTabKind = 'guide' | 'files' | 'preview' | 'deliverables' | 'terminal' | 'browser' | 'tools'
 
 export interface RightTab {
   id: string
@@ -27,6 +27,8 @@ export interface RightTab {
   path?: string
   /** 预览标签：会话 id（解析相对路径）。 */
   sessionId?: string
+  /** 浏览器标签：当前 URL。 */
+  url?: string
 }
 
 type Listener = () => void
@@ -37,6 +39,8 @@ interface RightPanelState {
   fullscreen: boolean
   tabs: RightTab[]
   activeId: string | null
+  /** 当前会话 id：面板的「开始」指南 / 交付物页在没有显式 sessionId 时用它。 */
+  sessionId: string | undefined
   listeners: Set<Listener>
 }
 
@@ -49,10 +53,25 @@ function ensureState(): RightPanelState {
       fullscreen: false,
       tabs: [],
       activeId: null,
+      sessionId: undefined,
       listeners: new Set<Listener>(),
     }
   }
   return globalRef.__wexoraRightPanelState
+}
+
+/** 记录当前会话 id（插件在会话切换 / 打开文件时写入）。 */
+export function setCurrentSession(sessionId: string | undefined): void {
+  const state = ensureState()
+  if (state.sessionId === sessionId) return
+  state.sessionId = sessionId
+  // 指南页 / 交付物页按 sessionId 取数，会话变了要重渲染。
+  emit()
+}
+
+/** 当前会话 id。 */
+export function getCurrentSession(): string | undefined {
+  return ensureState().sessionId
 }
 
 interface Snapshot {
@@ -153,10 +172,25 @@ export function openFilesTab(sessionId?: string): void {
   const state = ensureState()
   const existing = state.tabs.find((tab) => tab.kind === 'files')
   if (existing !== undefined) {
+    if (sessionId !== undefined) existing.sessionId = sessionId
     activate(existing)
     return
   }
-  const tab: RightTab = { id: 'files', kind: 'files', title: '工作区文件', sessionId }
+  const tab: RightTab = { id: 'files', kind: 'files', title: '工作区文件', sessionId: sessionId ?? state.sessionId }
+  state.tabs.push(tab)
+  activate(tab)
+}
+
+/** 打开「交付物」页（本会话产出的文件汇总）。 */
+export function openDeliverablesTab(sessionId?: string): void {
+  const state = ensureState()
+  const existing = state.tabs.find((tab) => tab.kind === 'deliverables')
+  if (existing !== undefined) {
+    if (sessionId !== undefined) existing.sessionId = sessionId
+    activate(existing)
+    return
+  }
+  const tab: RightTab = { id: 'deliverables', kind: 'deliverables', title: '交付物', sessionId: sessionId ?? state.sessionId }
   state.tabs.push(tab)
   activate(tab)
 }
@@ -176,6 +210,47 @@ export function openPreviewTab(path: string, sessionId?: string, title?: string)
     path,
     sessionId,
   }
+  state.tabs.push(tab)
+  activate(tab)
+}
+
+/** 打开「终端」页（会话工作区内执行命令）。 */
+export function openTerminalTab(sessionId?: string): void {
+  const state = ensureState()
+  const existing = state.tabs.find((tab) => tab.kind === 'terminal')
+  if (existing !== undefined) {
+    if (sessionId !== undefined) existing.sessionId = sessionId
+    activate(existing)
+    return
+  }
+  const tab: RightTab = { id: 'terminal', kind: 'terminal', title: '终端', sessionId: sessionId ?? state.sessionId }
+  state.tabs.push(tab)
+  activate(tab)
+}
+
+/** 打开「浏览器」页（面板内嵌网页）。 */
+export function openBrowserTab(url?: string): void {
+  const state = ensureState()
+  const existing = state.tabs.find((tab) => tab.kind === 'browser')
+  if (existing !== undefined) {
+    if (url !== undefined) existing.url = url
+    activate(existing)
+    return
+  }
+  const tab: RightTab = { id: 'browser', kind: 'browser', title: '浏览器', url }
+  state.tabs.push(tab)
+  activate(tab)
+}
+
+/** 打开「更多工具」页（入口汇总）。 */
+export function openToolsTab(): void {
+  const state = ensureState()
+  const existing = state.tabs.find((tab) => tab.kind === 'tools')
+  if (existing !== undefined) {
+    activate(existing)
+    return
+  }
+  const tab: RightTab = { id: 'tools', kind: 'tools', title: '更多工具' }
   state.tabs.push(tab)
   activate(tab)
 }
@@ -220,6 +295,12 @@ function baseName(path: string): string {
   toggleFullscreen,
   openFiles: openFilesTab,
   openPreview: openPreviewTab,
+  openDeliverables: openDeliverablesTab,
+  openTerminal: openTerminalTab,
+  openBrowser: openBrowserTab,
+  openTools: openToolsTab,
+  setCurrentSession,
+  getCurrentSession,
   // 供会话头入口反映开合态（`chrome-components.tsx` 的 HeaderUtilities）。
   getSnapshot: getRightPanel,
   subscribe: subscribeRightPanel,

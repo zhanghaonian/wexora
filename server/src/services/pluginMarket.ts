@@ -133,13 +133,21 @@ const DOWNLOAD_TIMEOUT_MS = 120_000
 /** 下发给浏览器的 client bundle 大小上限（防止插件目录里的巨型文件打爆内存）。 */
 const MAX_BUNDLE_BYTES = 8 * 1024 * 1024
 
-/** 编译后位于 <root>/server/dist/services，上跳三层即项目根（src 态同样成立）。 */
-const PROJECT_ROOT = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  '..',
-  '..',
-  '..',
-)
+/**
+ * 编译后位于 <root>/server/dist/services。
+ * - `SERVER_ROOT`：后端目录（`<root>/server`），打包态为 `resources/server`。
+ * - `PROJECT_ROOT`：上跳一层即项目根（dev）或 `resources`（打包态）。
+ * - `NODE_MODULES_ROOT`：后端依赖所在处。dev 用仓库根 `node_modules`；
+ *   打包态后端入口在 `resources/server/dist/index.js`，Node 的裸 import 只沿
+ *   `resources/server` 向上查找，因此依赖被收集到 `resources/server/node_modules`。
+ */
+const SERVER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
+const PROJECT_ROOT = path.resolve(SERVER_ROOT, '..')
+const NODE_MODULES_ROOT = (() => {
+  const repoModules = path.join(PROJECT_ROOT, 'node_modules')
+  if (fs.existsSync(path.join(repoModules, '@deepseek-ai', 'cordis'))) return PROJECT_ROOT
+  return SERVER_ROOT
+})()
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -782,11 +790,31 @@ function githubRepoRoot(sourceDir: string): string {
 
 /** 把项目根 node_modules 桥接进插件目录，让插件的裸 import 能解析到 Wexora 依赖。 */
 function bridgeNodeModules(pluginsRoot: string): void {
-  const target = path.join(PROJECT_ROOT, 'node_modules')
+  const target = path.join(NODE_MODULES_ROOT, 'node_modules')
   if (!fs.existsSync(target)) return
   const link = path.join(pluginsRoot, 'node_modules')
   try {
-    if (fs.existsSync(link)) return
+    // 已有链接可能指向旧位置（例如 dev 态指向仓库根 node_modules，换成安装版后
+    // 仍留着），必须校验目标，否则插件会继续解析到不存在的依赖。
+    if (fs.existsSync(link)) {
+      let current: string | null = null
+      try {
+        current = path.resolve(pluginsRoot, fs.readlinkSync(link))
+      } catch {
+        current = null
+      }
+      if (current !== null && path.resolve(current) === path.resolve(target)) return
+      try {
+        fs.unlinkSync(link)
+      } catch {
+        try {
+          fs.rmdirSync(link)
+        } catch {
+          /* 非链接目录：保留，交给 Node 自己解析 */
+          return
+        }
+      }
+    }
     fs.symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir')
   } catch (error) {
     console.warn('[wexora-server] 插件 node_modules 桥接失败（插件可能无法解析依赖）：', messageOf(error))
@@ -880,7 +908,7 @@ export class PluginMarketService {
   /** 读 dsh-base 的 patch（打包后在 app.asar/node_modules 内）。 */
   private readBasePatch(): ReturnType<typeof parsePluginPatch> | null {
     const file = path.join(
-      PROJECT_ROOT,
+      NODE_MODULES_ROOT,
       'node_modules',
       '@deepseek-ai',
       'dsh-base',
@@ -1585,7 +1613,7 @@ export class PluginMarketService {
   private async loadRow(row: LoaderRow, cachedPlugin?: any): Promise<void> {
     const ctx = this.ensureHostContext()
     const record = this.records.get(row.source)
-    const baseDir = record !== undefined ? record.path : PROJECT_ROOT
+    const baseDir = record !== undefined ? record.path : NODE_MODULES_ROOT
     const req = createRequire(path.join(baseDir, 'package.json'))
     const scope = await this.expressionScope(ctx, req, baseDir)
 

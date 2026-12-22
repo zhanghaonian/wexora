@@ -5,6 +5,9 @@
  * Wexora 自研后端没有这个字段，所以这里直接从 `session.history` 里扫
  * `write_file` / `edit_file` 的成功调用，按轮次汇总路径，供对话尾的
  * 产出文件行使用。产出文件点击后经 `openFile` → 预览器打开。
+ *
+ * 增量：每个会话记住已扫到的最远 seq，再次扫描只拉 `sinceSeq` 之后的事件
+ * （后端 `session.history` 支持），避免长会话每次全量重扫。
  */
 
 import { callPreviewRpc } from './rpc'
@@ -47,20 +50,34 @@ interface ToolResultEvent {
 
 interface SessionEventLike {
   type?: string
+  seq?: number
   data?: ToolCallEvent & ToolResultEvent
 }
 
 interface HistoryResponse {
-  ok: boolean
-  value?: { events?: Array<{ event?: SessionEventLike }> }
-  error?: { message?: string }
+  events?: Array<{ event?: SessionEventLike }>
+  hasMore?: boolean
 }
 
+/** 每个会话的按轮次产出文件。 */
 const cache = new Map<string, Map<number, string[]>>()
+/** 每个会话已扫到的最远 seq（增量拉取的游标）。 */
+const cursor = new Map<string, number>()
+/** 进行中的扫描（并发调用共用同一次拉取）。 */
 const pending = new Map<string, Promise<void>>()
 
 export function producedForTurn(sessionId: string, turn: number): string[] | null {
   return cache.get(sessionId)?.get(turn) ?? null
+}
+
+/** 本会话所有有产出的轮次（升序），供交付物页汇总。 */
+export function producedTurns(sessionId: string): Array<{ turn: number; paths: string[] }> {
+  const bySession = cache.get(sessionId)
+  if (bySession === undefined) return []
+  return [...bySession.entries()]
+    .filter(([, paths]) => paths.length > 0)
+    .sort((a, b) => a[0] - b[0])
+    .map(([turn, paths]) => ({ turn, paths: [...paths] }))
 }
 
 /** 从工具结果文本里取「已写入 <path>」的绝对路径（服务端会回显解析后的路径）。 */
@@ -91,14 +108,29 @@ export async function ensureProduced(sessionId: string): Promise<void> {
 
 async function scanProduced(sessionId: string): Promise<void> {
   try {
-    const res = (await callPreviewRpc<HistoryResponse>('session.history', { sessionId }))
-    if (res?.ok !== true) return
-    const events = res.value?.events ?? []
+    const since = cursor.get(sessionId)
+    const res = await callPreviewRpc<HistoryResponse>('session.history', {
+      sessionId,
+      ...(since === undefined ? {} : { sinceSeq: since }),
+    })
+    const events = res?.events ?? []
+    if (events.length === 0) return
+
+    const bySession = cache.get(sessionId) ?? new Map<number, string[]>()
     const calls = new Map<string, { turn: number; path: string }>()
     const okCallIds = new Set<string>()
+    // 游标只推进到已结束的回合：运行中的回合可能还没发 tool/result，提前推进
+    // 会把它漏掉（下次增量扫描不会再拉这段）。
+    let maxSeq = since ?? 0
+    let endedSeq = since ?? 0
+
     for (const entry of events) {
       const event = entry?.event
       if (event === undefined) continue
+      if (typeof event.seq === 'number' && event.seq > maxSeq) maxSeq = event.seq
+      if (event.type === 'turn/end' && typeof event.seq === 'number' && event.seq > endedSeq) {
+        endedSeq = event.seq
+      }
       if (event.type === 'tool/call') {
         const data = event.data as ToolCallEvent
         if (data?.name !== 'write_file' && data?.name !== 'edit_file') continue
@@ -127,20 +159,31 @@ async function scanProduced(sessionId: string): Promise<void> {
         if (record !== undefined) calls.set(callId, { ...record, path: resultPath })
       }
     }
-    const byTurn = new Map<number, string[]>()
     for (const [callId, { turn, path }] of calls.entries()) {
       if (!okCallIds.has(callId)) continue
-      const list = byTurn.get(turn) ?? []
+      const list = bySession.get(turn) ?? []
       if (!list.includes(path)) list.push(path)
-      byTurn.set(turn, list)
+      bySession.set(turn, list)
     }
-    cache.set(sessionId, byTurn)
+    cache.set(sessionId, bySession)
+    // 只把游标推进到已结束回合的末尾；运行中的回合下次会重新拉。
+    cursor.set(sessionId, endedSeq > (since ?? 0) ? endedSeq : maxSeq)
   } catch {
     /* 历史拉取失败：本轮不显示产出行 */
   }
 }
 
+/** 作废某会话的产出缓存（新回合完成后调用，下次读取会重新增量扫描）。 */
+export function invalidateProduced(sessionId?: string): void {
+  if (sessionId === undefined) {
+    cache.clear()
+    cursor.clear()
+  } else {
+    cache.delete(sessionId)
+    cursor.delete(sessionId)
+  }
+}
+
 export function resetProduced(sessionId?: string): void {
-  if (sessionId === undefined) cache.clear()
-  else cache.delete(sessionId)
+  invalidateProduced(sessionId)
 }
