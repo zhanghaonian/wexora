@@ -578,9 +578,9 @@ async function spawnWexoraServer(): Promise<string> {
     const text = chunk.toString('utf-8').trim()
     if (text.length > 0) warn(`[server] ${text}`)
   })
-  const reachable = spawnFailed ? false : await waitHealthy(base, 20_000)
+  const reachable = spawnFailed ? false : await waitHealthy(base, 90_000)
   if (!reachable) {
-    if (!spawnFailed) warn(`自研后端在 20s 内没有应答 ${base}/api/health`)
+    if (!spawnFailed) warn(`自研后端在 90s 内没有应答 ${base}/api/health`)
     killTree(proc, port)
     return ''
   }
@@ -1038,6 +1038,12 @@ function createWindow(sessionId?: string): void {
       // `browser.fetch` 的本地代理，而不是关掉 webSecurity。
       webSecurity: true,
     },
+  })
+
+  // dsh 客户端 UI 会把 document.title 改成自己的品牌名（DeepSeek Harness），
+  // 桌面窗口标题固定为 Wexora，不让页面标题顶掉。
+  mainWindow.on('page-title-updated', (event) => {
+    event.preventDefault()
   })
 
   // 验证用开关：

@@ -102,7 +102,36 @@ node server/scripts/verify-p8.mjs
   3. `GH_TOKEN=<pat> npx electron-builder --win --publish always` 上传 Release
      （或手动在 GitHub Releases 里上传 `*.exe` / `latest.yml` / `*.blockmap`）；
   4. 下次启动时应用即可检测到新版本并下载安装。
-- 更新源只认 GitHub Releases 的 `latest.yml`；换源改 `build.publish` 后重新打包。
+- 更新源只认发布页上的 `latest.yml`；换源改 `build.publish` 后重新打包。
+
+### 换到 Gitee（不用服务器）
+
+Gitee 没有 electron-updater 原生 provider，但可以用 `generic` + Gitee 发布的附件，
+同样不需要自建服务器：
+
+1. Gitee 仓库 → 发布 → 新建发布（标签 `v0.1.0`），把 `Wexora Setup 0.1.0.exe`、
+   `latest.yml`、`*.blockmap` 三个文件作为附件上传；
+2. `package.json` 的 `build.publish` 改成：
+   ```json
+   "publish": {
+     "provider": "generic",
+     "url": "https://gitee.com/ss-132121242/wexora/releases/download/v0.1.0"
+   }
+   ```
+3. 重新 `npm run dist`，`resources/app-update.yml` 会变成 `provider: generic` +
+   `url: ...`；
+4. 以后每次发版：改版本号 → `npm run dist` → 在 Gitee 新建发布并上传这三个文件。
+   附件名必须和 `latest.yml` 里的 `path` 一致（electron-builder 用的是
+   `Wexora-Setup-0.1.0.exe` 这种无空格的名字）。
+
+注意：
+
+- Gitee 发布附件的下载地址是 `.../releases/download/<tag>/<file>`，公开仓库无需
+  登录即可下载；私有仓库需要登录，electron-updater 不带 cookie，会 403。
+- Gitee 单个 git 文件上限 100MB，安装包 154MB 不能直接提交进仓库，只能走发布附件。
+- `generic` 只支持下载，`npm run dist:publish` 不适用；发布是手动上传附件。
+- Gitee Pages 也可以（`https://<owner>.gitee.io/<repo>/`），但同样受 100MB 文件
+  上限限制，且要手动开启 Pages，不如发布附件直接。
 - **签名校验已关闭**（`build.win.verifyUpdateCodeSignature: false`），与 DSH 桌面版
   同一套做法：DSH 的 exe 全部未签名，其 `resources/app-update.yml` 也没有
   `publisherName`。项目用自签证书（`CN=Wexora`，不在系统受信任根里），

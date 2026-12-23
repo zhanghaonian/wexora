@@ -222,7 +222,7 @@ if ($mainEntry -notlike "*shell/dist/main.js*") {
 # 表现为「产物其实已更新，脚本报失败」。所以打包前主动收一遍残留进程。
 Write-Host "`n==> 清理占用 dist 的残留进程" -ForegroundColor Cyan
 $busyProcs = @(Get-Process -ErrorAction SilentlyContinue |
-    Where-Object { $_.ProcessName -eq "Wexora" -or $_.ProcessName -eq "app-builder" -or $_.ProcessName -eq "makensis" })
+    Where-Object { $_.ProcessName -in @("Wexora", "Wexora-core", "wexora-sandbox", "app-builder", "makensis") })
 if ($busyProcs.Count -eq 0) {
     Write-Host "    无残留进程" -ForegroundColor DarkGray
 }
