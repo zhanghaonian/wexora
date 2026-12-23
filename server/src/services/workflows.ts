@@ -13,6 +13,7 @@ import { ensureDataDir } from '../store/paths.js'
 import { parseWorkflow, specView, validate, WorkflowError, type WorkflowNode, type WorkflowSpec } from '../workflow/artifacts.js'
 import { WorkflowEngine, type LlmRunner, type RunEvent, type ToolRunner } from '../workflow/engine.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
+import type { TaskCenter } from './taskCenter.js'
 
 export interface WorkflowRecord {
   id: string
@@ -80,6 +81,12 @@ export class WorkflowService {
   private engine: WorkflowEngine
   /** 正在运行的记录（onProgress / onEvent 按 runId 归属）。 */
   private readonly activeRuns = new Map<string, WorkflowRunRecord>()
+  /** P2-7：任务中心（可选；由 index.ts 注入）。 */
+  private taskCenter: TaskCenter | undefined
+
+  setTaskCenter(center: TaskCenter): void {
+    this.taskCenter = center
+  }
   /** 运行事件日志（P5-12 回放）。 */
   private readonly runEvents = new Map<string, RunEvent[]>()
 
@@ -256,6 +263,15 @@ export class WorkflowService {
     if (this.runs.length > MAX_RUN_RECORDS) this.runs.splice(0, this.runs.length - MAX_RUN_RECORDS)
     this.persistRuns()
     this.activeRuns.set(runId, run)
+    // P2-7：任务中心登记工作流运行。
+    this.taskCenter?.upsert({
+      id: `workflow:${runId}`,
+      kind: 'workflow',
+      refId: runId,
+      ...(sessionId.length > 0 ? { sessionId } : {}),
+      title: `工作流 ${id}`,
+      status: 'running',
+    })
     try {
       const result = await this.engine.run(spec, inputs, runId, signal)
       run.status = result.status
@@ -270,6 +286,15 @@ export class WorkflowService {
     }
     run.finished_at = Date.now() / 1000
     this.persistRuns()
+    this.taskCenter?.upsert({
+      id: `workflow:${runId}`,
+      kind: 'workflow',
+      refId: runId,
+      ...(run.sessionId.length > 0 ? { sessionId: run.sessionId } : {}),
+      title: `工作流 ${run.workflowId}`,
+      status: run.status === 'finished' ? 'completed' : run.status === 'cancelled' ? 'cancelled' : 'failed',
+      ...(run.error.length > 0 ? { error: run.error } : {}),
+    })
     return run
   }
 
@@ -307,6 +332,15 @@ export class WorkflowService {
     }
     run.finished_at = Date.now() / 1000
     this.persistRuns()
+    this.taskCenter?.upsert({
+      id: `workflow:${runId}`,
+      kind: 'workflow',
+      refId: runId,
+      ...(run.sessionId.length > 0 ? { sessionId: run.sessionId } : {}),
+      title: `工作流 ${run.workflowId}`,
+      status: run.status === 'finished' ? 'completed' : run.status === 'cancelled' ? 'cancelled' : 'failed',
+      ...(run.error.length > 0 ? { error: run.error } : {}),
+    })
     return run
   }
 

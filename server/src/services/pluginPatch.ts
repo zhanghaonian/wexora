@@ -203,8 +203,12 @@ const JS_DENY_TOKENS = [
 function jsExpressionAllowed(expression: string, scope: Record<string, unknown>): boolean {
   const source = expression.trim()
   if (source.length === 0 || source.length > 2_000) return false
+  // 模板字符串会把 `${…}` 里的标识符从下面的词法扫描中“藏”起来（字符串
+  // 剥离会把整个模板替换成 ""），而 vm 上下文里又有 process / require，
+  // 等于绕过白名单。补丁表达式不需要模板字符串，直接拒绝。
+  if (source.includes('`') || source.includes('${')) return false
   // 先把字符串字面量挖掉（字符串内容里出现 process 等词是合法的）。
-  const withoutStrings = source.replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, '""')
+  const withoutStrings = source.replace(/(['"])(?:\\.|(?!\1)[^\\])*\1/g, '""')
   if (/[;{}]|\/\/[^\n]*|\/\*/.test(withoutStrings)) return false // 语句 / 注释 / 正则
   if (/=>/.test(withoutStrings)) return false // 箭头函数
   if (/\b(?:new|typeof|instanceof|delete|void|await|yield|in|of)\b/.test(withoutStrings)) return false

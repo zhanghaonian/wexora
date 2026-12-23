@@ -236,6 +236,7 @@ export function matchesMarketPlugin(
     plugin.name,
     plugin.owner,
     plugin.npm ?? '',
+    plugin.install,
     plugin.description.en ?? '',
     plugin.description.zh ?? '',
     ...plugin.category.map((id) => categoryLabel(id, categories, locale)),
@@ -295,13 +296,22 @@ const CAPABILITY_LABELS: Record<string, string> = {
   shell: 'Shell 执行',
   'fs-read': '文件读取',
   'fs-write': '文件写入',
+  fs: '文件系统',
   env: '环境变量',
   network: '网络访问',
+  net: '网络访问',
   credentials: '凭据访问',
   llm: '模型调用',
   'dynamic-code': '动态代码',
   'host-runtime': '宿主运行时',
+  host: '宿主运行时',
   subagent: '子智能体',
+  settings: '设置读写',
+  sessions: '会话访问',
+  workspace: '工作区访问',
+  tools: '工具注册',
+  events: '事件订阅',
+  webServer: 'HTTP 服务',
 }
 
 /** 能力的中文显示名（未声明的能力原样返回）。 */
@@ -311,6 +321,73 @@ export function capabilityLabel(id: string): string {
 
 export function capabilityLabels(ids: readonly string[]): string[] {
   return ids.map(capabilityLabel)
+}
+
+interface ParsedVersion {
+  core: number[]
+  pre: string[]
+}
+
+function parseVersion(raw: string): ParsedVersion | null {
+  const value = raw.trim().replace(/^v/i, '')
+  if (!/^\d+(?:\.\d+){0,2}(?:[-+][0-9A-Za-z.-]+)?$/.test(value)) return null
+  // 构建元数据（`+build`）不参与版本优先级，先剥掉。
+  const [coreAndPre] = value.split('+', 2)
+  const [corePart, prePart] = coreAndPre.split('-', 2)
+  return {
+    core: corePart.split('.').map((part) => Number.parseInt(part, 10)),
+    pre: prePart !== undefined && prePart.length > 0 ? prePart.split('.') : [],
+  }
+}
+
+/**
+ * 宽松 semver 比较：支持 `v` 前缀、缺省补丁位与预发布段。
+ * 无法解析时退回字符串比较（带数字序），保证排序稳定。
+ */
+export function compareVersions(a: string, b: string): number {
+  const pa = parseVersion(a)
+  const pb = parseVersion(b)
+  if (pa === null || pb === null) {
+    return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
+  }
+  for (let index = 0; index < 3; index += 1) {
+    const delta = (pa.core[index] ?? 0) - (pb.core[index] ?? 0)
+    if (delta !== 0) return delta
+  }
+  // 正式版 > 预发布版。
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0
+  if (pa.pre.length === 0) return 1
+  if (pb.pre.length === 0) return -1
+  for (let index = 0; index < Math.max(pa.pre.length, pb.pre.length); index += 1) {
+    const left = pa.pre[index]
+    const right = pb.pre[index]
+    if (left === undefined) return -1
+    if (right === undefined) return 1
+    const leftNumeric = /^\d+$/.test(left)
+    const rightNumeric = /^\d+$/.test(right)
+    if (leftNumeric && rightNumeric) {
+      const delta = Number(left) - Number(right)
+      if (delta !== 0) return delta
+    } else if (leftNumeric) {
+      return -1
+    } else if (rightNumeric) {
+      return 1
+    } else {
+      const delta = left.localeCompare(right)
+      if (delta !== 0) return delta
+    }
+  }
+  return 0
+}
+
+/** 目录里的版本是否比已安装版本更新。 */
+export function isNewerVersion(
+  installed: string | null,
+  available: string | null,
+): boolean {
+  if (installed === null || available === null) return false
+  if (installed.length === 0 || available.length === 0) return false
+  return compareVersions(available, installed) > 0
 }
 
 export function compareByStars(a: MarketPlugin, b: MarketPlugin): number {

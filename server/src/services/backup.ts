@@ -47,6 +47,16 @@ const DEFAULT_ENTRIES = [
   'tool-permissions.json',
   'tool-rules.json',
   'subagents.json',
+  // bot 域（P0）：索引 + home 文件夹（SOUL / MEMORY / memory）。
+  'bots.json',
+  'bots',
+  // bot 域（P1–P3）：工作项 / 自动化 / 连接器 / 群聊 / worker。
+  'bot-items',
+  'bot-automations.json',
+  'bot-automation-runs',
+  'bot-connectors.json',
+  'bot-rooms.json',
+  'bot-workers.json',
   'audit.jsonl',
 ] as const
 

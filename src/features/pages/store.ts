@@ -8,7 +8,7 @@
  * 侧栏入口同时引用，拆包后可能是两个模块实例，各自持状态会导致「设了页面却不显示」。
  */
 
-export type PageId = 'agent' | 'plugins' | 'plugins-market' | 'mcp-skills'
+export type PageId = 'agent' | 'plugins' | 'plugins-market' | 'mcp-skills' | 'bots'
 
 /** 页面对应的框架设置分区 id（`settings.section` 的注册 id）。 */
 export const PAGE_SECTION: Record<PageId, string> = {
@@ -16,6 +16,7 @@ export const PAGE_SECTION: Record<PageId, string> = {
   plugins: 'plugins',
   'plugins-market': 'wexora-plugins-market',
   'mcp-skills': 'wexora-mcp-skills',
+  bots: 'wexora-bots',
 }
 
 export const PAGE_TITLE: Record<PageId, string> = {
@@ -23,6 +24,7 @@ export const PAGE_TITLE: Record<PageId, string> = {
   plugins: '插件',
   'plugins-market': '插件市场',
   'mcp-skills': 'MCP 与技能',
+  bots: '机器人',
 }
 
 type Listener = () => void

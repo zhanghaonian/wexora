@@ -74,6 +74,19 @@ const LONGCAT: CatalogModel[] = [
   { id: 'LongCat-8B-128K-Chat', name: 'LongCat 8B 128K', contextWindow: 131_072, maxTokens: 8192 },
 ]
 
+// P1-6：Gemini / Bedrock 的内置模型目录。
+const GEMINI: CatalogModel[] = [
+  { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', contextWindow: 1_048_576, maxTokens: 65_536 },
+  { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', contextWindow: 1_048_576, maxTokens: 65_536 },
+  { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', contextWindow: 1_048_576, maxTokens: 8_192 },
+]
+
+const BEDROCK: CatalogModel[] = [
+  { id: 'anthropic.claude-sonnet-4-20250514-v1:0', name: 'Claude Sonnet 4', contextWindow: 200_000, maxTokens: 64_000 },
+  { id: 'anthropic.claude-opus-4-1-20250805-v1:0', name: 'Claude Opus 4.1', contextWindow: 200_000, maxTokens: 32_000 },
+  { id: 'us.anthropic.claude-sonnet-4-5-20250929-v1:0', name: 'Claude Sonnet 4.5', contextWindow: 200_000, maxTokens: 64_000 },
+]
+
 /** 内置目录，按展示顺序。 */
 export const BUILTIN_PROVIDERS: readonly CatalogProvider[] = [
   {
@@ -146,6 +159,31 @@ export const BUILTIN_PROVIDERS: readonly CatalogProvider[] = [
     baseUrl: 'http://localhost:11434',
     api: 'ollama',
     models: [],
+  },
+  // P1-6：Gemini / Azure / Bedrock。
+  {
+    id: 'gemini',
+    name: 'Gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    api: 'gemini-generateContent',
+    envKey: 'GEMINI_API_KEY',
+    models: GEMINI,
+  },
+  {
+    id: 'azure-openai',
+    name: 'Azure OpenAI',
+    baseUrl: 'https://YOUR_RESOURCE.openai.azure.com',
+    api: 'azure-openai',
+    envKey: 'AZURE_OPENAI_API_KEY',
+    models: [],
+  },
+  {
+    id: 'bedrock',
+    name: 'AWS Bedrock',
+    baseUrl: 'https://bedrock-runtime.us-east-1.amazonaws.com',
+    api: 'bedrock-converse',
+    envKey: 'AWS_ACCESS_KEY_ID',
+    models: BEDROCK,
   },
 ]
 

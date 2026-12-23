@@ -49,9 +49,15 @@ interface BytesResult {
 }
 
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'svg'])
+const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a', 'opus'])
+const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'avi', 'mkv', 'm4v'])
+const ARCHIVE_EXTENSIONS = new Set(['zip'])
+const RTF_EXTENSIONS = new Set(['rtf'])
+const DELIMITED_EXTENSIONS = new Set(['csv', 'tsv'])
+const OFFICE_EXTENSIONS = new Set(['doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx'])
 const TEXT_EXTENSIONS = new Set([
   'txt', 'md', 'markdown', 'mdx', 'json', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx',
-  'css', 'scss', 'less', 'xml', 'csv', 'tsv', 'yml', 'yaml', 'toml', 'ini', 'log',
+  'css', 'scss', 'less', 'xml', 'yml', 'yaml', 'toml', 'ini', 'log',
   'py', 'rb', 'go', 'rs', 'java', 'c', 'h', 'cpp', 'hpp', 'cs', 'php', 'sql', 'sh', 'bat', 'ps1',
 ])
 const CODE_LANGUAGE: Record<string, string> = {
@@ -122,6 +128,18 @@ export function FilePreview({ path, sessionId }: FilePreviewProps): React.JSX.El
   }
 
   const ext = extensionOf(stat.path)
+  const supported =
+    IMAGE_EXTENSIONS.has(ext) ||
+    ext === 'pdf' ||
+    ext === 'html' ||
+    ext === 'htm' ||
+    TEXT_EXTENSIONS.has(ext) ||
+    DELIMITED_EXTENSIONS.has(ext) ||
+    OFFICE_EXTENSIONS.has(ext) ||
+    AUDIO_EXTENSIONS.has(ext) ||
+    VIDEO_EXTENSIONS.has(ext) ||
+    ARCHIVE_EXTENSIONS.has(ext) ||
+    RTF_EXTENSIONS.has(ext)
   return (
     <div className="wxpv" data-wexora-preview="">
       <PreviewHeader stat={stat} sessionId={sessionId} />
@@ -129,18 +147,16 @@ export function FilePreview({ path, sessionId }: FilePreviewProps): React.JSX.El
         {IMAGE_EXTENSIONS.has(ext) && <ImagePreview path={path} sessionId={sessionId} stat={stat} />}
         {ext === 'pdf' && <PdfPreview path={path} sessionId={sessionId} stat={stat} />}
         {(ext === 'html' || ext === 'htm') && <HtmlPreview path={path} sessionId={sessionId} stat={stat} />}
+        {DELIMITED_EXTENSIONS.has(ext) && <DelimitedPreview path={path} sessionId={sessionId} stat={stat} />}
+        {RTF_EXTENSIONS.has(ext) && <RtfPreview path={path} sessionId={sessionId} stat={stat} />}
+        {AUDIO_EXTENSIONS.has(ext) && <MediaPreview path={path} sessionId={sessionId} stat={stat} kind="audio" />}
+        {VIDEO_EXTENSIONS.has(ext) && <MediaPreview path={path} sessionId={sessionId} stat={stat} kind="video" />}
+        {ARCHIVE_EXTENSIONS.has(ext) && <ZipPreview path={path} sessionId={sessionId} />}
         {TEXT_EXTENSIONS.has(ext) && <TextPreview path={path} sessionId={sessionId} stat={stat} />}
-        {(ext === 'doc' || ext === 'docx' || ext === 'ppt' || ext === 'pptx' || ext === 'xls' || ext === 'xlsx') && (
-          <OfficePreview path={path} sessionId={sessionId} ext={ext} />
+        {OFFICE_EXTENSIONS.has(ext) && <OfficePreview path={path} sessionId={sessionId} ext={ext} />}
+        {!supported && (
+          <Message title="该格式暂不支持在线预览" detail={`${stat.name} · ${formatSize(stat.size)}`} path={path} />
         )}
-        {!IMAGE_EXTENSIONS.has(ext) &&
-          ext !== 'pdf' &&
-          ext !== 'html' &&
-          ext !== 'htm' &&
-          !TEXT_EXTENSIONS.has(ext) &&
-          !(ext === 'doc' || ext === 'docx' || ext === 'ppt' || ext === 'pptx' || ext === 'xls' || ext === 'xlsx') && (
-            <Message title="该格式暂不支持在线预览" detail={`${stat.name} · ${formatSize(stat.size)}`} path={path} />
-          )}
       </div>
     </div>
   )
@@ -402,6 +418,266 @@ function HtmlPreview({ path, sessionId, stat }: { path: string; sessionId?: stri
   )
 }
 
+/** 分页读取文本（最多 1MB），复用给 CSV / RTF 预览。 */
+async function readText(
+  path: string,
+  sessionId: string | undefined,
+  size: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  const pages: string[] = []
+  let offset = 0
+  while (offset < Math.min(size, 1024 * 1024)) {
+    const page = await callRpc<TextPage>('workspaceFiles.read', { sessionId, path, offset, limit: 64 * 1024 }, signal)
+    pages.push(page.text)
+    offset = page.nextOffset
+    if (page.eof) break
+  }
+  return pages.join('')
+}
+
+/** CSV / TSV 解析（支持引号包裹与转义）。 */
+function parseDelimited(text: string, delimiter: string): string[][] {
+  const rows: string[][] = []
+  let row: string[] = []
+  let field = ''
+  let quoted = false
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    if (quoted) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"'
+          i += 1
+        } else {
+          quoted = false
+        }
+      } else {
+        field += ch
+      }
+      continue
+    }
+    if (ch === '"') {
+      quoted = true
+    } else if (ch === delimiter) {
+      row.push(field)
+      field = ''
+    } else if (ch === '\n') {
+      row.push(field)
+      rows.push(row)
+      row = []
+      field = ''
+    } else if (ch !== '\r') {
+      field += ch
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field)
+    rows.push(row)
+  }
+  return rows
+}
+
+/** RTF → 纯文本（去掉控制字 / 分组，保留正文）。 */
+function rtfToText(rtf: string): string {
+  return rtf
+    .replace(/\\'([0-9a-fA-F]{2})/g, (_match, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .replace(/\\(par|line)\b/g, '\n')
+    .replace(/\\u(-?\d+)\s?/g, (_match, code: string) => String.fromCharCode(Number(code)))
+    .replace(/\\[a-zA-Z]+-?\d*\s?/g, '')
+    .replace(/[{}]/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+function DelimitedPreview({ path, sessionId, stat }: { path: string; sessionId?: string; stat: FileStat }): React.JSX.Element {
+  const [rows, setRows] = useState<string[][] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    const abort = new AbortController()
+    void readText(path, sessionId, stat.size, abort.signal)
+      .then((text) => {
+        if (alive) setRows(parseDelimited(text, extensionOf(stat.path) === 'tsv' ? '\t' : ','))
+      })
+      .catch((err: unknown) => {
+        if (alive) setError(err instanceof Error ? err.message : String(err))
+      })
+    return () => {
+      alive = false
+      abort.abort()
+    }
+  }, [path, sessionId, stat.size, stat.path])
+
+  if (error !== null) return <Message title="读取失败" detail={error} path={path} />
+  if (rows === null) {
+    return (
+      <div style={wrapStyle}>
+        <P.StateDot size={28} />
+        <div style={hintStyle}>正在读取表格…</div>
+      </div>
+    )
+  }
+  if (rows.length === 0) return <Message title="表格为空" detail={stat.name} path={path} />
+
+  return (
+    <div style={tableWrapStyle}>
+      <table style={tableStyle}>
+        <tbody>
+          {rows.slice(0, 2000).map((row, rowIndex) => (
+            <tr key={rowIndex}>
+              {row.map((cell, cellIndex) => (
+                <td key={cellIndex} style={tableCellStyle}>{cell}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {rows.length > 2000 && <div style={tableMoreStyle}>仅显示前 2000 行</div>}
+    </div>
+  )
+}
+
+function RtfPreview({ path, sessionId, stat }: { path: string; sessionId?: string; stat: FileStat }): React.JSX.Element {
+  const [text, setText] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    const abort = new AbortController()
+    void readText(path, sessionId, stat.size, abort.signal)
+      .then((value) => {
+        if (alive) setText(rtfToText(value))
+      })
+      .catch((err: unknown) => {
+        if (alive) setError(err instanceof Error ? err.message : String(err))
+      })
+    return () => {
+      alive = false
+      abort.abort()
+    }
+  }, [path, sessionId, stat.size])
+
+  if (error !== null) return <Message title="读取失败" detail={error} path={path} />
+  if (text === null) {
+    return (
+      <div style={wrapStyle}>
+        <P.StateDot size={28} />
+        <div style={hintStyle}>正在读取文档…</div>
+      </div>
+    )
+  }
+  return <pre style={plainStyle}>{text}</pre>
+}
+
+function MediaPreview({ path, sessionId, stat, kind }: { path: string; sessionId?: string; stat: FileStat; kind: 'audio' | 'video' }): React.JSX.Element {
+  const [url, setUrl] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    let objectUrl: string | null = null
+    void callRpc<BytesResult>('workspaceFiles.readBytes', { sessionId, path })
+      .then((value) => {
+        if (!alive) return
+        const binary = atob(value.base64)
+        const bytes = new Uint8Array(binary.length)
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+        objectUrl = URL.createObjectURL(new Blob([bytes], { type: stat.mime || (kind === 'audio' ? 'audio/mpeg' : 'video/mp4') }))
+        setUrl(objectUrl)
+      })
+      .catch((err: unknown) => {
+        if (alive) setError(err instanceof Error ? err.message : String(err))
+      })
+    return () => {
+      alive = false
+      if (objectUrl !== null) URL.revokeObjectURL(objectUrl)
+    }
+  }, [path, sessionId, stat.mime, kind])
+
+  if (error !== null) return <Message title="读取失败" detail={error} path={path} />
+  if (url === null) {
+    return (
+      <div style={wrapStyle}>
+        <P.StateDot size={28} />
+        <div style={hintStyle}>正在读取媒体…</div>
+      </div>
+    )
+  }
+  return (
+    <div style={mediaWrapStyle}>
+      {kind === 'audio' ? (
+        <audio src={url} controls style={{ width: '100%' }} />
+      ) : (
+        <video src={url} controls style={{ maxWidth: '100%', maxHeight: '100%' }} />
+      )}
+    </div>
+  )
+}
+
+interface ZipEntry {
+  name: string
+  size: number
+  dir: boolean
+}
+
+function ZipPreview({ path, sessionId }: { path: string; sessionId?: string }): React.JSX.Element {
+  const [entries, setEntries] = useState<ZipEntry[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    const abort = new AbortController()
+    void (async () => {
+      try {
+        const data = await callRpc<BytesResult>('workspaceFiles.readBytes', { sessionId, path }, abort.signal)
+        const binary = atob(data.base64)
+        const bytes = new Uint8Array(binary.length)
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+        const JSZip = (await import('jszip')).default
+        const zip = await JSZip.loadAsync(bytes)
+        const list = Object.values(zip.files).map((file) => ({
+          name: file.name,
+          size: (file as unknown as { _data?: { uncompressedSize?: number } })._data?.uncompressedSize ?? 0,
+          dir: file.dir,
+        }))
+        if (alive) setEntries(list)
+      } catch (err) {
+        if (alive) setError(err instanceof Error ? err.message : String(err))
+      }
+    })()
+    return () => {
+      alive = false
+      abort.abort()
+    }
+  }, [path, sessionId])
+
+  if (error !== null) return <Message title="读取失败" detail={error} path={path} />
+  if (entries === null) {
+    return (
+      <div style={wrapStyle}>
+        <P.StateDot size={28} />
+        <div style={hintStyle}>正在读取压缩包…</div>
+      </div>
+    )
+  }
+  return (
+    <div style={tableWrapStyle}>
+      <ul style={zipListStyle}>
+        {entries.map((entry) => (
+          <li key={entry.name} style={zipItemStyle}>
+            <span style={{ color: entry.dir ? 'var(--wx-label-secondary)' : 'var(--wx-label-primary)' }}>
+              {entry.dir ? '📁' : '📄'} {entry.name}
+            </span>
+            {!entry.dir && entry.size > 0 && <span style={zipSizeStyle}>{formatSize(entry.size)}</span>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
 function Message(props: { title: string; detail: string; path: string }): React.JSX.Element {
   return (
     <div style={wrapStyle}>
@@ -481,4 +757,65 @@ const linkButtonStyle: React.CSSProperties = {
   color: 'var(--wx-label-primary)',
   font: '13px/20px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
   cursor: 'default',
+}
+
+const tableWrapStyle: React.CSSProperties = {
+  flex: 1,
+  minHeight: 0,
+  overflow: 'auto',
+  background: '#fff',
+}
+
+const tableStyle: React.CSSProperties = {
+  borderCollapse: 'collapse',
+  font: '12px/18px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+  color: '#222',
+}
+
+const tableCellStyle: React.CSSProperties = {
+  border: '1px solid #e1e5ee',
+  padding: '3px 8px',
+  whiteSpace: 'pre-wrap',
+  minWidth: 40,
+}
+
+const tableMoreStyle: React.CSSProperties = {
+  padding: 8,
+  color: '#666',
+  fontSize: 12,
+}
+
+const mediaWrapStyle: React.CSSProperties = {
+  flex: 1,
+  minHeight: 0,
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  padding: 24,
+  overflow: 'hidden',
+}
+
+const zipListStyle: React.CSSProperties = {
+  margin: 0,
+  padding: 0,
+  listStyle: 'none',
+  display: 'flex',
+  flexDirection: 'column',
+}
+
+const zipItemStyle: React.CSSProperties = {
+  display: 'flex',
+  alignItems: 'baseline',
+  gap: 10,
+  padding: '6px 12px',
+  borderBottom: '1px solid #eef1f6',
+  font: '12px/18px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+  overflowWrap: 'anywhere',
+}
+
+const zipSizeStyle: React.CSSProperties = {
+  marginLeft: 'auto',
+  flex: 'none',
+  color: '#888',
+  fontVariantNumeric: 'tabular-nums',
 }

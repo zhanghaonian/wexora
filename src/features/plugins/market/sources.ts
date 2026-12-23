@@ -33,6 +33,14 @@ export const MARKET_SOURCES: readonly MarketSource[] = [
 
 export const DEFAULT_MARKET_SOURCE: MarketSourceId = 'snapshot'
 
+/** 快照只解析一次：309KB 的 JSON 每次切页都 parse 一遍会明显掉帧。 */
+let snapshotCache: MarketCatalog | null = null
+
+function loadSnapshot(): MarketCatalog {
+  if (snapshotCache === null) snapshotCache = parseMarketCatalog(catalogSnapshot)
+  return snapshotCache
+}
+
 export interface LoadedMarketCatalog {
   catalog: MarketCatalog
   /** 实际数据来源说明（用于 UI 标注新鲜度与出处）。 */
@@ -78,7 +86,7 @@ export async function loadMarketCatalog(
 ): Promise<LoadedMarketCatalog> {
   if (sourceId === 'snapshot') {
     return {
-      catalog: parseMarketCatalog(catalogSnapshot),
+      catalog: loadSnapshot(),
       origin: {
         sourceId,
         capturedAt:
@@ -94,6 +102,10 @@ export async function loadMarketCatalog(
     throw new Error(
       sourceId === 'custom' ? '请先填写自定义目录 URL' : '该来源没有配置 URL',
     )
+  }
+  // 自定义地址只允许 http(s)：`javascript:` / `file:` 既不是目录，也不该被 fetch。
+  if (!/^https?:\/\//i.test(url)) {
+    throw new Error('自定义目录 URL 必须是 http(s) 地址')
   }
   const catalog = await fetchCatalog(url, timeoutMs)
   return { catalog, origin: { sourceId, url } }

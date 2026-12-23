@@ -119,23 +119,22 @@ export class MarketStore {
 
   constructor() {
     // 有壳时从 userData 覆盖本地快照（异步，拿到后直接写 store，订阅者自动更新）。
-    if (window.wexora?.getMarketState !== undefined) {
-      void window.wexora.getMarketState().then((saved) => {
-        if (saved === null || saved === undefined) {
-          // 首次迁移：把 localStorage 里的老账本推到主进程，之后以主进程为准。
-          window.wexora?.setMarketState(this.store.getSnapshot())
-          return
-        }
-        const migrated = normalizeState(saved)
-        this.store.update((draft) => { Object.assign(draft, migrated) })
-      }).catch(() => { /* 无壳 / IPC 失败：保留 localStorage 快照 */ })
-    }
+    if (typeof window === 'undefined' || window.wexora?.getMarketState === undefined) return
+    void window.wexora.getMarketState().then((saved) => {
+      if (saved === null || saved === undefined) {
+        // 首次迁移：把 localStorage 里的老账本推到主进程，之后以主进程为准。
+        window.wexora?.setMarketState(this.store.getSnapshot())
+        return
+      }
+      const migrated = normalizeState(saved)
+      this.store.update((draft) => { Object.assign(draft, migrated) })
+    }).catch(() => { /* 无壳 / IPC 失败：保留 localStorage 快照 */ })
   }
 
   private persist(): void {
     const snapshot = this.store.getSnapshot()
     writeJson(STATE_KEY, snapshot)
-    window.wexora?.setMarketState(snapshot)
+    if (typeof window !== 'undefined') window.wexora?.setMarketState(snapshot)
   }
 
   private commit(mutator: (draft: MarketState) => void): void {

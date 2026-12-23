@@ -251,6 +251,27 @@ export function registerMemoryMethods(deps: MemoryMethodDeps): string[] {
 
     'memory.resetStats': async () => memory.resetStats(),
 
+    // ------------------------------------------------------------ P2-3 记忆中心
+    'memory.stats': async () => memory.stats(),
+    'memory.merge': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      const ids = Array.isArray(record.ids) ? record.ids.filter((item): item is string => typeof item === 'string') : []
+      return { item: memory.merge(ids, String(record.text ?? '')) }
+    },
+    'memory.split': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      const texts = Array.isArray(record.texts) ? record.texts.filter((item): item is string => typeof item === 'string') : []
+      return { items: memory.split(String(record.id ?? ''), texts) }
+    },
+    'memory.promote': async (payload) => {
+      const record = (payload ?? {}) as MemoryScopePayload & { id?: unknown }
+      return { item: memory.promote(String(record.id ?? ''), scopeOf(record), scopeIdOf(record)) }
+    },
+    'memory.audit': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      return memory.audit(record.limit === undefined ? 50 : limitOf(record, 50))
+    },
+
     // ------------------------------------------------------------ 维护 / 画像
     'memory.prune': async (payload) => {
       const record = (payload ?? {}) as Record<string, unknown>

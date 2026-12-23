@@ -1,131 +1,186 @@
 # 贡献指南
 
-感谢你愿意为 Wexora 出力。这份文档说明怎么把环境跑起来、怎么提改动、以及我们期望的
-提交与 PR 形态。
+感谢你愿意参与 Wexora。这份文档说明怎么把代码跑起来、怎么验证、以及提交时要注意什么。
 
 ---
 
-## 一、提 Issue 之前
+## 环境要求
 
-- 先搜一遍已有 Issue，避免重复
-- 缺陷报告请写清：**复现步骤**、**期望结果**、**实际结果**、**版本 / 提交号**、
-  **操作系统版本**
-- 功能建议请说明**使用场景**，而不只是「加个 X」
-- 安全问题**不要**公开提 Issue，见 [SECURITY.md](SECURITY.md)
+| 工具 | 版本 | 用途 |
+|---|---|---|
+| Node.js | 18+（建议 20+） | 前后端构建 |
+| npm | 9+ | 依赖管理 |
+| Rust（cargo） | 稳定版 | 打包时编译 `wexora-sandbox.exe`（OS 沙箱辅助进程） |
+| Windows | 10 22H2+ | 当前只支持 Windows（`win32-x64`） |
 
-## 二、环境要求
+Rust 只在 `npm run dist` / `npm run build:sandbox` 时需要。日常开发（`npm run dev`）
+不编译 Rust，直接用仓库里预置的 `shell/launcher/wexora-sandbox.exe`。
 
-| 依赖 | 版本 | 说明 |
-| --- | --- | --- |
-| Node.js | 18+（建议 20+） | 构建与本地后端 |
-| npm | 9+ | 依赖安装 |
-| Windows | 10 1809+ | 目标平台 |
-| Rust（可选） | 1.70+ | 仅在重新编译启动器时需要 |
-| WebView2 | 系统自带 | Electron 在 Windows 上的运行时依赖 |
+---
 
-## 三、跑起来
+## 本地开发
 
 ```powershell
-git clone https://gitee.com/ss-132121242/wexora.git
-cd wexora
 npm install
 npm run dev
 ```
 
-`npm run dev` 会同时拉起前端 dev server（端口 5273）与 Electron 壳。
-只跑后端（另开终端）：
+`npm run dev` 会并行起三件事：
+
+- **前端**（Vite，热更新）
+- **后端**（`server/` 的 TypeScript，`tsc --watch`）
+- **桌面壳**（Electron）
+
+首次启动会弹出引导；之后可以在「应用 → 打开设置…」里改模型、插件、权限。
+
+### 目录结构
+
+```
+server/          后端（RPC 服务）
+  src/
+    services/    业务域（会话 / 记忆 / 技能 / 工作流 / …）
+    tools/       工具注册表与内置工具
+    llm/         LLM 协议适配（OpenAI / Anthropic / Gemini / Azure / Bedrock / Ollama）
+    mcp/         MCP 客户端（stdio / Streamable HTTP / SSE）
+    sandbox/     插件沙箱宿主
+    workflow/    工作流引擎
+  scripts/       验证脚本（verify-*.mjs）
+src/             前端（React + cordis）
+  features/      各功能域
+  app/           应用根
+shell/           Electron 壳（主进程 / preload）
+  sandbox-helper/ Rust 写的 OS 沙箱辅助进程
+scripts/         构建与检查脚本
+docs/            设计文档
+```
+
+---
+
+## 验证
+
+### 提交前（pre-commit 自动跑）
 
 ```powershell
-npm run dev:server
+npm run check
 ```
 
-## 四、常用命令
+四道静态检查：分层边界 / 协议兼容 / 依赖闭包 / 服务端类型。
 
-| 命令 | 作用 |
-| --- | --- |
-| `npm run dev` | 开发模式（前端热更新 + 桌面壳） |
-| `npm run dev:server` | 只启动本地后端 |
-| `npm run build` | 依次构建 server → web → shell |
-| `npm run pack` | 构建并解包（`electron-builder --dir`，更快） |
-| `npm run dist` | 构建并产出 NSIS 安装包 |
-| `npm run server:verify` | 后端 RPC 冒烟测试 |
-| `npm run sca` | 依赖漏洞检查（high/critical 失败） |
-| `npm run sign` | 给产物签名 |
-| `npm run verify:signature` | 校验签名 |
-
-后端另有三个针对性脚本：
+启用 git 钩子（新 clone 后第一件事）：
 
 ```powershell
-node server/scripts/verify-shapes.mjs   # 用真实客户端校验返回形状
-node server/scripts/test-chat.mjs       # 假端点上跑完整对话链（含工具循环）
-node server/scripts/verify.mjs          # RPC 全量冒烟
+git config core.hooksPath .githooks
 ```
 
-## 五、分支约定
+### 推送前（pre-push 自动跑）
 
-- `main`：与最新发布保持一致，**不直接推**
-- `feat/<主题>`：新功能
-- `fix/<主题>`：缺陷修复
-- `chore/<主题>`：构建、依赖、文档等
-
-从 `main` 切出，改完提 PR 回 `main`。
-
-## 六、提交规范
-
-使用 [Conventional Commits](https://www.conventionalcommits.org/zh-hans/)：
-
-```
-feat: 插件市场支持按分类筛选
-fix: 修复 Ollama 工具参数为空对象
-docs: 补充安全策略
-refactor: 拆分会话持久化逻辑
-test: 补工具审批哨兵测试
-chore: 升级 electron 到 41.3.0
-```
-
-- 主题用中文，动词开头，不加句号
-- 正文说明**为什么**改，而不是逐行复述改了什么
-- 一个提交只做一件事
-
-## 七、提 PR 之前
-
-- [ ] 本地 `npm run build` 通过
-- [ ] 相关验证脚本通过（后端改动至少跑 `npm run server:verify`）
-- [ ] 依赖变更时 `npm run sca` 通过
-- [ ] 新增 / 修改的行为有对应测试或验证步骤
-- [ ] 提交信息符合上面的规范
-- [ ] 没有把构建产物、凭据、`.env`、签名私钥带进提交
-
-PR 描述建议包含：**改了什么**、**为什么改**、**怎么验证的**、**有哪些取舍**。
-
-## 八、代码风格
-
-- TypeScript，严格模式
-- 2 空格缩进，无分号，单引号
-- 注释解释**意图与约束**，不复述代码
-- 新增模块尽量保持单一职责，跨域调用走既有服务层而不是直接摸存储
-
-## 九、关于签名与发布
-
-发布产物需要代码签名证书。仓库**不包含**证书私钥，维护者需在本机准备
-`build/wexora-signing.pfx`（已被 `.gitignore` 排除）。没有证书时产物可以正常构建，
-但会被 Windows SmartScreen 拦截。
+pre-push 会按改动面跑相关的验证脚本。想手动跑全量：
 
 ```powershell
-npm run selfsign                                  # 生成本地自签证书（仅验证链路）
-npm run sign -- -CertPath .\wexora.pfx -CertPassword $env:CSC_KEY_PASSWORD
-npm run sign:all -- -CertPath .\wexora.pfx -CertPassword $env:CSC_KEY_PASSWORD
-npm run verify:signature
+cd server
+node scripts/verify-tools.mjs          # 工具面（108 项）
+node scripts/verify-agent-extras.mjs   # 计划 / 审批 / 任务 / 目标（85 项）
+node scripts/verify-git.mjs            # git 安全网（24 项）
+node scripts/verify-audit-chain.mjs    # 审计哈希链（15 项）
+node scripts/verify-tool-sandbox.mjs   # 工具执行沙箱（7 项）
+node scripts/verify-p1-protocols.mjs   # LLM 协议（21 项）
+node scripts/verify-p1-session.mjs     # 会话树 / 预算（10 项）
+node scripts/verify-p2-tools.mjs       # P2 工具（31 项）
+node scripts/verify-p2-mcp.mjs         # MCP 传输（9 项）
+node scripts/verify-p4.mjs             # P4 平台（21 项）
 ```
 
-`sign:all` 会签 `dist\win-unpacked` 下的启动器 / core，以及 `dist\*.exe`
-（NSIS 安装包 / portable）。发布前可强制校验：
+需要真后端的脚本（`verify.mjs`、`verify-shapes.mjs`）要先起服务：
 
 ```powershell
-$env:WEXORA_REQUIRE_SIGNED = "1"
-npm run dist
+npm run build:server
+node server/dist/index.js            # 默认 127.0.0.1:8000
+node server/scripts/verify.mjs http://127.0.0.1:8000
 ```
 
-## 十、行为准则
+### 文档链接
 
-参与本项目即表示你遵守 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
+```powershell
+npm run docs:check
+```
+
+---
+
+## 提交规范
+
+- **一个提交做一件事。** 不要把「修 bug + 重构 + 加功能」混在一起。
+- 提交信息用中文，开头是动词：`feat:` / `fix:` / `refactor:` / `docs:` / `test:` / `chore:`。
+- 改了后端行为，**必须**在 `server/scripts/` 下补或改对应的 verify 脚本。
+- 改了前端，跑 `npx tsc -p tsconfig.json --noEmit`。
+
+### 分支
+
+- `main` 是稳定分支，不要直接推。
+- 功能分支：`feat/<简短描述>`
+- 修复分支：`fix/<简短描述>`
+
+---
+
+## 架构约定
+
+这几条是硬约束，改之前先想清楚：
+
+1. **UI 与后端语义以 dsh 桌面版为准。** 不要自创形态；优先复用 dsh 已安装但未装配的 bundle。
+2. **插件市场走自研 `pluginMarket` + cordis + bundle 下发**，不引入 pnpm/patch 路径。
+3. **后端只监听 `127.0.0.1`。** 不要加 CORS，不要暴露到局域网。
+4. **工具执行有 OS 沙箱**（`wexora-sandbox.exe`，Job Object）。新增执行类工具时，
+   确认它走 `runShell` 而不是自己 `spawn`。
+5. **凭据走 `credentials` 域**（AES-256-GCM + DPAPI），不要写进环境变量或配置文件。
+6. **审计日志有哈希链**（`audit.verify`）。改动审计写入路径时，保持 `seq` / `prev` / `hash` 语义。
+
+---
+
+## 打包
+
+```powershell
+npm run dist       # 完整打包（含签名）
+npm run pack       # 只做目录构建（不签名，快）
+```
+
+打包流程：
+
+1. `npm run build`（server tsc + vite + shell tsc）
+2. 收集后端依赖（`collect:server`）
+3. 编译 Rust 启动器与沙箱辅助进程（`build:launcher` / `build:sandbox`）
+4. 准备自签名证书
+5. `electron-builder --win`
+
+产物在 `dist/` 下。自签名只去掉「未知发布者」，SmartScreen 仍会提示——
+这是预期的，正式分发需要买代码签名证书。
+
+### 改完之后必须重新打包
+
+- **后端**：可以单独替换 `resources/server/dist` 后重启，不必重打包。
+- **前端**：打在 asar 里，**必须重新打包**才会生效。
+
+---
+
+## 排障
+
+### 启动页一直转圈
+
+看 `%APPDATA%/Wexora/logs/main.log`（或设置页「系统 → 查看日志」）。
+常见原因：后端端口被占用、Vite 未就绪、模型未配置。
+
+### 工具调用报 `TOOL_APPROVAL_REQUIRED`
+
+这是正常的审批门。在对话里的审批卡上点「允许」，或在设置页「权限」里把该工具
+设为 `allow`。
+
+### 插件加载失败
+
+看日志里的 `[sandbox:...]` 前缀。插件沙箱默认开启（Job Object），
+`WEXORA_OS_SANDBOX=0` 可以关掉排查。
+
+---
+
+## 行为准则
+
+- 假设对方是好意。
+- 批评代码，不批评人。
+- 有分歧时，把权衡写清楚，让维护者做决定。

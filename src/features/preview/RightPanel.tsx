@@ -12,12 +12,17 @@
 import React, { useEffect, useState, useSyncExternalStore } from 'react'
 import * as P from '@deepseek-ai/dsh-client-ui-primitives'
 import { callPreviewRpc } from './rpc'
+import { openExternally } from './store'
 import { FilePreview } from './FilePreview'
 import { TerminalTab } from './TerminalTab'
 import { BrowserTab } from './BrowserTab'
 import { ToolsTab } from './ToolsTab'
+import { BotHomePanel } from '@/features/bots/BotHomePanel'
+import { BotRoomView } from '@/features/bots/BotRoomView'
+import { getBotsRuntime } from '@/features/bots/runtime'
 import { ensureProduced, invalidateProduced, producedTurns } from './produced'
-import { KIND_LABELS, KindIcon, baseName, formatSize, kindOf } from './deliverable-meta'
+import { formatSize } from './deliverable-meta'
+import { DeliverableFileCard } from './FileCard'
 import {
   closeRightPanel,
   closeTab,
@@ -30,8 +35,10 @@ import {
   openTerminalTab,
   openToolsTab,
   setActiveTab,
+  setSecondaryTab,
   subscribeRightPanel,
   toggleFullscreen,
+  toggleSplit,
   type RightTab,
 } from './right-panel-store'
 import './right-panel.css'
@@ -99,6 +106,18 @@ export function RightPanel(): React.JSX.Element | null {
           ))}
         </div>
         <div className="wxrp-headerActions">
+          <P.Tooltip label={state.split ? '退出分屏' : '分屏'} side="bottom" delayMs={500}>
+            <button
+              type="button"
+              className="wxrp-iconButton"
+              aria-label={state.split ? '退出分屏' : '分屏'}
+              aria-pressed={state.split}
+              disabled={state.tabs.length < 2}
+              onClick={toggleSplit}
+            >
+              <SplitIcon />
+            </button>
+          </P.Tooltip>
           <P.Tooltip label={fullscreen ? '退出全屏' : '全屏'} side="bottom" delayMs={500}>
             <button
               type="button"
@@ -133,20 +152,40 @@ export function RightPanel(): React.JSX.Element | null {
           </P.Tooltip>
         </div>
       </div>
-      <div className="wxrp-body">
-        {active === null && <GuideTab />}
-        {active?.kind === 'guide' && <GuideTab />}
-        {active?.kind === 'files' && <FilesTab sessionId={active.sessionId} />}
-        {active?.kind === 'deliverables' && <DeliverablesTab sessionId={active.sessionId} />}
-        {active?.kind === 'terminal' && <TerminalTab sessionId={active.sessionId} />}
-        {active?.kind === 'browser' && <BrowserTab url={active.url} />}
-        {active?.kind === 'tools' && <ToolsTab sessionId={active.sessionId} />}
-        {active?.kind === 'preview' && (
-          <FilePreview path={active.path ?? ''} sessionId={active.sessionId} />
+      <div className="wxrp-body" data-split={state.split || undefined}>
+        {state.split && state.secondaryId !== null ? (
+          <>
+            <div className="wxrp-splitPane">{renderTabBody(active)}</div>
+            <div className="wxrp-splitPane">{renderTabBody(state.tabs.find((tab) => tab.id === state.secondaryId) ?? null)}</div>
+          </>
+        ) : (
+          renderTabBody(active)
         )}
       </div>
     </div>
   )
+}
+
+/** 单个标签的正文（分屏时两栏共用）。 */
+function renderTabBody(active: RightTab | null): React.ReactNode {
+  if (active === null || active.kind === 'guide') return <GuideTab />
+  if (active.kind === 'files') return <FilesTab sessionId={active.sessionId} />
+  if (active.kind === 'deliverables') return <DeliverablesTab sessionId={active.sessionId} />
+  if (active.kind === 'terminal') return <TerminalTab sessionId={active.sessionId} />
+  if (active.kind === 'browser') return <BrowserTab url={active.url} />
+  if (active.kind === 'tools') return <ToolsTab sessionId={active.sessionId} />
+  if (active.kind === 'bot') {
+    const runtime = getBotsRuntime()
+    if (runtime === undefined || active.botId === undefined) return null
+    return <BotHomePanel botId={active.botId} botName={active.title} host={runtime.host} t={runtime.t} />
+  }
+  if (active.kind === 'room') {
+    const runtime = getBotsRuntime()
+    if (runtime === undefined || active.roomId === undefined) return null
+    return <BotRoomView roomId={active.roomId} host={runtime.host} t={runtime.t} />
+  }
+  if (active.kind === 'preview') return <FilePreview path={active.path ?? ''} sessionId={active.sessionId} />
+  return null
 }
 
 /**
@@ -436,80 +475,20 @@ function DeliverablesTab({ sessionId }: { sessionId?: string }): React.JSX.Eleme
               <span className="wxrp-filesGroupCount">{group.paths.length}</span>
             </div>
             {group.paths.map((path) => (
-              <DeliverableRow key={path} path={path} sessionId={sessionId} />
+              <DeliverableFileCard
+                key={path}
+                path={path}
+                sessionId={sessionId}
+                hint="点击预览"
+                onClick={() => openPreviewTab(path, sessionId)}
+                onOpenExternal={() => void openExternally(path)}
+              />
             ))}
           </div>
         ))}
       </div>
     </div>
   )
-}
-
-/** 交付物行：类型图标（图片带缩略图）+ 文件名 + 大小 + 打开。 */
-function DeliverableRow({ path, sessionId }: { path: string; sessionId?: string }): React.JSX.Element {
-  const kind = kindOf(path)
-  const [size, setSize] = useState<number | null>(null)
-
-  useEffect(() => {
-    let alive = true
-    void callPreviewRpc<{ size: number }>('workspaceFiles.stat', { path, sessionId })
-      .then((value) => {
-        if (alive && typeof value?.size === 'number') setSize(value.size)
-      })
-      .catch(() => undefined)
-    return () => {
-      alive = false
-    }
-  }, [path, sessionId])
-
-  return (
-    <button
-      type="button"
-      className="wxrp-fileRow"
-      title={path}
-      onClick={() => openPreviewTab(path, sessionId)}
-    >
-      <span className="wxrp-fileIcon">
-        {kind === 'image' ? <RowThumb path={path} sessionId={sessionId} /> : <KindIcon kind={kind} size={16} />}
-      </span>
-      <span className="wxrp-fileName">{baseName(path)}</span>
-      <span className="wxrp-fileMeta">
-        {KIND_LABELS[kind]}
-        {size !== null && size > 0 && <span className="wxrp-fileMetaSep">·</span>}
-        {size !== null && size > 0 && formatSize(size)}
-      </span>
-    </button>
-  )
-}
-
-/** 交付物行的图片缩略图：经预览器 RPC 读字节，失败时回退到通用图标。 */
-function RowThumb({ path, sessionId }: { path: string; sessionId?: string }): React.JSX.Element {
-  const [url, setUrl] = useState<string | null>(null)
-  const [failed, setFailed] = useState(false)
-
-  useEffect(() => {
-    let alive = true
-    let objectUrl: string | null = null
-    void callPreviewRpc<{ base64: string; mime: string }>('workspaceFiles.readBytes', { path, sessionId })
-      .then((value) => {
-        if (!alive) return
-        const binary = atob(value.base64)
-        const bytes = new Uint8Array(binary.length)
-        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
-        objectUrl = URL.createObjectURL(new Blob([bytes], { type: value.mime || 'image/png' }))
-        setUrl(objectUrl)
-      })
-      .catch(() => {
-        if (alive) setFailed(true)
-      })
-    return () => {
-      alive = false
-      if (objectUrl !== null) URL.revokeObjectURL(objectUrl)
-    }
-  }, [path, sessionId])
-
-  if (failed || url === null) return <KindIcon kind="image" size={16} />
-  return <img className="wxrp-fileThumb" src={url} alt="" />
 }
 
 /* ------------------------------------------------------------------ *
@@ -588,6 +567,16 @@ function DeliverableIcon(): React.JSX.Element {
       <path d="M5 2.5h6l4 4v11H5V2.5Z" />
       <path d="M11 2.5v4h4" />
       <path d="M7.5 11.5l1.5 1.5 3-3" />
+    </svg>
+  )
+}
+
+/** P3-5：分屏图标（左右两栏）。 */
+function SplitIcon(): React.JSX.Element {
+  return (
+    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="1.5" y="2.5" width="13" height="11" rx="1.6" stroke="currentColor" strokeWidth="1.2" />
+      <path d="M8 2.5v11" stroke="currentColor" strokeWidth="1.2" />
     </svg>
   )
 }

@@ -29,7 +29,12 @@
  *   - 发 `turn/start` 后调用 `todoService.clearOnTurnStart(sessionId)`。
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
+import fs from 'node:fs'
+import path from 'node:path'
 import { eventBus } from './events.js'
+import { ensureDataDir } from '../store/paths.js'
+import { migrateFile, withSchemaVersion } from '../store/schema.js'
+import { startStateSync } from './state-persist.js'
 import type { ToolDefinition, ToolResult } from '../tools/registry.js'
 
 // ------------------------------------------------------------------ 词汇
@@ -82,6 +87,7 @@ export interface TodoSessionEvent {
 // ------------------------------------------------------------------ 描述
 
 const DESCRIPTION_HEAD =
+  '参数必须包含 todos 数组，例如 {"todos":[{"content":"第一步","status":"pending"}]}；只传 {} 会被拒绝。' +
   'Record and update a structured task list for the current work. Send the ENTIRE list every call — it REPLACES the previous list (there are no partial updates, no per-item edits). Use it to plan multi-step work and show progress: add one todo per concrete step before you start. '
 const DESCRIPTION_PARALLEL =
   'Mark every todo being actively worked on `in_progress` — several at once when work genuinely runs in parallel (e.g. concurrent subagents or background commands), one for sequential work; while work remains, at least one task should be `in_progress`. '
@@ -131,6 +137,17 @@ export function todoParallelPolicy(): boolean {
 
 /** 会话当前有效清单（投影的真源）；undefined/null 都表示无清单。 */
 const boards = new Map<string, TodoItem[] | null>()
+
+// P4-4：落盘。`turn/start` 会清空清单，所以恢复的是「上一轮结束时的清单」，
+// 与重启前用户看到的状态一致。
+const TODOS_FILE = path.join(ensureDataDir(), 'todos.json')
+const todosMigration = migrateFile(TODOS_FILE, [], () => ({ boards: {} }))
+for (const [sessionId, list] of Object.entries(
+  (todosMigration.data.boards ?? {}) as Record<string, TodoItem[] | null>,
+)) {
+  boards.set(sessionId, Array.isArray(list) ? list : null)
+}
+startStateSync(TODOS_FILE, () => withSchemaVersion({ boards: Object.fromEntries(boards) }))
 /** 本域事件日志：审计 / 重放用。 */
 const eventLogs = new Map<string, TodoSessionEvent[]>()
 /**
@@ -384,6 +401,13 @@ export const TODO_TOOL: ToolDefinition = {
     const sessionId = resolveSessionId(args)
     if (sessionId === undefined) {
       return todoFailure('todo_write requires an owning agent session')
+    }
+    // 防御：即使上层的 schema 校验被绕过（旧构建 / 直接调用），也要给出
+    // 可理解的错误，而不是 `Cannot read properties of undefined`。
+    if (!Array.isArray(args.todos)) {
+      return todoFailure(
+        'invalid todos: `todos` must be an array, e.g. [{"content":"第一步","status":"pending"}]',
+      )
     }
     try {
       const result = todoService.write(sessionId, args.todos)

@@ -202,6 +202,42 @@ export function deleteSkill(rawPath: string): void {
   fs.rmSync(target, { recursive: true, force: true })
 }
 
+/** 技能名 → 安全的目录名（保留中文，去掉路径分隔符与 Windows 保留字符）。 */
+function sanitizeSkillName(name: string): string {
+  return name
+    .trim()
+    .replace(/[\\/:*?"<>|\0]/g, '-')
+    .replace(/^\.+|\.+$/g, '')
+    .replace(/\s+/g, ' ')
+    .slice(0, 64)
+}
+
+/**
+ * 把一段 SKILL.md 正文写进技能目录（市场安装的落盘形态）。
+ *
+ * 与「导入文件夹」不同：这里直接写 `<root>/<name>/SKILL.md`，因此装完
+ * 立刻出现在「本地技能」页，也会被 `SkillService.scanSkillsDir` 纳入会话。
+ * 目标已存在时抛错，避免覆盖用户改过的技能。
+ */
+export function writeSkillMarkdown(name: string, markdown: string): SkillDirectoryEntry {
+  const root = ensureRoot()
+  const safe = sanitizeSkillName(name)
+  if (safe.length === 0 || safe === '.' || safe === '..') throw new Error('技能名称不合法')
+  const target = contain(root, safe)
+  if (target === null) throw new Error('技能名称不合法')
+  const file = path.join(target, 'SKILL.md')
+  if (fs.existsSync(file)) throw new Error(`技能「${name}」已存在`)
+  fs.mkdirSync(target, { recursive: true })
+  fs.writeFileSync(file, markdown, 'utf8')
+  const fields = frontmatter(markdown)
+  return {
+    name: fields.name || safe,
+    description: fields.description || '',
+    source: 'directory',
+    path: target,
+  }
+}
+
 /**
  * 从一个本地文件夹导入（复制）到技能目录。
  *

@@ -1,21 +1,31 @@
 /**
  * 「MCP 与技能」页（侧栏入口在「插件市场」下方）。
  *
- * 形态对齐桌面版的「MCP 与技能」页：页标题 + 两个标签页
- * （MCP 服务器 / 本地技能），搜索框与动作按钮在标签页内容顶部，条目是卡片网格。
- * 数据来自 Wexora 后端（`mcp.*` / `skillDir.*`，见 `host.ts`）。
+ * 形态对齐桌面版的「MCP 与技能」页：页头（标题 + 副标题 + 右侧动作）→
+ * 标签页（MCP 服务器 / 本地技能，带计数）→ 搜索与工具栏 → 卡片网格。
+ * 卡片是「图标块 + 名称 + 说明 + 状态 + 右侧动作」，与「插件」页同一条
+ * 视觉流；弹层统一用 `plugins/components` 的 `Modal` / `Button` / `Tag` /
+ * `IconTile` / `Switch`，不再另起一套设计系统。
  *
- * 视觉走 `--wx-*`（桥接框架的 `--dsw-*`），与「插件 / 插件市场」页同一条流：
- * 卡片圆角 12、标题 15/22、说明 12.5/19、空态虚线框。
+ * 数据来自 Wexora 后端（`mcp.*` / `skillDir.*`，见 `host.ts`）。
+ * 视觉走 `--wx-*`（桥接框架的 `--dsw-*`），卡片圆角 12、1px `--wx-border-l2`、
+ * 名称 14/22、说明 12/18，亮暗色都成立。
  */
 
 import React from 'react'
-import { MCPSKILLS_NS, zh } from './locales'
+import { Button, Modal, Switch, Tag } from '@/features/plugins/components'
+import { MarketPanel } from './MarketPanel'
+import { zh } from './locales'
 import type { McpSkillsKey } from './locales'
 import type {
+  MarketMcpEntry,
   McpCreateInput,
+  McpPromptInfo,
+  McpResourceInfo,
   McpServerView,
   McpSkillsHost,
+  McpToolInfo,
+  McpUpdatePatch,
   SkillDirectoryEntry,
 } from './host'
 
@@ -47,92 +57,292 @@ export interface McpSkillsSectionInjected {
 export interface McpSkillsSectionProps extends Partial<McpSkillsSectionInjected> {}
 
 const CSS = `
-.wx-mcp-page{display:flex;flex-direction:column;gap:0;color:var(--wx-label-primary)}
-.wx-mcp-title-row{display:flex;align-items:center;gap:10px}
-.wx-mcp-title-icon{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;
-  border-radius:9px;background:var(--wx-bg-layer-1);color:var(--wx-label-secondary)}
-.wx-mcp-title{margin:0;font-size:20px;line-height:28px;font-weight:650;letter-spacing:-.01em}
-.wx-mcp-tabs{display:flex;gap:24px;margin-top:22px;border-bottom:1px solid var(--wx-border-l2)}
-.wx-mcp-tab{display:inline-flex;align-items:center;gap:8px;height:38px;padding:0 2px;border:0;
-  border-bottom:2px solid transparent;margin-bottom:-1px;background:transparent;color:var(--wx-label-tertiary);
-  font:inherit;font-size:15px;font-weight:500;cursor:pointer}
+.wx-mcp-page{display:flex;flex-direction:column;gap:14px;width:100%;height:100%;min-height:0;box-sizing:border-box;color:var(--wx-label-primary)}
+.wx-mcp-head{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;min-width:0;flex:none}
+.wx-mcp-head-text{min-width:0;flex:1 1 260px}
+.wx-mcp-title{margin:0;font-size:20px;line-height:28px;font-weight:600;letter-spacing:-.01em;color:var(--wx-label-primary)}
+.wx-mcp-intro{margin:2px 0 0;font-size:13px;line-height:20px;color:var(--wx-label-tertiary)}
+.wx-mcp-head-actions{margin-left:auto;display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.wx-mcp-tabs{display:flex;align-items:center;gap:2px;border-bottom:1px solid var(--wx-border-l2);flex:none}
+.wx-mcp-tab{display:inline-flex;align-items:center;gap:6px;height:34px;margin-bottom:-1px;padding:0 12px;border:0;
+  border-bottom:2px solid transparent;background:0 0;color:var(--wx-label-secondary);font:inherit;font-size:13px;
+  line-height:20px;cursor:pointer;transition:color var(--wx-duration-fast) var(--wx-ease-in-out)}
 .wx-mcp-tab:hover{color:var(--wx-label-primary)}
-.wx-mcp-tab[data-active="true"]{color:var(--wx-label-primary);border-bottom-color:var(--wx-label-primary)}
-.wx-mcp-count{font-size:12px;line-height:18px;padding:0 8px;border-radius:999px;
-  background:var(--wx-bg-layer-1);color:var(--wx-label-tertiary)}
-.wx-mcp-section{margin-top:16px}
-.wx-mcp-section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;
-  margin-bottom:14px;flex-wrap:wrap}
-.wx-mcp-hint{margin:0;color:var(--wx-label-tertiary);font-size:12px;line-height:18px}
-.wx-mcp-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.wx-mcp-search{box-sizing:border-box;width:230px;height:34px;padding:0 12px;border-radius:10px;
-  border:1px solid var(--wx-border-l2);background:var(--wx-bg-layer-1);color:var(--wx-label-primary);
+.wx-mcp-tab[data-active="true"]{color:var(--wx-label-primary);border-bottom-color:var(--wx-label-primary);font-weight:500}
+.wx-mcp-count{min-width:18px;height:16px;padding:0 5px;border-radius:999px;background:var(--wx-bg-layer-1);
+  color:var(--wx-label-tertiary);font-size:11px;line-height:16px;text-align:center;font-variant-numeric:tabular-nums}
+.wx-mcp-body{display:flex;flex-direction:column;gap:12px;min-height:0;flex:1}
+.wx-mcp-scroll{flex:1;min-height:0;overflow:auto;padding-bottom:40px;scrollbar-gutter:stable}
+.wx-mcp-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0;flex:none}
+.wx-mcp-search{box-sizing:border-box;flex:1 1 220px;max-width:320px;min-width:180px;height:32px;padding:0 10px;
+  border:1px solid var(--wx-border-l2);border-radius:8px;background:var(--wx-bg-layer-3);color:var(--wx-label-primary);
   font:inherit;font-size:13px;outline:none}
-.wx-mcp-search::placeholder{color:var(--wx-label-tertiary)}
+.wx-mcp-search::placeholder{color:var(--wx-label-caption)}
 .wx-mcp-search:focus{border-color:var(--wx-label-primary)}
-.wx-mcp-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(248px,1fr));gap:12px}
-.wx-mcp-card{position:relative;display:flex;flex-direction:column;gap:12px;padding:16px;
-  border:1px solid var(--wx-border-l2);border-radius:12px;background:var(--wx-bg-layer-2)}
-.wx-mcp-card[data-clickable="true"]{cursor:pointer}
-.wx-mcp-card[data-clickable="true"]:hover{border-color:var(--wx-border-l3);box-shadow:var(--wx-shadow-lv1,0 6px 18px rgba(0,0,0,.06))}
-.wx-mcp-card-head{display:flex;align-items:flex-start;gap:12px;min-width:0}
-.wx-mcp-avatar{flex:none;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:600}
-.wx-mcp-card-body{min-width:0;flex:1;display:flex;flex-direction:column;gap:2px}
-.wx-mcp-card-title{margin:0;font-size:15px;line-height:22px;font-weight:600;
+.wx-mcp-toolbar-end{margin-left:auto;display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.wx-mcp-banner{box-sizing:border-box;display:flex;align-items:flex-start;gap:8px;padding:8px 12px;border-radius:8px;
+  border:1px solid transparent;font-size:12px;line-height:18px;flex:none}
+.wx-mcp-banner[data-kind="error"]{color:var(--wx-error);background:color-mix(in srgb, var(--wx-error) 8%, transparent);
+  border-color:color-mix(in srgb, var(--wx-error) 24%, transparent)}
+.wx-mcp-banner[data-kind="ok"]{color:var(--wx-success);background:color-mix(in srgb, var(--wx-success) 10%, transparent);
+  border-color:color-mix(in srgb, var(--wx-success) 26%, transparent)}
+.wx-mcp-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,360px),1fr));gap:14px;align-content:start}
+.wx-mcp-card{position:relative;display:flex;flex-direction:column;min-width:0;padding:16px;border:1px solid var(--wx-border-l2);
+  border-radius:14px;background:var(--wx-bg-layer-3);box-shadow:0 1px 2px rgba(0,0,0,.04);color:inherit;font:inherit;
+  text-align:left;cursor:pointer;transition:border-color var(--wx-duration-fast) var(--wx-ease-in-out),
+  box-shadow var(--wx-duration-fast) var(--wx-ease-in-out),transform var(--wx-duration-fast) var(--wx-ease-in-out)}
+.wx-mcp-card:hover{border-color:var(--wx-border-l3);box-shadow:0 8px 24px rgba(0,0,0,.10);transform:translateY(-1px)}
+.wx-mcp-card[data-kind^="market"]{cursor:default}
+.wx-mcp-card:focus-visible{outline:2px solid var(--wx-brand-primary-new);outline-offset:2px}
+.wx-mcp-card-top{display:flex;align-items:flex-start;gap:12px;min-width:0}
+.wx-mcp-card-icon{display:inline-flex;flex:none;align-items:center;justify-content:center;width:40px;height:40px;
+  border-radius:11px;background:color-mix(in srgb, var(--wx-state-business-primary) 12%, transparent);
+  color:var(--wx-state-business-primary)}
+.wx-mcp-card[data-kind="skill"] .wx-mcp-card-icon{background:color-mix(in srgb, var(--wx-success) 12%, transparent);
+  color:var(--wx-success)}
+.wx-mcp-card[data-kind="market-mcp"] .wx-mcp-card-icon{background:color-mix(in srgb, var(--wx-state-business-primary) 12%, transparent);
+  color:var(--wx-state-business-primary)}
+.wx-mcp-card[data-kind="market-skill"] .wx-mcp-card-icon{background:color-mix(in srgb, var(--wx-warn) 14%, transparent);
+  color:var(--wx-warn)}
+.wx-mcp-card-title{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.wx-mcp-name{font-size:14px;line-height:20px;font-weight:600;color:var(--wx-label-primary);overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.wx-mcp-sub{font-size:11px;line-height:16px;color:var(--wx-label-tertiary);font-family:var(--wx-font-mono);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.wx-mcp-card-desc{margin:0;color:var(--wx-label-tertiary);font-size:12.5px;line-height:19px;
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.wx-mcp-card-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:auto}
-.wx-mcp-status{display:inline-flex;align-items:center;gap:6px;font-size:12px;min-width:0}
-.wx-mcp-dot{width:7px;height:7px;border-radius:50%;display:inline-block;flex:none}
-.wx-mcp-badge{align-self:flex-start;font-size:11px;line-height:18px;padding:0 8px;border-radius:999px;
-  background:var(--wx-bg-layer-1);color:var(--wx-label-tertiary);white-space:nowrap}
-.wx-mcp-icon-btn{flex:none;width:28px;height:28px;border-radius:8px;border:1px solid transparent;
-  background:transparent;color:var(--wx-label-tertiary);font-size:16px;line-height:1;cursor:pointer}
-.wx-mcp-icon-btn:hover{background:var(--wx-bg-layer-1);color:var(--wx-label-primary)}
-.wx-mcp-icon-btn:disabled{opacity:.4;cursor:default}
-.wx-mcp-empty{grid-column:1/-1;padding:38px 20px;text-align:center;color:var(--wx-label-tertiary);
-  font-size:13px;border:1px dashed var(--wx-border-l2);border-radius:12px}
-.wx-mcp-notice{margin:0;color:var(--wx-success);font-size:12px;line-height:18px}
-.wx-mcp-error{margin:0;color:var(--wx-error);font-size:12px;line-height:18px}
-.wx-mcp-mask{position:fixed;inset:0;z-index:1200;display:flex;align-items:center;justify-content:center;
-  padding:24px;background:var(--wx-bg-mask-3,rgba(15,17,21,.32))}
-.wx-mcp-modal{box-sizing:border-box;width:100%;max-width:560px;max-height:86vh;overflow:auto;
-  border:1px solid var(--wx-border-l2);border-radius:16px;background:var(--wx-bg-layer-3);
-  box-shadow:var(--wx-shadow-lv3,0 18px 48px rgba(0,0,0,.3));padding:18px 20px;color:var(--wx-label-primary)}
-.wx-mcp-modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
-.wx-mcp-modal-title{margin:0;font-size:17px;line-height:24px;font-weight:650}
-.wx-mcp-modal-sub{margin:6px 0 0;color:var(--wx-label-tertiary);font-size:12.5px;line-height:18px}
-.wx-mcp-modal-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:18px;flex-wrap:wrap}
-.wx-mcp-field{box-sizing:border-box;width:100%;height:36px;padding:0 12px;border-radius:10px;
-  border:1px solid var(--wx-border-l2);background:var(--wx-bg-layer-1);color:var(--wx-label-primary);
-  font:inherit;font-size:13px;outline:none}
-.wx-mcp-field:focus{border-color:var(--wx-label-primary)}
-.wx-mcp-textarea{min-height:120px;padding:10px 12px;resize:vertical;line-height:19px;
-  font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
-.wx-mcp-form{display:grid;gap:10px;grid-template-columns:1fr 1fr;margin-top:14px}
+.wx-mcp-state{display:inline-flex;flex:none;align-items:center;gap:5px;height:20px;padding:0 8px;border-radius:999px;
+  font-size:11px;line-height:20px;color:var(--wx-label-secondary);background:var(--wx-bg-layer-1);white-space:nowrap}
+.wx-mcp-state[data-state="ready"]{color:var(--wx-success);background:color-mix(in srgb, var(--wx-success) 10%, transparent)}
+.wx-mcp-state[data-state="error"]{color:var(--wx-error);background:color-mix(in srgb, var(--wx-error) 10%, transparent)}
+.wx-mcp-state[data-state="disabled"]{color:var(--wx-label-caption)}
+.wx-mcp-dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.wx-mcp-desc{margin:10px 0 0;font-size:12px;line-height:18px;color:var(--wx-label-tertiary);overflow:hidden;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow-wrap:anywhere;min-height:36px}
+.wx-mcp-card-foot{display:flex;align-items:center;gap:8px;margin-top:12px;padding-top:10px;
+  border-top:1px solid var(--wx-border-l1);min-height:28px}
+.wx-mcp-card-foot .wx-mcp-meta{flex:1 1 auto;min-width:0;overflow:hidden}
+.wx-mcp-card-foot .wx-mcp-acts{flex:none}
+.wx-mcp-meta{display:flex;align-items:center;gap:6px;min-width:0;font-size:11px;line-height:16px;
+  color:var(--wx-label-caption);flex-wrap:wrap}
+.wx-mcp-acts{margin-left:auto;display:inline-flex;align-items:center;gap:2px}
+.wx-mcp-act{height:26px;padding:0 8px;border:0;border-radius:7px;background:0 0;color:var(--wx-label-secondary);
+  font-family:inherit;font-size:12px;line-height:26px;cursor:pointer;white-space:nowrap;
+  transition:background var(--wx-duration-fast) var(--wx-ease-in-out),color var(--wx-duration-fast) var(--wx-ease-in-out)}
+.wx-mcp-act:hover:not(:disabled){background:var(--wx-interactive-bg-hover);color:var(--wx-label-primary)}
+.wx-mcp-act:disabled{opacity:.45;cursor:default}
+.wx-mcp-act[data-danger="true"]:hover:not(:disabled){color:var(--wx-error);background:color-mix(in srgb, var(--wx-error) 10%, transparent)}
+.wx-mcp-chip{display:inline-block;max-width:200px;height:18px;padding:0 6px;border-radius:5px;
+  background:var(--wx-bg-layer-1);color:var(--wx-label-secondary);font-size:10.5px;line-height:18px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:top}
+.wx-mcp-chip[data-tone="beta"]{color:var(--wx-state-business-primary);background:color-mix(in srgb, var(--wx-state-business-primary) 10%, transparent)}
+.wx-mcp-chip[data-tone="success"]{color:var(--wx-success);background:color-mix(in srgb, var(--wx-success) 10%, transparent)}
+.wx-mcp-chip[data-tone="warn"]{color:var(--wx-warn);background:color-mix(in srgb, var(--wx-warn) 12%, transparent)}
+.wx-mcp-chip[data-tone="error"]{color:var(--wx-error);background:color-mix(in srgb, var(--wx-error) 10%, transparent)}
+.wx-mcp-empty{grid-column:1/-1;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;gap:8px;
+  padding:40px 24px;border:1px dashed var(--wx-border-l2);border-radius:14px;text-align:center}
+.wx-mcp-empty-icon{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:10px;
+  border:1px solid var(--wx-border-l1);background:var(--wx-bg-layer-1);color:var(--wx-label-tertiary)}
+.wx-mcp-empty-title{margin:0;font-size:14px;line-height:20px;font-weight:500;color:var(--wx-label-primary)}
+.wx-mcp-empty-hint{margin:0;max-width:420px;font-size:12px;line-height:18px;color:var(--wx-label-tertiary)}
+.wx-mcp-empty-actions{display:inline-flex;gap:8px;margin-top:4px;flex-wrap:wrap;justify-content:center}
+.wx-mcp-skeleton{height:120px;border-radius:14px;border:1px solid var(--wx-border-l1);
+  background:linear-gradient(90deg,var(--wx-bg-layer-1) 0%,var(--wx-bg-layer-3) 50%,var(--wx-bg-layer-1) 100%);
+  background-size:200% 100%;animation:wx-mcp-shimmer 1.4s ease-in-out infinite}
+@keyframes wx-mcp-shimmer{0%{background-position:100% 0}100%{background-position:-100% 0}}
+.wx-mcp-form{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .wx-mcp-form .full{grid-column:1/-1}
-.wx-mcp-detail-path{margin:14px 0 0;color:var(--wx-label-tertiary);font-size:12px;overflow-wrap:anywhere}
-.wx-mcp-detail-content{margin:12px 0 0;padding:14px;border-radius:12px;background:var(--wx-bg-layer-1);
-  font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px;line-height:19px;
+.wx-mcp-field{display:flex;flex-direction:column;gap:5px;min-width:0}
+.wx-mcp-label{font-size:12px;line-height:16px;color:var(--wx-label-secondary)}
+.wx-mcp-input,.wx-mcp-select,.wx-mcp-textarea{box-sizing:border-box;width:100%;height:32px;padding:0 10px;border:1px solid var(--wx-border-l2);
+  border-radius:8px;background:var(--wx-bg-layer-1);color:var(--wx-label-primary);font:inherit;font-size:13px;outline:none}
+.wx-mcp-select{appearance:auto}
+.wx-mcp-textarea{height:auto;min-height:64px;padding:8px 10px;resize:vertical;font-family:var(--wx-font-mono);
+  font-size:12px;line-height:18px}
+.wx-mcp-input:focus,.wx-mcp-select:focus,.wx-mcp-textarea:focus{border-color:var(--wx-label-primary)}
+.wx-mcp-field-hint{margin:0;font-size:11px;line-height:16px;color:var(--wx-label-caption)}
+.wx-mcp-switch-row{display:flex;align-items:flex-start;gap:10px}
+.wx-mcp-switch-text{display:flex;flex-direction:column;gap:2px;min-width:0}
+.wx-mcp-switch-title{font-size:13px;line-height:20px;color:var(--wx-label-primary)}
+.wx-mcp-danger{color:var(--wx-error);border-color:color-mix(in srgb, var(--wx-error) 32%, transparent)}
+.wx-mcp-danger:hover:not(:disabled){background:color-mix(in srgb, var(--wx-error) 10%, transparent);border-color:color-mix(in srgb, var(--wx-error) 48%, transparent)}
+.wx-mcp-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.wx-mcp-section{display:flex;flex-direction:column;gap:6px;min-width:0}
+.wx-mcp-section-head{display:flex;align-items:baseline;gap:8px}
+.wx-mcp-section-title{margin:0;font-size:13px;line-height:20px;font-weight:600;color:var(--wx-label-primary)}
+.wx-mcp-section-count{font-size:11px;line-height:16px;color:var(--wx-label-caption);font-variant-numeric:tabular-nums}
+.wx-mcp-list{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;border:1px solid var(--wx-border-l1);
+  border-radius:8px;overflow:hidden;max-height:220px;overflow-y:auto}
+.wx-mcp-list>li{display:flex;align-items:baseline;gap:8px;padding:7px 10px;font-size:12px;line-height:18px}
+.wx-mcp-list>li+li{border-top:1px solid var(--wx-border-l1)}
+.wx-mcp-list-name{flex:none;font-family:var(--wx-font-mono);color:var(--wx-label-primary);overflow-wrap:anywhere}
+.wx-mcp-list-desc{min-width:0;color:var(--wx-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wx-mcp-code{margin:0;padding:12px;border:1px solid var(--wx-border-l1);border-radius:8px;background:var(--wx-code-block);
+  color:var(--wx-label-secondary);font-family:var(--wx-font-mono);font-size:11.5px;line-height:18px;
+  white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto}
+.wx-mcp-skill-content{margin:0;padding:12px;border:1px solid var(--wx-border-l1);border-radius:8px;background:var(--wx-code-block);
+  color:var(--wx-label-secondary);font-family:var(--wx-font-mono);font-size:12px;line-height:19px;
   white-space:pre-wrap;overflow-wrap:anywhere;max-height:52vh;overflow:auto}
-.wx-mcp-detail-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:14px}
-.wx-mcp-tool-list{margin:10px 0 0;padding-left:18px;color:var(--wx-label-secondary);
-  font-size:12.5px;line-height:20px;max-height:240px;overflow:auto}
+.wx-mcp-path{margin:0;font-size:12px;line-height:18px;color:var(--wx-label-tertiary);overflow-wrap:anywhere;
+  font-family:var(--wx-font-mono)}
+.wx-mcp-hint{margin:0;font-size:12px;line-height:18px;color:var(--wx-label-tertiary)}
+@media (max-width:640px){.wx-mcp-form{grid-template-columns:minmax(0,1fr)}}
 `
-
-const AVATAR_COLORS = ['#5b8def', '#38a169', '#d97706', '#7c6cf2', '#d6456b', '#0d9488', '#c05621', '#4f46e5']
-
-function avatarColor(name: string): string {
-  let hash = 0
-  for (let index = 0; index < name.length; index += 1) {
-    hash = (hash * 31 + name.charCodeAt(index)) >>> 0
+/** 状态 → 圆点 / 文案。颜色全部走 token，暗色自动跟随。 */
+function statusMeta(t: Translate, row: McpServerView): { label: string; state: 'ready' | 'error' | 'unknown' | 'disabled' } {
+  if (!row.enabled) return { label: t('statusDisabled'), state: 'disabled' }
+  switch (row.status) {
+    case 'ready':
+      return {
+        label: `${t('statusReady')}${row.tool_count > 0 ? ` · ${row.tool_count} ${t('tools')}` : ''}`,
+        state: 'ready',
+      }
+    case 'error':
+      return { label: t('statusError'), state: 'error' }
+    default:
+      return { label: t('statusUnknown'), state: 'unknown' }
   }
-  return AVATAR_COLORS[hash % AVATAR_COLORS.length] ?? AVATAR_COLORS[0]!
 }
 
-function McpSkillsIcon(props: { size?: number }): React.ReactNode {
-  const size = props.size ?? 16
+function transportLabel(row: McpServerView): string {
+  return row.transport === 'stdio' ? 'stdio' : 'http'
+}
+
+function targetLabel(row: McpServerView): string {
+  if (row.transport === 'stdio') {
+    return [row.command, ...row.args].filter((item) => item.length > 0).join(' ') || '—'
+  }
+  return row.url.length > 0 ? row.url : '—'
+}
+
+/** `KEY=value` / `KEY: value` 逐行解析；有非法行时返回 null。 */
+export function parsePairs(text: string): Record<string, string> | null {
+  const out: Record<string, string> = {}
+  for (const rawLine of text.split(/\r?\n/u)) {
+    const line = rawLine.trim()
+    if (line.length === 0 || line.startsWith('#')) continue
+    const match = /^([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*(.*)$/u.exec(line)
+    if (match === null) return null
+    out[match[1]!] = (match[2] ?? '').trim()
+  }
+  return out
+}
+
+function formatPairs(values: Record<string, string>): string {
+  return Object.entries(values)
+    .map(([key, value]) => `${key}=${value}`)
+    .join('\n')
+}
+
+export function splitList(text: string): string[] {
+  return text
+    .split(/[\s,，]+/u)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+}
+
+function messageOf(error: unknown): string {
+  if (error instanceof Error) {
+    if (error.message === 'backend-unavailable') return zh['unavailable']
+    return error.message
+  }
+  return String(error)
+}
+
+interface McpFormValues {
+  name: string
+  transport: 'stdio' | 'http'
+  command: string
+  args: string
+  url: string
+  headers: string
+  env: string
+  allowedTools: string
+  note: string
+  enabled: boolean
+}
+
+/** 表单提交给父组件的结构（headers/env 已解析成 map）。 */
+interface McpFormResult {
+  name: string
+  transport: 'stdio' | 'http'
+  command: string
+  args: string[]
+  url: string
+  headers: Record<string, string>
+  env: Record<string, string>
+  allowedTools: string[]
+  note: string
+  enabled: boolean
+}
+
+/** 市场条目 → MCP 表单的预填值（「配置」按钮用）。 */
+function marketEntryToServer(entry: MarketMcpEntry): McpServerView {
+  const transport = entry.transport === 'sse'
+    ? 'http'
+    : entry.transport === 'unknown'
+      ? 'stdio'
+      : entry.transport
+  const required = entry.requiredParams.filter((param) => param.required).map((param) => param.name)
+  return {
+    id: `market:${entry.id}`,
+    name: entry.name,
+    transport,
+    command: entry.command,
+    args: entry.args,
+    url: entry.url,
+    headers: entry.headers,
+    env: entry.env,
+    enabled: true,
+    status: 'unknown',
+    tools: [],
+    allowedTools: [],
+    last_error: '',
+    note: `来自${entry.source === 'modelscope' ? '魔搭社区' : 'Hugging Face'} · ${entry.id}`
+      + (required.length > 0 ? ` · 需填写：${required.join('、')}` : ''),
+    category: entry.category,
+    builtin: false,
+    created_at: 0,
+    updated_at: 0,
+    tool_count: 0,
+  }
+}
+
+function initialValues(server: McpServerView | undefined): McpFormValues {  if (server === undefined) {
+    return {
+      name: '',
+      transport: 'stdio',
+      command: '',
+      args: '',
+      url: '',
+      headers: '',
+      env: '',
+      allowedTools: '',
+      note: '',
+      enabled: true,
+    }
+  }
+  return {
+    name: server.name,
+    transport: server.transport,
+    command: server.command,
+    args: server.args.join(' '),
+    url: server.url,
+    headers: formatPairs(server.headers),
+    env: formatPairs(server.env),
+    allowedTools: server.allowedTools.join(', '),
+    note: server.note,
+    enabled: server.enabled,
+  }
+}
+
+const hintStyle: React.CSSProperties = {
+  margin: 0,
+  fontSize: 12,
+  lineHeight: '18px',
+  color: 'var(--wx-label-tertiary)',
+}
+
+function PlugIcon(props: { size?: number }): React.ReactNode {
+  const size = props.size ?? 20
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
       <path
@@ -146,34 +356,625 @@ function McpSkillsIcon(props: { size?: number }): React.ReactNode {
   )
 }
 
-function Avatar(props: { name: string; size?: number }): React.ReactNode {
-  const size = props.size ?? 42
-  const letter = (props.name || '?').trim().slice(0, 1).toUpperCase() || '?'
+function SkillIcon(props: { size?: number }): React.ReactNode {
+  const size = props.size ?? 20
   return (
-    <span
-      className="wx-mcp-avatar"
-      aria-hidden="true"
-      style={{
-        width: size,
-        height: size,
-        borderRadius: Math.round(size * 0.3),
-        fontSize: Math.round(size * 0.42),
-        background: avatarColor(props.name || ''),
-      }}
-    >
-      {letter}
-    </span>
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M6 3h8l4 4v14H6V3Zm8 0v4h4M9 12h6M9 16h4"
+        stroke="currentColor"
+        strokeWidth={1.6}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
   )
 }
 
-/** 顶部「＋ 添加 MCP」的加号用全角，和参考实现一致。 */
-function AddButton(props: { label: string; onClick: () => void; disabled?: boolean }): React.ReactNode {
+function EmptyState(props: {
+  icon: React.ReactNode
+  title: string
+  hint?: string
+  actions?: React.ReactNode
+}): React.ReactNode {
   return (
-    <button type="button" className="wx-button wx-button-primary" onClick={props.onClick} disabled={props.disabled}>
-      {'＋ '}
-      {props.label}
-    </button>
+    <div className="wx-mcp-empty">
+      <span className="wx-mcp-empty-icon">{props.icon}</span>
+      <p className="wx-mcp-empty-title">{props.title}</p>
+      {props.hint !== undefined && props.hint.length > 0 && (
+        <p className="wx-mcp-empty-hint">{props.hint}</p>
+      )}
+      {props.actions === undefined ? null : <div className="wx-mcp-empty-actions">{props.actions}</div>}
+    </div>
   )
+}
+
+function Banner(props: { kind: 'ok' | 'error'; children: React.ReactNode }): React.ReactNode {
+  return (
+    <div className="wx-mcp-banner" data-kind={props.kind} role={props.kind === 'error' ? 'alert' : 'status'}>
+      {props.children}
+    </div>
+  )
+}
+
+/** 新建 / 编辑 MCP：传输、地址或命令、请求头、环境变量、允许的工具、启用。 */
+function McpFormModal(props: {
+  t: Translate
+  mode: 'create' | 'edit'
+  server?: McpServerView
+  onClose: () => void
+  onSubmit: (result: McpFormResult) => Promise<void>
+}): React.ReactNode {
+  const { t, mode, server } = props
+  const [values, setValues] = React.useState<McpFormValues>(() => initialValues(server))
+  const [error, setError] = React.useState('')
+  const [saving, setSaving] = React.useState(false)
+
+  const update = <K extends keyof McpFormValues>(key: K, value: McpFormValues[K]): void => {
+    setValues((current) => ({ ...current, [key]: value }))
+  }
+
+  const submit = async (): Promise<void> => {
+    const name = values.name.trim()
+    if (name.length === 0) {
+      setError(t('invalid'))
+      return
+    }
+    if (values.transport === 'stdio' && values.command.trim().length === 0) {
+      setError(t('invalid'))
+      return
+    }
+    if (values.transport === 'http' && values.url.trim().length === 0) {
+      setError(t('invalid'))
+      return
+    }
+    const headers = parsePairs(values.headers)
+    if (headers === null) {
+      setError(t('invalidHeaders'))
+      return
+    }
+    const env = parsePairs(values.env)
+    if (env === null) {
+      setError(t('invalidEnv'))
+      return
+    }
+    setSaving(true)
+    setError('')
+    try {
+      await props.onSubmit({
+        name,
+        transport: values.transport,
+        command: values.transport === 'stdio' ? values.command.trim() : '',
+        args: values.transport === 'stdio' ? splitList(values.args) : [],
+        url: values.transport === 'http' ? values.url.trim() : '',
+        headers,
+        env,
+        allowedTools: splitList(values.allowedTools),
+        note: values.note.trim(),
+        enabled: values.enabled,
+      })
+      props.onClose()
+    } catch (cause) {
+      setError(messageOf(cause))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal
+      open
+      title={mode === 'edit' ? t('editTitle') : t('add')}
+      closeLabel={t('cancel')}
+      onClose={props.onClose}
+      footer={
+        <>
+          <Button onClick={props.onClose} disabled={saving}>{t('cancel')}</Button>
+          <Button primary disabled={saving} onClick={() => void submit()}>
+            {saving ? t('saving') : mode === 'edit' ? t('save') : t('addServer')}
+          </Button>
+        </>
+      }
+    >
+      <div className="wx-mcp-form">
+        <label className="wx-mcp-field full">
+          <span className="wx-mcp-label">{t('name')}</span>
+          <input
+            className="wx-mcp-input"
+            value={values.name}
+            placeholder={t('name')}
+            autoFocus
+            onChange={(event) => update('name', event.target.value)}
+          />
+        </label>
+        <label className="wx-mcp-field">
+          <span className="wx-mcp-label">{t('transport')}</span>
+          <select
+            className="wx-mcp-select"
+            value={values.transport}
+            onChange={(event) => update('transport', event.target.value === 'http' ? 'http' : 'stdio')}
+          >
+            <option value="stdio">stdio</option>
+            <option value="http">streamable-http</option>
+          </select>
+        </label>
+        <label className="wx-mcp-field">
+          <span className="wx-mcp-label">{t('note')}</span>
+          <input
+            className="wx-mcp-input"
+            value={values.note}
+            placeholder={t('notePlaceholder')}
+            onChange={(event) => update('note', event.target.value)}
+          />
+        </label>
+        {values.transport === 'stdio' ? (
+          <>
+            <label className="wx-mcp-field">
+              <span className="wx-mcp-label">{t('command')}</span>
+              <input
+                className="wx-mcp-input"
+                value={values.command}
+                placeholder={t('command')}
+                onChange={(event) => update('command', event.target.value)}
+              />
+            </label>
+            <label className="wx-mcp-field">
+              <span className="wx-mcp-label">{t('args')}</span>
+              <input
+                className="wx-mcp-input"
+                value={values.args}
+                placeholder={t('args')}
+                onChange={(event) => update('args', event.target.value)}
+              />
+            </label>
+          </>
+        ) : (
+          <label className="wx-mcp-field full">
+            <span className="wx-mcp-label">{t('url')}</span>
+            <input
+              className="wx-mcp-input"
+              value={values.url}
+              placeholder={t('url')}
+              onChange={(event) => update('url', event.target.value)}
+            />
+          </label>
+        )}
+        {values.transport === 'http' && (
+          <label className="wx-mcp-field full">
+            <span className="wx-mcp-label">{t('headers')}</span>
+            <textarea
+              className="wx-mcp-textarea"
+              value={values.headers}
+              placeholder={'Authorization=Bearer …'}
+              onChange={(event) => update('headers', event.target.value)}
+            />
+            <span className="wx-mcp-field-hint">{t('headersHint')}</span>
+          </label>
+        )}
+        {values.transport === 'stdio' && (
+          <label className="wx-mcp-field full">
+            <span className="wx-mcp-label">{t('env')}</span>
+            <textarea
+              className="wx-mcp-textarea"
+              value={values.env}
+              placeholder={'GITHUB_TOKEN=…'}
+              onChange={(event) => update('env', event.target.value)}
+            />
+            <span className="wx-mcp-field-hint">{t('envHint')}</span>
+          </label>
+        )}
+        <label className="wx-mcp-field full">
+          <span className="wx-mcp-label">{t('allowedTools')}</span>
+          <input
+            className="wx-mcp-input"
+            value={values.allowedTools}
+            placeholder={t('allowedTools')}
+            onChange={(event) => update('allowedTools', event.target.value)}
+          />
+          <span className="wx-mcp-field-hint">{t('allowedToolsHint')}</span>
+        </label>
+        <div className="wx-mcp-switch-row full">
+          <Switch
+            checked={values.enabled}
+            onChange={(next) => update('enabled', next)}
+            label={formatText(t('enabledToggle'), { name: values.name.trim() || t('add') })}
+          />
+          <div className="wx-mcp-switch-text">
+            <span className="wx-mcp-switch-title">{t('enabled')}</span>
+            <span className="wx-mcp-field-hint">{t('enabledHint')}</span>
+          </div>
+        </div>
+      </div>
+      {error.length > 0 && <Banner kind="error">{error}</Banner>}
+    </Modal>
+  )
+}
+
+/** 从标准 mcpServers JSON 批量导入（没有批量 RPC，逐条 create）。 */
+function JsonImportModal(props: {
+  t: Translate
+  onClose: () => void
+  onSubmit: (text: string) => Promise<void>
+}): React.ReactNode {
+  const { t } = props
+  const [text, setText] = React.useState('')
+  const [error, setError] = React.useState('')
+  const [busy, setBusy] = React.useState(false)
+
+  const submit = async (): Promise<void> => {
+    if (text.trim().length === 0) {
+      setError(t('invalidJson'))
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      await props.onSubmit(text)
+      props.onClose()
+    } catch (cause) {
+      setError(messageOf(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal
+      open
+      title={t('jsonTitle')}
+      closeLabel={t('cancel')}
+      onClose={props.onClose}
+      footer={
+        <>
+          <Button onClick={props.onClose} disabled={busy}>{t('cancel')}</Button>
+          <Button primary disabled={busy} onClick={() => void submit()}>
+            {busy ? t('saving') : t('importJson')}
+          </Button>
+        </>
+      }
+    >
+      <p style={hintStyle}>{t('importHint')}</p>
+      <textarea
+        className="wx-mcp-textarea"
+        style={{ minHeight: 220 }}
+        value={text}
+        placeholder={t('jsonPlaceholder')}
+        spellCheck={false}
+        onChange={(event) => setText(event.target.value)}
+      />
+      {error.length > 0 && <Banner kind="error">{error}</Banner>}
+    </Modal>
+  )
+}
+
+function ServerCard(props: {
+  t: Translate
+  server: McpServerView
+  busy?: 'test' | 'refresh'
+  onOpen: () => void
+  onTest: () => void
+  onRefresh: () => void
+  onEdit: () => void
+  onRemove: () => void
+}): React.ReactNode {
+  const { t, server } = props
+  const meta = statusMeta(t, server)
+  const disabled = props.busy !== undefined
+  const target = targetLabel(server)
+  return (
+    <article
+      className="wx-mcp-card"
+      data-kind="mcp"
+      role="button"
+      tabIndex={0}
+      aria-label={server.name}
+      onClick={props.onOpen}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          props.onOpen()
+        }
+      }}
+    >
+      <div className="wx-mcp-card-top">
+        <span className="wx-mcp-card-icon" aria-hidden="true">
+          <PlugIcon size={20} />
+        </span>
+        <div className="wx-mcp-card-title">
+          <span className="wx-mcp-name" title={server.name}>{server.name}</span>
+          <span className="wx-mcp-sub">
+            {transportLabel(server)}
+            {server.builtin ? ` · ${t('inherited')}` : ''}
+            {server.tool_count > 0 ? ` · ${server.tool_count} ${t('tools')}` : ''}
+          </span>
+        </div>
+        <span className="wx-mcp-state" data-state={meta.state}>
+          <span className="wx-mcp-dot" />
+          {meta.label}
+        </span>
+      </div>
+      <p className="wx-mcp-desc" title={target}>{target}</p>
+      <div className="wx-mcp-card-foot">
+        <span className="wx-mcp-meta">
+          {server.note.length > 0 && <span className="wx-mcp-chip">{server.note}</span>}
+        </span>
+        <div className="wx-mcp-acts" onClick={(event) => event.stopPropagation()}>
+          <button
+            type="button"
+            className="wx-mcp-act"
+            disabled={disabled}
+            onClick={props.onTest}
+          >
+            {props.busy === 'test' ? t('testing') : t('test')}
+          </button>
+          <button
+            type="button"
+            className="wx-mcp-act"
+            disabled={disabled}
+            onClick={props.onRefresh}
+          >
+            {props.busy === 'refresh' ? t('loading') : t('refresh')}
+          </button>
+          <button type="button" className="wx-mcp-act" disabled={disabled} onClick={props.onEdit}>
+            {t('edit')}
+          </button>
+          {server.builtin ? null : (
+            <button
+              type="button"
+              className="wx-mcp-act"
+              data-danger="true"
+              disabled={disabled}
+              onClick={props.onRemove}
+            >
+              {t('remove')}
+            </button>
+          )}
+        </div>
+      </div>
+    </article>
+  )
+}
+
+function SkillCard(props: {
+  t: Translate
+  skill: SkillDirectoryEntry
+  onOpen: () => void
+  onRemove: () => void
+}): React.ReactNode {
+  const { t, skill } = props
+  const fileName = skill.path.split(/[\\/]/u).pop() ?? skill.name
+  return (
+    <article
+      className="wx-mcp-card"
+      data-kind="skill"
+      role="button"
+      tabIndex={0}
+      aria-label={skill.name}
+      onClick={props.onOpen}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          props.onOpen()
+        }
+      }}
+    >
+      <div className="wx-mcp-card-top">
+        <span className="wx-mcp-card-icon" aria-hidden="true">
+          <SkillIcon size={20} />
+        </span>
+        <div className="wx-mcp-card-title">
+          <span className="wx-mcp-name" title={skill.name}>{skill.name}</span>
+          <span className="wx-mcp-sub">{skill.source === 'directory' ? 'SKILL.md' : '.md'}</span>
+        </div>
+        <span className="wx-mcp-state" data-state="ready">
+          <span className="wx-mcp-dot" />
+          {t('skillReady')}
+        </span>
+      </div>
+      <p className="wx-mcp-desc" title={skill.description.length > 0 ? skill.description : skill.path}>
+        {skill.description.length > 0 ? skill.description : skill.path}
+      </p>
+      <div className="wx-mcp-card-foot">
+        <span className="wx-mcp-meta">
+          <span className="wx-mcp-chip" title={skill.path}>{fileName}</span>
+        </span>
+        <div className="wx-mcp-acts" onClick={(event) => event.stopPropagation()}>
+          <button type="button" className="wx-mcp-act" onClick={props.onOpen}>{t('view')}</button>
+          <button
+            type="button"
+            className="wx-mcp-act"
+            data-danger="true"
+            onClick={props.onRemove}
+          >
+            {t('remove')}
+          </button>
+        </div>
+      </div>
+    </article>
+  )
+}
+
+interface McpDetailData {
+  loading: boolean
+  resources?: McpResourceInfo[]
+  prompts?: McpPromptInfo[]
+  error?: string
+}
+
+/** 详情：状态 / 启用开关 / 工具 / 资源 / 提示词 / 配置 JSON。 */
+function McpDetailModal(props: {
+  t: Translate
+  server: McpServerView
+  detail: McpDetailData
+  action?: 'test' | 'refresh'
+  onTest: () => void
+  onRefresh: () => void
+  onEdit: () => void
+  onToggleEnabled: (next: boolean) => void
+  onClose: () => void
+}): React.ReactNode {
+  const { t, server, detail } = props
+  const meta = statusMeta(t, server)
+  const busy = props.action !== undefined
+  return (
+    <Modal
+      open
+      title={server.name}
+      closeLabel={t('close')}
+      onClose={props.onClose}
+      footer={
+        <>
+          <Button onClick={props.onTest} disabled={busy}>
+            {props.action === 'test' ? t('testing') : t('testConnection')}
+          </Button>
+          <Button onClick={props.onRefresh} disabled={busy}>
+            {props.action === 'refresh' ? t('loading') : t('refresh')}
+          </Button>
+          <Button primary onClick={props.onEdit} disabled={busy}>{t('edit')}</Button>
+        </>
+      }
+    >
+      <div className="wx-mcp-meta">
+        <Tag>{transportLabel(server)}</Tag>
+        {server.builtin && <Tag beta>{t('inherited')}</Tag>}
+        <span className="wx-mcp-status" data-state={meta.state}>
+          <span className="wx-mcp-dot" data-state={meta.state} />
+          {meta.label}
+        </span>
+      </div>
+      <p className="wx-mcp-path">{targetLabel(server)}</p>
+      <div className="wx-mcp-switch-row">
+        <Switch
+          checked={server.enabled}
+          onChange={props.onToggleEnabled}
+          label={formatText(t('enabledToggle'), { name: server.name })}
+        />
+        <div className="wx-mcp-switch-text">
+          <span className="wx-mcp-switch-title">{t('enabled')}</span>
+          <span className="wx-mcp-field-hint">{t('enabledHint')}</span>
+        </div>
+      </div>
+      {detail.error !== undefined && detail.error.length > 0 && (
+        <Banner kind="error">{detail.error}</Banner>
+      )}
+
+      <section className="wx-mcp-section">
+        <div className="wx-mcp-section-head">
+          <h4 className="wx-mcp-section-title">{t('detailTools')}</h4>
+          <span className="wx-mcp-section-count">{server.tools.length}</span>
+        </div>
+        {server.tools.length === 0 ? (
+          <p className="wx-mcp-hint">{t('noTools')}</p>
+        ) : (
+          <ul className="wx-mcp-list">
+            {server.tools.map((tool: McpToolInfo) => (
+              <li key={tool.name}>
+                <span className="wx-mcp-list-name">{tool.name}</span>
+                {tool.description !== undefined && tool.description.length > 0 && (
+                  <span className="wx-mcp-list-desc" title={tool.description}>{tool.description}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="wx-mcp-section">
+        <div className="wx-mcp-section-head">
+          <h4 className="wx-mcp-section-title">{t('resources')}</h4>
+          <span className="wx-mcp-section-count">{(detail.resources ?? []).length}</span>
+        </div>
+        {detail.loading ? (
+          <p className="wx-mcp-hint">{t('loading')}</p>
+        ) : (detail.resources ?? []).length === 0 ? (
+          <p className="wx-mcp-hint">{t('resourcesEmpty')}</p>
+        ) : (
+          <ul className="wx-mcp-list">
+            {(detail.resources ?? []).map((item) => (
+              <li key={item.uri}>
+                <span className="wx-mcp-list-name">{item.name}</span>
+                <span className="wx-mcp-list-desc" title={item.uri}>{item.uri}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="wx-mcp-section">
+        <div className="wx-mcp-section-head">
+          <h4 className="wx-mcp-section-title">{t('prompts')}</h4>
+          <span className="wx-mcp-section-count">{(detail.prompts ?? []).length}</span>
+        </div>
+        {detail.loading ? (
+          <p className="wx-mcp-hint">{t('loading')}</p>
+        ) : (detail.prompts ?? []).length === 0 ? (
+          <p className="wx-mcp-hint">{t('promptsEmpty')}</p>
+        ) : (
+          <ul className="wx-mcp-list">
+            {(detail.prompts ?? []).map((item) => (
+              <li key={item.name}>
+                <span className="wx-mcp-list-name">{item.name}</span>
+                {item.description !== undefined && item.description.length > 0 && (
+                  <span className="wx-mcp-list-desc" title={item.description}>{item.description}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="wx-mcp-section">
+        <div className="wx-mcp-section-head">
+          <h4 className="wx-mcp-section-title">{t('configJson')}</h4>
+        </div>
+        <pre className="wx-mcp-code">{JSON.stringify(server, null, 2)}</pre>
+      </section>
+    </Modal>
+  )
+}
+
+function asStringMap(value: unknown): Record<string, string> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+  const out: Record<string, string> = {}
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof item === 'string') out[key] = item
+  }
+  return out
+}
+
+/** 表单结果 → `mcp.create` 的入参（只带该传输需要的字段）。 */
+export function toCreateInput(result: McpFormResult): McpCreateInput {
+  const input: McpCreateInput = { name: result.name, transport: result.transport }
+  if (result.transport === 'stdio') {
+    input.command = result.command
+    if (result.args.length > 0) input.args = result.args
+    if (Object.keys(result.env).length > 0) input.env = result.env
+  } else {
+    input.url = result.url
+    if (Object.keys(result.headers).length > 0) input.headers = result.headers
+  }
+  if (result.allowedTools.length > 0) input.allowedTools = result.allowedTools
+  if (result.note.length > 0) input.note = result.note
+  if (!result.enabled) input.enabled = false
+  return input
+}
+
+/** 表单结果 → `mcp.update` 的 patch（全字段显式提交，避免残留旧传输参数）。 */
+export function toUpdatePatch(result: McpFormResult): McpUpdatePatch {
+  return {
+    name: result.name,
+    transport: result.transport,
+    command: result.command,
+    args: result.args,
+    url: result.url,
+    headers: result.headers,
+    env: result.env,
+    allowedTools: result.allowedTools,
+    note: result.note,
+    enabled: result.enabled,
+  }
 }
 
 export function McpSkillsSection(props: McpSkillsSectionProps): React.ReactNode {
@@ -183,41 +984,51 @@ export function McpSkillsSection(props: McpSkillsSectionProps): React.ReactNode 
 
   const [servers, setServers] = React.useState<McpServerView[]>([])
   const [skills, setSkills] = React.useState<SkillDirectoryEntry[]>([])
-  const [view, setView] = React.useState<'mcp' | 'skills'>('mcp')
+  const [loading, setLoading] = React.useState({ mcp: true, skills: true })
+  const [view, setView] = React.useState<'market' | 'mcp' | 'skills'>('market')
   const [mcpQuery, setMcpQuery] = React.useState('')
   const [skillQuery, setSkillQuery] = React.useState('')
   const [notice, setNotice] = React.useState('')
-  const [skillNotice, setSkillNotice] = React.useState('')
   const [error, setError] = React.useState('')
-  const [busy, setBusy] = React.useState(false)
-  const [modal, setModal] = React.useState<null | 'add'>(null)
-  const [tab, setTab] = React.useState<'form' | 'json'>('form')
-  const [form, setForm] = React.useState({
-    name: '',
-    transport: 'stdio' as 'stdio' | 'http',
-    command: '',
-    args: '',
-    url: '',
-    allowedTools: '',
-  })
-  const [jsonText, setJsonText] = React.useState('')
-  const [detail, setDetail] = React.useState<
-    | null
-    | { type: 'mcp'; id: string; name: string; config: McpServerView }
-    | { type: 'skill'; name: string; description: string; path: string; file?: string; content?: string; loading?: boolean }
+  const [busyIds, setBusyIds] = React.useState<Record<string, 'test' | 'refresh'>>({})
+  const [form, setForm] = React.useState<
+    null | { mode: 'create'; preset?: McpServerView } | { mode: 'edit'; server: McpServerView }
   >(null)
-  const [probe, setProbe] = React.useState<null | { loading: boolean; tools?: string[]; error?: string }>(null)
-  const [confirming, setConfirming] = React.useState<
-    null | { type: 'mcp' | 'skill'; id?: string; name: string; path?: string }
+  const [jsonOpen, setJsonOpen] = React.useState(false)
+  const [detailId, setDetailId] = React.useState<string | null>(null)
+  /** 刷新 / 测试后强制重拉资源与提示词。 */
+  const [detailNonce, setDetailNonce] = React.useState(0)
+  const [detail, setDetail] = React.useState<McpDetailData>({ loading: false })
+  const [skillDetail, setSkillDetail] = React.useState<null | {
+    name: string
+    description: string
+    path: string
+    file?: string
+    content?: string
+    loading?: boolean
+    error?: string
+  }>(null)
+  const [confirm, setConfirm] = React.useState<
+    null | { kind: 'mcp'; server: McpServerView } | { kind: 'skill'; skill: SkillDirectoryEntry }
   >(null)
+  const [deleting, setDeleting] = React.useState(false)
+  const noticeTimer = React.useRef<number | undefined>(undefined)
+
+  const flash = React.useCallback((message: string): void => {
+    setNotice(message)
+    setError('')
+    if (noticeTimer.current !== undefined) window.clearTimeout(noticeTimer.current)
+    noticeTimer.current = window.setTimeout(() => setNotice(''), 4200)
+  }, [])
 
   const loadServers = React.useCallback(async (): Promise<void> => {
     if (host === undefined) return
     try {
       setServers(await host.listMcp())
-      setError('')
     } catch (cause) {
       setError(messageOf(cause))
+    } finally {
+      setLoading((current) => ({ ...current, mcp: false }))
     }
   }, [host])
 
@@ -225,9 +1036,10 @@ export function McpSkillsSection(props: McpSkillsSectionProps): React.ReactNode 
     if (host === undefined) return
     try {
       setSkills(await host.listSkills())
-      setError('')
     } catch (cause) {
       setError(messageOf(cause))
+    } finally {
+      setLoading((current) => ({ ...current, skills: false }))
     }
   }, [host])
 
@@ -238,20 +1050,250 @@ export function McpSkillsSection(props: McpSkillsSectionProps): React.ReactNode 
     void loadSkills()
   }, [loadSkills])
 
+  // 详情弹层：工具来自列表记录，资源 / 提示词按需拉取。
+  React.useEffect(() => {
+    if (detailId === null || host === undefined) return undefined
+    let cancelled = false
+    setDetail({ loading: true })
+    Promise.all([host.listMcpResources(detailId), host.listMcpPrompts(detailId)])
+      .then(([resources, prompts]) => {
+        if (!cancelled) {
+          setDetail({ loading: false, resources: resources.resources, prompts: prompts.prompts })
+        }
+      })
+      .catch((cause: unknown) => {
+        if (!cancelled) setDetail({ loading: false, error: messageOf(cause) })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [detailId, host, detailNonce])
+
+  React.useEffect(() => () => {
+    if (noticeTimer.current !== undefined) window.clearTimeout(noticeTimer.current)
+  }, [])
+
   if (host === undefined) {
     return (
       <div className="wx-mcp-page">
         <style>{CSS}</style>
-        <p className="wx-mcp-error">{t('unavailable')}</p>
+        <Banner kind="error">{t('unavailable')}</Banner>
       </div>
     )
+  }
+
+  const reload = async (): Promise<void> => {
+    await Promise.all([loadServers(), loadSkills()])
+  }
+
+  const withBusy = async (
+    id: string,
+    kind: 'test' | 'refresh',
+    action: () => Promise<void>,
+  ): Promise<void> => {
+    setBusyIds((current) => ({ ...current, [id]: kind }))
+    try {
+      await action()
+    } finally {
+      setBusyIds((current) => {
+        const next = { ...current }
+        delete next[id]
+        return next
+      })
+    }
+  }
+
+  const testServer = async (server: McpServerView): Promise<void> => {
+    await withBusy(server.id, 'test', async () => {
+      try {
+        const result = await host.testMcp(server.id)
+        if (result.ok) flash(t('testOk'))
+        else setError(formatText(t('testFailed'), { message: result.error ?? t('statusError') }))
+      } catch (cause) {
+        setError(messageOf(cause))
+      }
+      await loadServers()
+    })
+  }
+
+  const refreshServer = async (server: McpServerView): Promise<void> => {
+    await withBusy(server.id, 'refresh', async () => {
+      try {
+        const result = await host.refreshMcp(server.id)
+        flash(formatText(t('refreshOk'), { count: String(result.count) }))
+      } catch (cause) {
+        setError(formatText(t('refreshFailed'), { message: messageOf(cause) }))
+      }
+      await loadServers()
+      if (detailId === server.id) setDetailNonce((value) => value + 1)
+    })
+  }
+
+  const toggleEnabled = async (server: McpServerView, next: boolean): Promise<void> => {
+    try {
+      await host.updateMcp(server.id, { enabled: next })
+      await loadServers()
+      flash(t('applied'))
+    } catch (cause) {
+      setError(messageOf(cause))
+    }
+  }
+
+  const submitForm = async (result: McpFormResult): Promise<void> => {
+    const editing = form !== null && form.mode === 'edit' ? form.server : undefined
+    if (servers.some((row) => row.name.toLowerCase() === result.name.toLowerCase() && row.id !== editing?.id)) {
+      throw new Error(t('duplicate'))
+    }
+    if (editing !== undefined) {
+      await host.updateMcp(editing.id, toUpdatePatch(result))
+    } else {
+      await host.createMcp(toCreateInput(result))
+    }
+    await reload()
+    flash(t('applied'))
+  }
+
+  const importJson = async (text: string): Promise<void> => {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      throw new Error(t('invalidJson'))
+    }
+    const root = typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : undefined
+    const candidate = root === undefined ? undefined : (root.mcpServers ?? root.servers ?? root)
+    if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
+      throw new Error(t('invalidJson'))
+    }
+    const entries = Object.entries(candidate as Record<string, unknown>)
+    const existing = new Set(servers.map((row) => row.name.toLowerCase()))
+    const created: string[] = []
+    let skipped = 0
+    // 逐条建：JSON 导入没有批量 RPC，失败的那条跳过并计数（不整批回滚）。
+    for (const [rawName, rawConfig] of entries) {
+      const name = String(rawName).trim()
+      if (!/^[A-Za-z0-9_.-]{1,48}$/u.test(name) || existing.has(name.toLowerCase())) {
+        skipped += 1
+        continue
+      }
+      const config = (typeof rawConfig === 'object' && rawConfig !== null ? rawConfig : {}) as Record<string, unknown>
+      const command = typeof config.command === 'string' ? config.command.trim() : ''
+      const url = typeof config.url === 'string' ? config.url.trim() : ''
+      const declaredType = typeof config.type === 'string' ? config.type.toLowerCase() : ''
+      const preferHttp = declaredType === 'http' || declaredType === 'streamable-http' || declaredType === 'sse'
+      const input: McpCreateInput = { name }
+      if (config.disabled === true) input.enabled = false
+      const rawAllowed = config.allowedTools ?? config.allowed_tools
+      if (Array.isArray(rawAllowed)) {
+        const allowed = rawAllowed.map(String).map((item) => item.trim()).filter(Boolean)
+        if (allowed.length > 0) input.allowedTools = allowed
+      }
+      const env = asStringMap(config.env)
+      const headers = asStringMap(config.headers)
+      if (preferHttp && url.length > 0) {
+        input.transport = 'http'
+        input.url = url
+        if (Object.keys(headers).length > 0) input.headers = headers
+      } else if (command.length > 0) {
+        input.transport = 'stdio'
+        input.command = command
+        if (Array.isArray(config.args)) input.args = config.args.map(String)
+        if (Object.keys(env).length > 0) input.env = env
+      } else if (url.length > 0) {
+        input.transport = 'http'
+        input.url = url
+        if (Object.keys(headers).length > 0) input.headers = headers
+      } else {
+        skipped += 1
+        continue
+      }
+      try {
+        await host.createMcp(input)
+        created.push(name)
+        existing.add(name.toLowerCase())
+      } catch {
+        skipped += 1
+      }
+    }
+    await reload()
+    if (created.length === 0) {
+      throw new Error(entries.length > 0 ? t('importNone') : t('invalidJson'))
+    }
+    flash(
+      skipped > 0
+        ? formatText(t('importedSkipped'), { count: String(created.length), skipped: String(skipped) })
+        : formatText(t('imported'), { count: String(created.length) }),
+    )
+  }
+
+  const openSkill = async (skill: SkillDirectoryEntry): Promise<void> => {
+    const base = { name: skill.name, description: skill.description, path: skill.path }
+    setSkillDetail({ ...base, loading: true })
+    try {
+      const result = await host.readSkill(skill.path)
+      setSkillDetail({ ...base, file: result.path, content: result.content })
+    } catch (cause) {
+      setSkillDetail({ ...base, error: messageOf(cause) })
+    }
+  }
+
+  const importSkills = async (mode: 'directory' | 'zip'): Promise<void> => {
+    try {
+      const result = await host.importSkills(mode)
+      if (result === null) {
+        setError(t('directoryUnavailable'))
+        return
+      }
+      if (result.imported.length > 0) {
+        flash(
+          formatText(t('skillImported'), { names: result.imported.join(', ') })
+          + (result.skipped.length > 0 ? `  ${formatText(t('skillSkipped'), { count: String(result.skipped.length) })}` : ''),
+        )
+      } else if (result.skipped.length > 0) {
+        setError(formatText(t('skillSkipped'), { count: String(result.skipped.length) }))
+      }
+      await loadSkills()
+    } catch (cause) {
+      setError(messageOf(cause))
+    }
+  }
+
+  const openSkillsDirectory = async (): Promise<void> => {
+    try {
+      await host.openSkillsDirectory()
+    } catch (cause) {
+      setError(messageOf(cause))
+    }
+  }
+
+  const confirmRemove = async (): Promise<void> => {
+    const target = confirm
+    if (target === null) return
+    setDeleting(true)
+    try {
+      if (target.kind === 'mcp') {
+        await host.removeMcp(target.server.id)
+        if (detailId === target.server.id) setDetailId(null)
+      } else {
+        await host.deleteSkill(target.skill.path)
+        if (skillDetail?.path === target.skill.path) setSkillDetail(null)
+      }
+      setConfirm(null)
+      await reload()
+      flash(t('applied'))
+    } catch (cause) {
+      setConfirm(null)
+      setError(messageOf(cause))
+    } finally {
+      setDeleting(false)
+    }
   }
 
   const mcpFilter = mcpQuery.trim().toLowerCase()
   const visibleServers = servers.filter((row) =>
     mcpFilter.length === 0
     || row.name.toLowerCase().includes(mcpFilter)
-    || `${row.command} ${row.url}`.toLowerCase().includes(mcpFilter),
+    || targetLabel(row).toLowerCase().includes(mcpFilter),
   )
   const skillFilter = skillQuery.trim().toLowerCase()
   const visibleSkills = skills.filter((row) =>
@@ -259,405 +1301,100 @@ export function McpSkillsSection(props: McpSkillsSectionProps): React.ReactNode 
     || row.name.toLowerCase().includes(skillFilter)
     || row.description.toLowerCase().includes(skillFilter),
   )
-
-  const flash = (setter: (value: string) => void, message: string): void => {
-    setter(message)
-    window.setTimeout(() => setter(''), 3200)
-  }
-
-  const statusMeta = (row: McpServerView): { label: string; color: string } => {
-    if (!row.enabled) return { label: t('statusDisabled'), color: '#8a8a8a' }
-    switch (row.status) {
-      case 'ready':
-        return {
-          label: `${t('statusReady')}${row.tool_count > 0 ? ` · ${row.tool_count} ${t('tools')}` : ''}`,
-          color: '#2e7d32',
-        }
-      case 'error':
-        return { label: t('statusError'), color: '#c0392b' }
-      default:
-        return { label: t('statusUnknown'), color: '#8a8a8a' }
-    }
-  }
-
-  const run = async (action: () => Promise<void>, onDone?: () => void): Promise<void> => {
-    if (busy) return
-    setBusy(true)
-    try {
-      await action()
-      await Promise.all([loadServers(), loadSkills()])
-      onDone?.()
-    } catch (cause) {
-      setError(messageOf(cause))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const openAdd = (nextTab: 'form' | 'json'): void => {
-    setTab(nextTab)
-    setForm({ name: '', transport: 'stdio', command: '', args: '', url: '', allowedTools: '' })
-    setJsonText('')
-    setError('')
-    setModal('add')
-  }
-
-  const addServer = async (): Promise<void> => {
-    const name = form.name.trim()
-    if (name.length === 0 || (form.transport === 'stdio' ? form.command.trim().length === 0 : form.url.trim().length === 0)) {
-      setError(t('invalid'))
-      return
-    }
-    if (servers.some((row) => row.name.toLowerCase() === name.toLowerCase())) {
-      setError(t('duplicate'))
-      return
-    }
-    const input: McpCreateInput = { name, transport: form.transport }
-    if (form.transport === 'stdio') {
-      input.command = form.command.trim()
-      const args = form.args.trim().split(/\s+/u).filter(Boolean)
-      if (args.length > 0) input.args = args
-    } else {
-      input.url = form.url.trim()
-    }
-    const allowedTools = form.allowedTools
-      .split(/[\s,，]+/u)
-      .map((item) => item.trim())
-      .filter(Boolean)
-    if (allowedTools.length > 0) input.allowedTools = allowedTools
-    await run(async () => {
-      await host.createMcp(input)
-      flash(setNotice, t('applied'))
-    }, () => setModal(null))
-  }
-
-  const importJson = async (): Promise<void> => {
-    const text = jsonText.trim()
-    if (text.length === 0) return
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(text)
-    } catch {
-      setError(t('invalidJson'))
-      return
-    }
-    const candidate =
-      typeof parsed === 'object' && parsed !== null
-        ? ((parsed as Record<string, unknown>).mcpServers ?? (parsed as Record<string, unknown>).servers ?? parsed)
-        : undefined
-    if (typeof candidate !== 'object' || candidate === null || Array.isArray(candidate)) {
-      setError(t('invalidJson'))
-      return
-    }
-    const entries = Object.entries(candidate as Record<string, unknown>)
-    const created: string[] = []
-    let skipped = 0
-    // 逐个建：JSON 导入没有批量 RPC，失败的那条跳过并计数（不整批回滚）。
-    try {
-      for (const [rawName, rawConfig] of entries) {
-        const name = String(rawName).trim()
-        if (!/^[A-Za-z0-9_.-]{1,48}$/u.test(name)) { skipped += 1; continue }
-        if (servers.some((row) => row.name.toLowerCase() === name.toLowerCase())) { skipped += 1; continue }
-        const config = (typeof rawConfig === 'object' && rawConfig !== null ? rawConfig : {}) as Record<string, unknown>
-        const command = typeof config.command === 'string' ? config.command.trim() : ''
-        const url = typeof config.url === 'string' ? config.url.trim() : ''
-        const declaredType = typeof config.type === 'string' ? config.type.toLowerCase() : ''
-        const preferHttp = declaredType === 'http' || declaredType === 'streamable-http' || declaredType === 'sse'
-        const input: McpCreateInput = { name, ...(config.disabled === true ? { enabled: false } : {}) }
-        const rawAllowed = config.allowedTools ?? config.allowed_tools
-        if (Array.isArray(rawAllowed)) {
-          const allowed = rawAllowed.map(String).map((item) => item.trim()).filter(Boolean)
-          if (allowed.length > 0) input.allowedTools = allowed
-        }
-        if (preferHttp && url.length > 0) {
-          input.transport = 'http'
-          input.url = url
-          if (typeof config.headers === 'object' && config.headers !== null && !Array.isArray(config.headers)) {
-            input.headers = Object.fromEntries(
-              Object.entries(config.headers as Record<string, unknown>)
-                .filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
-            )
-          }
-          if (typeof config.env === 'object' && config.env !== null && !Array.isArray(config.env)) {
-            input.env = Object.fromEntries(
-              Object.entries(config.env as Record<string, unknown>)
-                .filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
-            )
-          }
-        } else if (command.length > 0) {
-          input.transport = 'stdio'
-          input.command = command
-          if (Array.isArray(config.args)) input.args = config.args.map(String)
-          if (typeof config.env === 'object' && config.env !== null && !Array.isArray(config.env)) {
-            input.env = Object.fromEntries(
-              Object.entries(config.env as Record<string, unknown>)
-                .filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
-            )
-          }
-        } else if (url.length > 0) {
-          input.transport = 'http'
-          input.url = url
-          if (typeof config.headers === 'object' && config.headers !== null && !Array.isArray(config.headers)) {
-            input.headers = Object.fromEntries(
-              Object.entries(config.headers as Record<string, unknown>)
-                .filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
-            )
-          }
-          if (typeof config.env === 'object' && config.env !== null && !Array.isArray(config.env)) {
-            input.env = Object.fromEntries(
-              Object.entries(config.env as Record<string, unknown>)
-                .filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
-            )
-          }
-        } else {
-          skipped += 1
-          continue
-        }
-        try {
-          await host.createMcp(input)
-          created.push(name)
-        } catch {
-          skipped += 1
-        }
-      }
-    } finally {
-      await Promise.all([loadServers(), loadSkills()])
-    }
-    if (created.length === 0) {
-      setError(entries.length > 0 ? t('importNone') : t('invalidJson'))
-      return
-    }
-    setModal(null)
-    flash(setNotice, skipped > 0 ? formatText(t('importedSkipped'), { count: String(created.length), skipped: String(skipped) }) : formatText(t('imported'), { count: String(created.length) }))
-  }
-
-  const probeTools = async (row: McpServerView): Promise<void> => {
-    setProbe({ loading: true })
-    try {
-      const result = await host.refreshMcp(row.id)
-      setProbe({ loading: false, tools: result.tools.map((tool) => tool.name) })
-    } catch (cause) {
-      setProbe({ loading: false, error: `${t('probeFailed')} ${messageOf(cause)}` })
-    }
-  }
-
-  const openSkill = async (skill: SkillDirectoryEntry): Promise<void> => {
-    setDetail({ type: 'skill', name: skill.name, description: skill.description, path: skill.path, loading: true })
-    try {
-      const result = await host.readSkill(skill.path)
-      setDetail({ type: 'skill', name: skill.name, description: skill.description, path: skill.path, file: result.path, content: result.content })
-    } catch (cause) {
-      setDetail({ type: 'skill', name: skill.name, description: skill.description, path: skill.path, content: '', loading: false })
-      setSkillNotice(messageOf(cause))
-    }
-  }
-
-  const importSkills = async (mode: 'directory' | 'zip'): Promise<void> => {
-    await run(async () => {
-      const result = await host.importSkills(mode)
-      if (result === null) {
-        setSkillNotice(t('directoryUnavailable'))
-        return
-      }
-      if (result.imported.length > 0) {
-        const names = result.imported.join(', ')
-        setSkillNotice(
-          formatText(t('skillImported'), { names })
-          + (result.skipped.length > 0 ? `  ${formatText(t('skillSkipped'), { count: String(result.skipped.length) })}` : ''),
-        )
-      } else if (result.skipped.length > 0) {
-        setSkillNotice(formatText(t('skillSkipped'), { count: String(result.skipped.length) }))
-      }
-    })
-  }
-
-  const openSkillsDirectory = async (): Promise<void> => {
-    try {
-      await host.openSkillsDirectory()
-    } catch (cause) {
-      setSkillNotice(messageOf(cause))
-    }
-  }
-
-  const confirmRemove = async (): Promise<void> => {
-    const target = confirming
-    setConfirming(null)
-    if (target === null) return
-    await run(async () => {
-      if (target.type === 'mcp') {
-        await host.removeMcp(target.id ?? '')
-        flash(setNotice, t('applied'))
-      } else {
-        await host.deleteSkill(target.path ?? '')
-        flash(setSkillNotice, t('applied'))
-      }
-    })
-  }
-
-  const serverCards = visibleServers.length === 0
-    ? [
-        <div key="mcp-empty" className="wx-mcp-empty">
-          {servers.length === 0 ? t('mcpEmpty') : t('noMatchMcp')}
-        </div>,
-      ]
-    : visibleServers.map((row) => {
-        const meta = statusMeta(row)
-        return (
-          <article
-            key={row.id}
-            className="wx-mcp-card"
-            data-clickable="true"
-            role="button"
-            tabIndex={0}
-            onClick={() => {
-              setProbe(null)
-              setDetail({ type: 'mcp', id: row.id, name: row.name, config: row })
-            }}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault()
-                setProbe(null)
-                setDetail({ type: 'mcp', id: row.id, name: row.name, config: row })
-              }
-            }}
-          >
-            <div className="wx-mcp-card-head">
-              <Avatar name={row.name} />
-              <div className="wx-mcp-card-body">
-                <h3 className="wx-mcp-card-title" title={row.name}>{row.name}</h3>
-                <p className="wx-mcp-card-desc" title={row.transport === 'stdio' ? `${row.command} ${row.args.join(' ')}`.trim() : row.url}>
-                  {row.transport === 'stdio' ? `${row.command} ${row.args.join(' ')}`.trim() : row.url}
-                </p>
-              </div>
-            </div>
-            <div className="wx-mcp-card-foot">
-              <span className="wx-mcp-status" style={{ color: meta.color }}>
-                <span className="wx-mcp-dot" style={{ background: meta.color }} />
-                {meta.label}
-              </span>
-              {row.builtin ? (
-                <span className="wx-mcp-badge">{t('inherited')}</span>
-              ) : (
-                <button
-                  type="button"
-                  className="wx-mcp-icon-btn"
-                  title={t('remove')}
-                  aria-label={t('remove')}
-                  disabled={busy}
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    setConfirming({ type: 'mcp', id: row.id, name: row.name })
-                  }}
-                >
-                  ×
-                </button>
-              )}
-            </div>
-          </article>
-        )
-      })
-
-  const skillCards = visibleSkills.length === 0
-    ? [
-        <div key="skill-empty" className="wx-mcp-empty">
-          {skills.length === 0 ? t('skillEmpty') : t('noMatchSkills')}
-        </div>,
-      ]
-    : visibleSkills.map((skill) => (
-        <article
-          key={skill.path}
-          className="wx-mcp-card"
-          data-clickable="true"
-          role="button"
-          tabIndex={0}
-          onClick={() => void openSkill(skill)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault()
-              void openSkill(skill)
-            }
-          }}
-        >
-          <div className="wx-mcp-card-head">
-            <Avatar name={skill.name} />
-            <div className="wx-mcp-card-body">
-              <h3 className="wx-mcp-card-title" title={skill.name}>{skill.name}</h3>
-              {skill.description.length > 0 && (
-                <p className="wx-mcp-card-desc" title={skill.description}>{skill.description}</p>
-              )}
-            </div>
-          </div>
-          <div className="wx-mcp-card-foot">
-            <span className="wx-mcp-badge">{skill.source === 'directory' ? 'SKILL.md' : '.md'}</span>
-            <button
-              type="button"
-              className="wx-mcp-icon-btn"
-              title={t('remove')}
-              aria-label={t('remove')}
-              disabled={busy}
-              onClick={(event) => {
-                event.stopPropagation()
-                setConfirming({ type: 'skill', name: skill.name, path: skill.path })
-              }}
-            >
-              ×
-            </button>
-          </div>
-        </article>
-      ))
+  const detailServer = detailId === null ? null : servers.find((row) => row.id === detailId) ?? null
 
   return (
     <div className="wx-mcp-page">
       <style>{CSS}</style>
-      <div className="wx-mcp-title-row">
-        <span className="wx-mcp-title-icon"><McpSkillsIcon size={18} /></span>
-        <h1 className="wx-mcp-title">{t('title')}</h1>
-      </div>
-      <div className="wx-mcp-tabs">
+
+      <header className="wx-mcp-head">
+        <div className="wx-mcp-head-text">
+          <h1 className="wx-mcp-title">{t('title')}</h1>
+          <p className="wx-mcp-intro">{t('intro')}</p>
+        </div>
+        <div className="wx-mcp-head-actions">
+          <Button onClick={() => void reload()} disabled={loading.mcp || loading.skills}>{t('refresh')}</Button>
+          <Button onClick={() => setJsonOpen(true)}>{t('jsonTab')}</Button>
+          <Button primary onClick={() => setForm({ mode: 'create' })}>{t('add')}</Button>
+        </div>
+      </header>
+
+      <div className="wx-mcp-tabs" role="tablist" aria-label={t('title')}>
         <button
           type="button"
+          role="tab"
+          aria-selected={view === 'market'}
+          className="wx-mcp-tab"
+          data-active={view === 'market'}
+          onClick={() => {
+            setView('market')
+            setNotice('')
+            setError('')
+          }}
+        >
+          {t('marketTitle')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={view === 'mcp'}
           className="wx-mcp-tab"
           data-active={view === 'mcp'}
-          onClick={() => setView('mcp')}
+          onClick={() => {
+            setView('mcp')
+            setNotice('')
+            setError('')
+          }}
         >
           {t('mcpTitle')}
           <span className="wx-mcp-count">{servers.length}</span>
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={view === 'skills'}
           className="wx-mcp-tab"
           data-active={view === 'skills'}
-          onClick={() => setView('skills')}
+          onClick={() => {
+            setView('skills')
+            setNotice('')
+            setError('')
+          }}
         >
           {t('skillTitle')}
           <span className="wx-mcp-count">{skills.length}</span>
         </button>
       </div>
 
-      {view === 'mcp' ? (
-        <section className="wx-mcp-section">
-          <div className="wx-mcp-section-head">
-            <input
-              className="wx-mcp-search"
-              placeholder={t('searchMcp')}
-              value={mcpQuery}
-              onChange={(event) => setMcpQuery(event.target.value)}
-            />
-            <div className="wx-mcp-toolbar">
-              <AddButton label={t('add')} onClick={() => openAdd('form')} />
-              <button type="button" className="wx-button" onClick={() => openAdd('json')}>
-                {t('jsonTab')}
-              </button>
-            </div>
-          </div>
-          {notice.length > 0 && <p className="wx-mcp-notice">{notice}</p>}
-          {error.length > 0 && <p className="wx-mcp-error">{error}</p>}
-          <div className="wx-mcp-grid">{serverCards}</div>
-        </section>
+      {notice.length > 0 && <Banner kind="ok">{notice}</Banner>}
+      {error.length > 0 && <Banner kind="error">{error}</Banner>}
+
+{view === 'market' ? (
+        <div className="wx-mcp-body">
+          <MarketPanel
+            t={t}
+            host={host}
+            onOpenMcpConfig={(entry: MarketMcpEntry) => {
+              setForm({
+                mode: 'create',
+                preset: marketEntryToServer(entry),
+              })
+            }}
+            onChanged={() => void reload()}
+          />
+        </div>
       ) : (
-        <section className="wx-mcp-section">
-          <div className="wx-mcp-section-head">
-            <p className="wx-mcp-hint">{t('skillsHint')}</p>
+        <div className="wx-mcp-body">
+          {view === 'mcp' ? (
+            <div className="wx-mcp-toolbar">
+              <input
+                className="wx-mcp-search"
+                placeholder={t('searchMcp')}
+                value={mcpQuery}
+                onChange={(event) => setMcpQuery(event.target.value)}
+              />
+            </div>
+          ) : (
             <div className="wx-mcp-toolbar">
               <input
                 className="wx-mcp-search"
@@ -665,206 +1402,174 @@ export function McpSkillsSection(props: McpSkillsSectionProps): React.ReactNode 
                 value={skillQuery}
                 onChange={(event) => setSkillQuery(event.target.value)}
               />
-              <button type="button" className="wx-button" disabled={busy} onClick={() => void importSkills('directory')}>
-                {t('importSkills')}
-              </button>
-              <button type="button" className="wx-button" disabled={busy} onClick={() => void importSkills('zip')}>
-                {t('importZip')}
-              </button>
-              <button type="button" className="wx-button" onClick={() => void openSkillsDirectory()}>
-                {t('openSkills')}
-              </button>
+              <span className="wx-mcp-toolbar-end">
+                <Button disabled={loading.skills} onClick={() => void importSkills('directory')}>
+                  {t('importSkills')}
+                </Button>
+                <Button disabled={loading.skills} onClick={() => void importSkills('zip')}>
+                  {t('importZip')}
+                </Button>
+                <Button onClick={() => void openSkillsDirectory()}>{t('openSkills')}</Button>
+              </span>
             </div>
-          </div>
-          {skillNotice.length > 0 && <p className="wx-mcp-notice">{skillNotice}</p>}
-          {error.length > 0 && <p className="wx-mcp-error">{error}</p>}
-          <div className="wx-mcp-grid">{skillCards}</div>
-        </section>
-      )}
-
-      {modal === 'add' && (
-        <div className="wx-mcp-mask" onMouseDown={(event) => { if (event.target === event.currentTarget) setModal(null) }}>
-          <div className="wx-mcp-modal" role="dialog" aria-modal="true" aria-label={t('add')}>
-            <div className="wx-mcp-modal-head">
-              <div>
-                <h2 className="wx-mcp-modal-title">{t('add')}</h2>
-                <p className="wx-mcp-modal-sub">{t('intro')}</p>
-              </div>
-              <button type="button" className="wx-mcp-icon-btn" aria-label={t('cancel')} onClick={() => setModal(null)}>×</button>
-            </div>
-            <div className="wx-mcp-tabs" style={{ marginTop: 14 }}>
-              <button
-                type="button"
-                className="wx-mcp-tab"
-                data-active={tab === 'form'}
-                onClick={() => { setTab('form'); setError('') }}
-              >
-                {t('formTab')}
-              </button>
-              <button
-                type="button"
-                className="wx-mcp-tab"
-                data-active={tab === 'json'}
-                onClick={() => { setTab('json'); setError('') }}
-              >
-                {t('jsonTab')}
-              </button>
-            </div>
-            {tab === 'form' ? (
-              <div className="wx-mcp-form">
-                <input
-                  className="wx-mcp-field"
-                  placeholder={t('name')}
-                  value={form.name}
-                  onChange={(event) => setForm((current) => ({ ...current, name: event.target.value }))}
-                />
-                <select
-                  className="wx-mcp-field"
-                  value={form.transport}
-                  onChange={(event) => setForm((current) => ({ ...current, transport: event.target.value as 'stdio' | 'http' }))}
-                >
-                  <option value="stdio">stdio</option>
-                  <option value="http">streamable-http</option>
-                </select>
-                <input
-                  className="wx-mcp-field"
-                  placeholder={form.transport === 'stdio' ? t('command') : t('url')}
-                  value={form.transport === 'stdio' ? form.command : form.url}
-                  onChange={(event) => setForm((current) => (
-                    current.transport === 'stdio'
-                      ? { ...current, command: event.target.value }
-                      : { ...current, url: event.target.value }
-                  ))}
-                />
-                {form.transport === 'stdio' && (
-                  <input
-                    className="wx-mcp-field"
-                    placeholder={t('args')}
-                    value={form.args}
-                    onChange={(event) => setForm((current) => ({ ...current, args: event.target.value }))}
+          )}
+          <div className="wx-mcp-scroll">
+            <div className="wx-mcp-grid">
+              {view === 'mcp' ? (
+                loading.mcp && servers.length === 0 ? (
+                  <>
+                    <div className="wx-mcp-skeleton" />
+                    <div className="wx-mcp-skeleton" />
+                    <div className="wx-mcp-skeleton" />
+                  </>
+                ) : visibleServers.length === 0 ? (
+                  servers.length === 0 ? (
+                    <EmptyState
+                      icon={<PlugIcon />}
+                      title={t('mcpEmpty')}
+                      hint={t('mcpHint')}
+                      actions={<Button primary onClick={() => setForm({ mode: 'create' })}>{t('add')}</Button>}
+                    />
+                  ) : (
+                    <EmptyState icon={<PlugIcon size={18} />} title={t('noMatchMcp')} hint="" />
+                  )
+                ) : (
+                  visibleServers.map((server) => (
+                    <ServerCard
+                      key={server.id}
+                      t={t}
+                      server={server}
+                      busy={busyIds[server.id]}
+                      onOpen={() => setDetailId(server.id)}
+                      onTest={() => void testServer(server)}
+                      onRefresh={() => void refreshServer(server)}
+                      onEdit={() => setForm({ mode: 'edit', server })}
+                      onRemove={() => setConfirm({ kind: 'mcp', server })}
+                    />
+                  ))
+                )
+              ) : loading.skills && skills.length === 0 ? (
+                <>
+                  <div className="wx-mcp-skeleton" />
+                  <div className="wx-mcp-skeleton" />
+                  <div className="wx-mcp-skeleton" />
+                </>
+              ) : visibleSkills.length === 0 ? (
+                skills.length === 0 ? (
+                  <EmptyState
+                    icon={<SkillIcon />}
+                    title={t('skillEmpty')}
+                    hint={t('skillsHint')}
+                    actions={
+                      <>
+                        <Button primary onClick={() => void importSkills('directory')}>{t('importSkills')}</Button>
+                        <Button onClick={() => void importSkills('zip')}>{t('importZip')}</Button>
+                      </>
+                    }
                   />
-                )}
-                <input
-                  className="wx-mcp-field"
-                  placeholder={t('allowedTools')}
-                  value={form.allowedTools}
-                  onChange={(event) => setForm((current) => ({ ...current, allowedTools: event.target.value }))}
-                />
-              </div>
-            ) : (
-              <div className="wx-mcp-form" style={{ gridTemplateColumns: '1fr' }}>
-                <textarea
-                  className="wx-mcp-field wx-mcp-textarea full"
-                  placeholder={t('jsonPlaceholder')}
-                  value={jsonText}
-                  onChange={(event) => setJsonText(event.target.value)}
-                />
-              </div>
-            )}
-            {error.length > 0 && <p className="wx-mcp-error">{error}</p>}
-            <div className="wx-mcp-modal-actions">
-              <button type="button" className="wx-button" onClick={() => setModal(null)}>{t('cancel')}</button>
+                ) : (
+                  <EmptyState icon={<SkillIcon size={18} />} title={t('noMatchSkills')} hint="" />
+                )
+              ) : (
+                visibleSkills.map((skill) => (
+                  <SkillCard
+                    key={skill.path}
+                    t={t}
+                    skill={skill}
+                    onOpen={() => void openSkill(skill)}
+                    onRemove={() => setConfirm({ kind: 'skill', skill })}
+                  />
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {detailServer !== null && (
+        <McpDetailModal
+          t={t}
+          server={detailServer}
+          detail={detail}
+          action={busyIds[detailServer.id]}
+          onTest={() => void testServer(detailServer)}
+          onRefresh={() => void refreshServer(detailServer)}
+          onEdit={() => setForm({ mode: 'edit', server: detailServer })}
+          onToggleEnabled={(next) => void toggleEnabled(detailServer, next)}
+          onClose={() => setDetailId(null)}
+        />
+      )}
+
+      {skillDetail !== null && (
+        <Modal
+          open
+          title={skillDetail.name}
+          closeLabel={t('close')}
+          onClose={() => setSkillDetail(null)}
+          footer={
+            <>
+              <Button onClick={() => void openSkillsDirectory()}>{t('openSkills')}</Button>
+              <Button primary onClick={() => setSkillDetail(null)}>{t('close')}</Button>
+            </>
+          }
+        >
+          <p className="wx-mcp-path">{skillDetail.file ?? skillDetail.path}</p>
+          {skillDetail.description.length > 0 && <p className="wx-mcp-hint">{skillDetail.description}</p>}
+          {skillDetail.loading === true && <p className="wx-mcp-hint">{t('loading')}</p>}
+          {skillDetail.error !== undefined && skillDetail.error.length > 0 && (
+            <Banner kind="error">{skillDetail.error}</Banner>
+          )}
+          {skillDetail.content !== undefined && (
+            <pre className="wx-mcp-skill-content">{skillDetail.content}</pre>
+          )}
+        </Modal>
+      )}
+
+      {confirm !== null && (
+        <Modal
+          open
+          title={t('deleteTitle')}
+          closeLabel={t('cancel')}
+          onClose={() => setConfirm(null)}
+          footer={
+            <>
+              <Button onClick={() => setConfirm(null)} disabled={deleting}>{t('cancel')}</Button>
               <button
                 type="button"
-                className="wx-button wx-button-primary"
-                disabled={busy}
-                onClick={() => void (tab === 'form' ? addServer() : importJson())}
+                className="wx-button wx-mcp-danger"
+                disabled={deleting}
+                onClick={() => void confirmRemove()}
               >
-                {tab === 'form' ? t('addServer') : t('importJson')}
+                {deleting ? t('deleting') : t('confirmDelete')}
               </button>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        >
+          <p style={hintStyle}>
+            {confirm.kind === 'mcp'
+              ? formatText(t('deleteMcpConfirm'), { name: confirm.server.name })
+              : formatText(t('deleteSkillConfirm'), { name: confirm.skill.name })}
+          </p>
+        </Modal>
       )}
 
-      {detail !== null && (
-        <div className="wx-mcp-mask" onMouseDown={(event) => { if (event.target === event.currentTarget) setDetail(null) }}>
-          <div className="wx-mcp-modal" role="dialog" aria-modal="true" aria-label={detail.name}>
-            <div className="wx-mcp-modal-head">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
-                <Avatar name={detail.name} size={40} />
-                <div style={{ minWidth: 0 }}>
-                  <h2 className="wx-mcp-modal-title">{detail.name}</h2>
-                  {detail.type === 'skill' && detail.description.length > 0 && (
-                    <p className="wx-mcp-modal-sub">{detail.description}</p>
-                  )}
-                </div>
-              </div>
-              <button type="button" className="wx-mcp-icon-btn" aria-label={t('cancel')} onClick={() => setDetail(null)}>×</button>
-            </div>
-            {detail.type === 'mcp' ? (
-              <>
-                <p className="wx-mcp-detail-path">
-                  {t('mcpConfig')} ·{' '}
-                  <span style={{ color: statusMeta(detail.config).color }}>{statusMeta(detail.config).label}</span>
-                </p>
-                <div className="wx-mcp-detail-actions">
-                  <button
-                    type="button"
-                    className="wx-button"
-                    disabled={busy || probe?.loading === true}
-                    onClick={() => void probeTools(detail.config)}
-                  >
-                    {probe?.loading === true ? t('probing') : t('probeTools')}
-                  </button>
-                </div>
-                {probe !== null && !probe.loading && probe.error !== undefined && (
-                  <p className="wx-mcp-error">{probe.error}</p>
-                )}
-                {probe !== null && !probe.loading && probe.tools !== undefined && (
-                  probe.tools.length === 0
-                    ? <p className="wx-mcp-hint">{t('toolsEmpty')}</p>
-                    : (
-                      <ul className="wx-mcp-tool-list">
-                        {probe.tools.map((tool, index) => <li key={`${tool}-${index}`}>{tool}</li>)}
-                      </ul>
-                    )
-                )}
-                <pre className="wx-mcp-detail-content">{JSON.stringify(detail.config, null, 2)}</pre>
-              </>
-            ) : (
-              <>
-                <p className="wx-mcp-detail-path">{detail.file ?? detail.path}</p>
-                {detail.loading === true && <p className="wx-mcp-hint">{t('loading')}</p>}
-                {detail.content !== undefined && <pre className="wx-mcp-detail-content">{detail.content}</pre>}
-                <div className="wx-mcp-modal-actions">
-                  <button type="button" className="wx-button" onClick={() => void openSkillsDirectory()}>
-                    {t('openSkills')}
-                  </button>
-                  <button type="button" className="wx-button" onClick={() => setDetail(null)}>{t('close')}</button>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
+      {form !== null && (
+        <McpFormModal
+          t={t}
+          mode={form.mode}
+          server={form.mode === 'edit' ? form.server : form.preset}
+          onClose={() => setForm(null)}
+          onSubmit={submitForm}
+        />
       )}
 
-      {confirming !== null && (
-        <div className="wx-mcp-mask" onMouseDown={(event) => { if (event.target === event.currentTarget) setConfirming(null) }}>
-          <div className="wx-mcp-modal" role="dialog" aria-modal="true" style={{ maxWidth: 460 }}>
-            <h2 className="wx-mcp-modal-title">{t('deleteTitle')}</h2>
-            <p className="wx-mcp-hint">
-              {confirming.type === 'mcp'
-                ? formatText(t('deleteMcpConfirm'), { name: confirming.name })
-                : formatText(t('deleteSkillConfirm'), { name: confirming.name })}
-            </p>
-            <div className="wx-mcp-modal-actions">
-              <button type="button" className="wx-button" onClick={() => setConfirming(null)}>{t('cancel')}</button>
-              <button type="button" className="wx-button wx-button-danger" disabled={busy} onClick={() => void confirmRemove()}>
-                {busy ? t('deleting') : t('confirmDelete')}
-              </button>
-            </div>
-          </div>
-        </div>
+      {jsonOpen && (
+        <JsonImportModal
+          t={t}
+          onClose={() => setJsonOpen(false)}
+          onSubmit={importJson}
+        />
       )}
     </div>
   )
-}
-
-function messageOf(error: unknown): string {
-  if (error instanceof Error) {
-    if (error.message === 'backend-unavailable') return zh['unavailable']
-    return error.message
-  }
-  return String(error)
 }

@@ -19,14 +19,34 @@ import type { Context } from '@deepseek-ai/cordis'
 import { AgentBridgeView, HeaderUtilities, ModeChip } from './chrome-components'
 import type { AgentPresetApi } from './chrome-components'
 import type { ConversationLayoutService } from './header-types'
+import { setLocaleBridge, setOpenSessionBridge, setRpcBridge } from './rpc-bridge'
+import { AppearanceSection } from './appearance-section'
+import { SystemSection } from './system-section'
 
 /** cordis 服务依赖（服务名，不是包名）。 */
-export const inject = ['slots', 'layout', 'connection', 'locale'] as const
+export const inject = ['slots', 'layout', 'connection', 'locale', 'sessions'] as const
 
 export function apply(ctx: Context): void {
   const layout = ctx.get('layout') as ConversationLayoutService | undefined
   const connection = ctx.get('connection') as { api?: AgentPresetApi } | undefined
   const t = ctx.locale.bind('settings.agentPreset')
+
+  // P3-2 / P3-3 / P3-6 / P3-14：把 RPC 出口交给命令面板等「不在 slot 树里」
+  // 的组件。渲染进程不能直接 fetch 后端（不同端口 + 无 CORS）。
+  const rpc = (connection as { rpc?: { call: (channel: string, endpoint: string, payload: unknown) => Promise<unknown> } } | undefined)?.rpc
+  if (rpc !== undefined) {
+    setRpcBridge((endpoint, payload) => rpc.call('/api', endpoint, payload))
+  }
+  const sessions = ctx.get('sessions') as { open?: (id: string) => void } | undefined
+  if (sessions?.open !== undefined) setOpenSessionBridge((id) => sessions.open?.(id))
+  // P5-6：语言运行时切换（框架的 locale 服务支持，不必整页刷新）。
+  const locale = ctx.locale as unknown as { setLocale?: (id: string) => void } | undefined
+  if (locale?.setLocale !== undefined) {
+    setLocaleBridge((id) => {
+      locale.setLocale?.(id)
+      document.documentElement.lang = id
+    })
+  }
 
   // blank 态的 40px 头部行由 CSS 兜底（见 wexora-tune.css），里面要放一组
   // 「布局控制」corner。SidebarNav 的 DOM 注入通过这个全局句柄拿到
@@ -66,6 +86,32 @@ export function apply(ctx: Context): void {
         label: () => 'Agent Bridge',
       },
       AgentBridgeView as never,
+    ),
+  )
+
+  // P3-13：设置面板「外观」分区（明 / 暗 / 跟随系统 + 密度 / 字号 / 语言）。
+  ctx.slots.inject('settings.section', () =>
+    ctx.slots.register(
+      {
+        name: 'settings.section',
+        id: 'appearance',
+        order: 5,
+        label: () => '外观',
+      },
+      AppearanceSection as never,
+    ),
+  )
+
+  // P3-8 / P3-10：设置面板「系统」分区（通知 + 开机自启）。
+  ctx.slots.inject('settings.section', () =>
+    ctx.slots.register(
+      {
+        name: 'settings.section',
+        id: 'system',
+        order: 6,
+        label: () => '系统',
+      },
+      SystemSection as never,
     ),
   )
 }

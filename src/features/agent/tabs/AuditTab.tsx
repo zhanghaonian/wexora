@@ -17,6 +17,7 @@ import {
   messageOf,
   type Translate,
 } from './shared'
+import { formatDateTime } from './format'
 
 export interface AuditTabProps {
   host: AgentHost
@@ -36,7 +37,7 @@ const FILTERS = [
 
 function formatTime(timestamp: number): string {
   try {
-    return new Date(timestamp).toLocaleString()
+    return formatDateTime(timestamp)
   } catch {
     return ''
   }

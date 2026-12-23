@@ -33,7 +33,9 @@ param(
     # 跳过全部构建（server / web / shell 都不编译），只用现成产物
     [switch]$SkipBuild,
     # 只解包（electron-builder --dir），不构建 NSIS 安装包
-    [switch]$Dir
+    [switch]$Dir,
+    # 构建后推送到 GitHub Releases（需要 GH_TOKEN / GITHUB_TOKEN）
+    [switch]$Publish
 )
 
 $ErrorActionPreference = "Stop"
@@ -139,9 +141,43 @@ if (-not $SkipShell) {
     Write-Host "    server\dist\index.js  ($(Format-Size (Get-Item $serverEntry).Length))" -ForegroundColor DarkGray
 }
 
+# ---------------------------------------------------------------- 2b. 后端依赖与启动器
+# 这两步以前只在 npm run pack / dist 里做，build.bat -> build-exe.ps1 完全跳过。
+# 结果：extraResources 里声明的 server/node_modules 不存在，afterPack 又硬性要求
+# 启动器存在，干净机器上必然打出「双击后后端 ERR_MODULE_NOT_FOUND」的坏包。
+$launcher = Join-Path $root "shell\launcher\wexora-launcher.exe"
+$serverModules = Join-Path $root "server\node_modules\@deepseek-ai\cordis\package.json"
+Write-Host "`n==> 准备后端依赖与沙箱兼容启动器" -ForegroundColor Cyan
+if ($SkipBuild -and (Test-Path $serverModules) -and (Test-Path $launcher)) {
+    Write-Host "    -SkipBuild：沿用现有 server\node_modules 与启动器" -ForegroundColor DarkGray
+}
+else {
+    Invoke-Native { & npm run collect:server } -FailMessage "收集后端依赖失败（npm run collect:server）"
+    Invoke-Native { & npm run build:launcher } -FailMessage "编译启动器失败（npm run build:launcher，检查 rustc 是否在 PATH）"
+}
+foreach ($required in @($serverModules, $launcher)) {
+    if (-not (Test-Path $required)) {
+        throw "打包前置产物缺失：$required"
+    }
+    Write-Host "    $required  ($(Format-Size (Get-Item $required).Length))" -ForegroundColor DarkGray
+}
+
 # ---------------------------------------------------------------- 3. 图标
+$ico = Join-Path $root "shell\assets\app.ico"
 Write-Host "`n==> 生成 Windows 图标（shell\assets\app.ico）" -ForegroundColor Cyan
-Invoke-Native { & node (Join-Path $root "scripts\make-icon.mjs") } -FailMessage "图标生成失败（缺 Pillow 或 png2icons）"
+try {
+    Invoke-Native { & node (Join-Path $root "scripts\make-icon.mjs") } -FailMessage "图标生成失败（缺 Pillow 或 png2icons）"
+}
+catch {
+    # 图标是构建期便利性步骤，不是打包硬前提。仓库里已有可用 app.ico 时，
+    # 没有 Python/Pillow 的机器也应能完成打包，而不是卡死在这里。
+    if ((Test-Path $ico) -and (Get-Item $ico).Length -gt 0) {
+        Write-Host "    警告：图标重生成失败，沿用现有 app.ico：$($_.Exception.Message)" -ForegroundColor Yellow
+    }
+    else {
+        throw
+    }
+}
 
 # ---------------------------------------------------------------- 4. 产物校验
 Write-Host "`n==> 校验打包输入" -ForegroundColor Cyan
@@ -149,7 +185,6 @@ $webIndex = Join-Path $root "web\index.html"
 if (-not (Test-Path $webIndex)) {
     throw "前端产物缺失：$webIndex。先运行 npm run build:web，或去掉 -SkipWeb。"
 }
-$ico = Join-Path $root "shell\assets\app.ico"
 if (-not (Test-Path $ico) -or (Get-Item $ico).Length -le 0) {
     throw "图标缺失或为空：$ico"
 }
@@ -264,18 +299,52 @@ else {
 # 生成（或复用）自签名证书，并导出 CSC_LINK / CSC_KEY_PASSWORD，让 electron-builder
 # 顺带签上 NSIS 安装包。没有受信任 CA 证书时，自签名只能去掉「未知发布者」；
 # SmartScreen 的「无法识别的应用」仍会提示（见 README）。
-$certPath = & (Join-Path $PSScriptRoot "ensure-signing-cert.ps1")
-if ($certPath) {
+try {
+    $certPath = & (Join-Path $PSScriptRoot "ensure-signing-cert.ps1") 2>&1 |
+        ForEach-Object { $_.ToString() } | Select-Object -Last 1
+    if (-not $certPath -or -not (Test-Path $certPath)) {
+        throw "证书路径无效：$certPath"
+    }
     $env:CSC_LINK = $certPath
     if (-not $env:CSC_KEY_PASSWORD) {
         if ($env:WEXORA_SIGN_PASSWORD) { $env:CSC_KEY_PASSWORD = $env:WEXORA_SIGN_PASSWORD } else { $env:CSC_KEY_PASSWORD = "wexora" }
     }
     Write-Host "    代码签名证书：$certPath" -ForegroundColor DarkGray
 }
+catch {
+    $env:CSC_LINK = $null
+    Write-Host "    警告：无法准备代码签名证书，本次不打签名：$($_.Exception.Message)" -ForegroundColor Yellow
+    if ($env:WEXORA_REQUIRE_SIGNED -eq "1") {
+        throw "WEXORA_REQUIRE_SIGNED=1 要求签名，但证书不可用：$($_.Exception.Message)"
+    }
+}
+
+# ---------------------------------------------------------------- 4c. 清理旧产物
+# afterSign 会扫描 dist 下所有 exe；上次构建遗留的安装包 / 测试包没签名时会误报。
+# 同时避免 dist 里同时存在多个版本，用户双击到旧安装包。
+Write-Host "`n==> 清理上次构建的 exe 产物" -ForegroundColor Cyan
+$stale = @(Get-ChildItem (Join-Path $root "dist") -File -ErrorAction SilentlyContinue |
+    Where-Object {
+        $_.Name -like "Wexora Setup *.exe" -or
+        $_.Name -like "Wexora *.exe" -or
+        $_.Name -eq "test-portable.exe" -or
+        $_.Name -like "*.blockmap"
+    })
+foreach ($file in $stale) {
+    Write-Host "    删除 $($file.Name)" -ForegroundColor DarkGray
+    Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+}
 
 # ---------------------------------------------------------------- 5. electron-builder
 $builderArgs = @("electron-builder", "--win")
 if ($Dir) { $builderArgs += "--dir" }
+if ($Publish) {
+    if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN) -and [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
+        throw "GH_TOKEN / GITHUB_TOKEN 未设置；请在 GitHub → Settings → Developer settings → Personal access tokens 创建带 repo 权限的 token 后重试。"
+    }
+    $builderArgs += "--publish"
+    $builderArgs += "always"
+}
 Write-Host "`n==> npx $($builderArgs -join ' ')" -ForegroundColor Cyan
 Invoke-Native { & npx @builderArgs } -FailMessage "electron-builder 失败。常见原因：下载 Electron 二进制失败（网络）；dist\win-unpacked 被占用（先关闭正在运行的 Wexora）；缺 winCodeSign / WebView2。详见 README「常见问题」。"
 
@@ -299,6 +368,17 @@ foreach ($installer in $installers) {
 
 if (-not (Test-Path $exe) -and $installers.Count -eq 0) {
     throw "electron-builder 退出码为 0，但 dist\ 下找不到任何产物。请查看上方日志。"
+}
+
+# ---------------------------------------------------------------- 7. 发布包自检（P5-9）
+# 白名单 / 禁止项 / 密钥扫描 / 版本一致。失败即阻断，避免把带密钥的包发出去。
+Write-Host "`n==> 发布包自检" -ForegroundColor Cyan
+$verifyDist = Join-Path $root "scripts\verify-dist.mjs"
+if (Test-Path $verifyDist) {
+    Invoke-Native { & node $verifyDist --dir $unpacked } -FailMessage "发布包自检失败。请查看上方输出（白名单 / 禁止项 / 密钥扫描 / 版本一致）。"
+}
+else {
+    Write-Host "    跳过：找不到 scripts\verify-dist.mjs" -ForegroundColor Yellow
 }
 
 Write-Host "`n完成。" -ForegroundColor Green

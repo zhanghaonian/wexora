@@ -1,22 +1,24 @@
 /**
- * 插件沙箱 worker 入口（P0-07）。
+ * 插件沙箱子进程入口（P0-01）。
  *
- * 由 `PluginSandboxHost` 用 `worker_threads` 拉起。插件代码在独立 JS realm
- * 里执行，拿不到主线程的 `require` / `process` / 宿主服务；只能通过
- * `parentPort` 调用白名单内的宿主服务。
+ * 由 `PluginSandboxHost` 用 `child_process.fork` 拉起（`ELECTRON_RUN_AS_NODE=1`）。
+ * 插件代码在独立进程里执行，拿不到主进程的内存 / 服务 / 环境变量；只能通过
+ * IPC 调用白名单内的宿主服务。
  *
  * 能力面：
  *   - `ctx.tools.register` → 父进程注册一个转发工具；
  *   - `ctx.events.publish` → 父进程广播 host 事件；
- *   - `ctx.webServer.register` → 父进程注册 HTTP 路由，请求转发回 worker；
+ *   - `ctx.webServer.register` → 父进程注册 HTTP 路由，请求转发回子进程；
  *   - 其他服务（settings / llm / sessions / workspace / credentials / fs /
  *     loader）→ 通用 RPC 代理。
  *
  * 不支持的形态：`registerUpgrade` / `registerFallback`、流式响应、二进制
  * 请求体以外的复杂 Node stream。沙箱插件应使用简单 JSON / 文本路由。
  */
+import './preload.js'
 import { EventEmitter } from 'node:events'
-import { parentPort, workerData, type MessagePort } from 'node:worker_threads'
+import readline from 'node:readline'
+import { parentPort, workerData } from 'node:worker_threads'
 import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 
@@ -27,14 +29,69 @@ interface InitData {
   services: string[]
   dataDir: string
   pluginDir: string
+  workspaceDir?: string
 }
 
-const init = workerData as InitData
-const parent = parentPort
-if (parent === null) throw new Error('sandbox host requires parentPort')
-// 收窄后的类型要落到一个非空变量上：`post()` 是函数声明（会提升），
-// TS 不会把上面的 null 检查带进函数体，直接写 `port.postMessage` 会报 possibly null。
-const port: MessagePort = parent
+function readInit(): InitData {
+  // worker 模式（旧路径，保留兼容）：init 走 workerData。
+  if (parentPort !== null) return workerData as InitData
+  // 子进程模式：init 走环境变量（不经过命令行，避免被其它进程读到）。
+  const raw = process.env.WEXORA_PLUGIN_INIT
+  if (raw === undefined || raw.length === 0) {
+    throw new Error('sandbox host: missing WEXORA_PLUGIN_INIT')
+  }
+  return JSON.parse(raw) as InitData
+}
+
+const init = readInit()
+
+interface SandboxPort {
+  postMessage(message: unknown): void
+  on(event: 'message', listener: (message: Record<string, unknown>) => void): void
+}
+
+/**
+ * stdio JSON-lines 端口（OS 沙箱模式）。
+ *
+ * 父进程用 `wexora-sandbox.exe` 起子进程，子进程的 stdin/stdout 是管道；
+ * 每行一个 JSON 消息。这样不需要 Node 的 IPC 通道（`NODE_CHANNEL_FD`），
+ * 辅助进程只需要继承句柄。
+ */
+function stdioPort(): SandboxPort {
+  const listeners: Array<(message: Record<string, unknown>) => void> = []
+  const lines = readline.createInterface({ input: process.stdin, terminal: false })
+  lines.on('line', (line) => {
+    if (line.trim().length === 0) return
+    try {
+      const message = JSON.parse(line) as Record<string, unknown>
+      for (const listener of listeners) listener(message)
+    } catch {
+      /* 忽略坏行 */
+    }
+  })
+  return {
+    postMessage(message: unknown): void {
+      process.stdout.write(`${JSON.stringify(message)}\n`)
+    },
+    on(_event: 'message', listener: (message: Record<string, unknown>) => void): void {
+      listeners.push(listener)
+    },
+  }
+}
+
+const port: SandboxPort =
+  parentPort !== null
+    ? parentPort
+    : process.env.WEXORA_PLUGIN_STDIO === '1'
+      ? stdioPort()
+      : {
+          postMessage(message: unknown): void {
+            process.send?.(message)
+          },
+          on(event: 'message', listener: (message: Record<string, unknown>) => void): void {
+            process.on(event, listener)
+          },
+        }
 
 const ctx = new Context()
 // `events` / `logger` 是 cordis 内建服务，直接 provide 会与根 fiber 冲突；
@@ -203,7 +260,7 @@ function injectKeys(plugin: CordisPluginLike): string[] {
   return []
 }
 
-let fiber: { dispose?: () => Promise<void> } | undefined
+let fiber: { dispose?: () => Promise<void>; await?: () => Promise<unknown> } | undefined
 
 try {
   const mod = (await import(pathToFileURL(init.entry).href)) as Record<string, unknown>
@@ -216,9 +273,12 @@ try {
   const applyPlugin = scope.plugin as unknown as (
     plugin: CordisPluginLike,
     config: unknown,
-  ) => { dispose?: () => Promise<void> }
+  ) => { dispose?: () => Promise<void>; await?: () => Promise<unknown> }
   const applied = applyPlugin(plugin, init.config)
   fiber = applied
+  // cordis 的 fiber 是异步启动的：`apply` 可能在 `plugin()` 返回后的微任务里
+  // 才跑。不等它，父进程会在工具/路由注册之前就收到 ready。
+  if (typeof applied.await === 'function') await applied.await()
   post({ type: 'ready' })
 } catch (error) {
   post({ type: 'error', message: error instanceof Error ? error.message : String(error) })

@@ -16,6 +16,12 @@ export interface SubagentTemplate {
   description: string
   prompt: string
   tools?: string[]
+  /** P1-8：最大工具循环轮次。 */
+  maxTurns?: number
+  /** P1-8：允许写入的目录。 */
+  writeScope?: string[]
+  /** P1-8：沙箱级别。 */
+  sandbox?: 'none' | 'workspace' | 'full'
   builtin: boolean
 }
 
@@ -94,6 +100,9 @@ export function createSubagentTemplate(input: {
   description?: string
   prompt: string
   tools?: string[]
+  maxTurns?: number
+  writeScope?: string[]
+  sandbox?: 'none' | 'workspace' | 'full'
 }): SubagentTemplate {
   const name = String(input.name ?? '').trim()
   if (name.length === 0) throw new Error('template name is required')
@@ -107,6 +116,9 @@ export function createSubagentTemplate(input: {
     description: String(input.description ?? '').trim(),
     prompt: String(input.prompt).trim(),
     ...(Array.isArray(input.tools) ? { tools: input.tools.filter((tool) => typeof tool === 'string') } : {}),
+    ...(typeof input.maxTurns === 'number' ? { maxTurns: input.maxTurns } : {}),
+    ...(Array.isArray(input.writeScope) ? { writeScope: input.writeScope.filter((item) => typeof item === 'string') } : {}),
+    ...(input.sandbox === undefined ? {} : { sandbox: input.sandbox }),
     builtin: false,
   }
   custom.push(template)

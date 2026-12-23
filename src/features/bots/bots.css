@@ -1,0 +1,2210 @@
+/**
+ * bot 域统一样式（单一来源）。
+ *
+ * 由 `styles.ts` 在域入口注入一次；各面板不再内嵌 `<style>`。
+ * 颜色 / 间距 / 圆角 / 阴影 / 字体全部走 `--wx-*` token，字号层级
+ * 11 / 12 / 13 / 14 / 16 / 20，间距 4 / 6 / 8 / 10 / 12 / 16 / 20 / 24，
+ * 圆角 6 / 8 / 10 / 12。class 名保持既有命名，避免与旧调用点脱节。
+ */
+
+/* ------------------------------------------------------------------
+ * 0. 域内基础：盒模型 / 字体 / 滚动条 / 焦点
+ * ------------------------------------------------------------------ */
+
+.wx-bots-page,
+.wx-bot-home,
+.wx-bot-panel,
+.wx-bot-item-view,
+.wx-bot-room,
+.wx-new-bot,
+.wx-bot-import,
+.wexora-bots-section {
+  box-sizing: border-box;
+  color: var(--wx-label-primary);
+  font-family: var(--wx-font-sans);
+}
+
+.wx-bots-page *,
+.wx-bot-home *,
+.wx-bot-panel *,
+.wx-bot-item-view *,
+.wx-bot-room *,
+.wx-new-bot *,
+.wx-bot-import *,
+.wexora-bots-section * {
+  box-sizing: border-box;
+}
+
+/* 细滚动条：列表 / 消息 / 代码块共用，暗色下自动加深。 */
+.wx-bots-page ::-webkit-scrollbar,
+.wx-bot-home ::-webkit-scrollbar,
+.wx-bot-panel ::-webkit-scrollbar,
+.wx-bot-item-view ::-webkit-scrollbar,
+.wx-bot-room ::-webkit-scrollbar,
+.wexora-bots-section ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.wx-bots-page ::-webkit-scrollbar-thumb,
+.wx-bot-home ::-webkit-scrollbar-thumb,
+.wx-bot-panel ::-webkit-scrollbar-thumb,
+.wx-bot-item-view ::-webkit-scrollbar-thumb,
+.wx-bot-room ::-webkit-scrollbar-thumb,
+.wexora-bots-section ::-webkit-scrollbar-thumb {
+  border-radius: var(--wx-radius-pill);
+  background: color-mix(in srgb, var(--wx-label-tertiary) 34%, transparent);
+}
+
+.wx-bots-page ::-webkit-scrollbar-thumb:hover,
+.wx-bot-home ::-webkit-scrollbar-thumb:hover,
+.wx-bot-panel ::-webkit-scrollbar-thumb:hover,
+.wx-bot-item-view ::-webkit-scrollbar-thumb:hover,
+.wx-bot-room ::-webkit-scrollbar-thumb:hover,
+.wexora-bots-section ::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--wx-label-tertiary) 52%, transparent);
+}
+
+/* 统一焦点环：键盘可见，鼠标点击不出现。 */
+.wx-bots-page :is(button, input, select, textarea, a, [tabindex]):focus-visible,
+.wx-bot-home :is(button, input, select, textarea, a, [tabindex]):focus-visible,
+.wx-bot-panel :is(button, input, select, textarea, a, [tabindex]):focus-visible,
+.wx-bot-item-view :is(button, input, select, textarea, a, [tabindex]):focus-visible,
+.wx-bot-room :is(button, input, select, textarea, a, [tabindex]):focus-visible,
+.wx-new-bot :is(button, input, select, textarea, a, [tabindex]):focus-visible,
+.wx-bot-import :is(button, input, select, textarea, a, [tabindex]):focus-visible,
+.wexora-bots-section :is(button, input, select, textarea, a, [tabindex]):focus-visible {
+  outline: 2px solid var(--wx-state-business-primary);
+  outline-offset: 1px;
+}
+
+/* ------------------------------------------------------------------
+ * 1. 共享原子：头像 / 状态点 / 角标 / 卡片 / 表单 / 空态
+ * ------------------------------------------------------------------ */
+
+/* 头像：首字母 / emoji / 图片统一由 IconTile 渲染，这里只补尺寸与状态。 */
+.wx-bots-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  overflow: hidden;
+  color: var(--wx-label-primary);
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* 状态点：running / idle / paused / first / error 五态，颜色与语义一致。 */
+.wx-bots-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--wx-radius-pill);
+  background: var(--wx-label-tertiary);
+  flex: none;
+}
+
+.wx-bots-dot[data-state='running'] {
+  background: var(--wx-success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--wx-success) 18%, transparent);
+}
+
+.wx-bots-dot[data-state='idle'] {
+  background: var(--wx-label-tertiary);
+}
+
+.wx-bots-dot[data-state='paused'] {
+  background: var(--wx-label-tertiary);
+  opacity: 0.45;
+}
+
+.wx-bots-dot[data-state='first'] {
+  background: var(--wx-warn);
+}
+
+.wx-bots-dot[data-state='error'] {
+  background: var(--wx-error);
+}
+
+/* Needs you 角标：与侧栏 / 列表共用，最小宽度保证两位数不挤。 */
+.wx-bots-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--wx-radius-pill);
+  background: var(--wx-error);
+  color: var(--wx-label-primary-foreground);
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+/* 面板卡片：页面 / 右栏 / 弹层共用同一套外壳。 */
+.wx-bots-card,
+.wx-bot-panel-card,
+.wx-bot-panel-row {
+  border: 1px solid var(--wx-border-l2);
+  border-radius: var(--wx-radius-card);
+  background: var(--wx-bg-layer-3);
+  min-width: 0;
+}
+
+.wx-bots-card-head,
+.wx-bot-panel-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--wx-space-3);
+  padding: var(--wx-space-5) var(--wx-space-6) 0;
+  flex-wrap: wrap;
+}
+
+.wx-bots-card-title,
+.wx-bot-panel-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--wx-label-primary);
+}
+
+.wx-bots-card-hint,
+.wx-bot-panel-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--wx-label-tertiary);
+}
+
+.wx-bots-card-body {
+  padding: var(--wx-space-5) var(--wx-space-6) var(--wx-space-6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--wx-space-5);
+}
+
+.wx-bots-card-foot {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-4);
+  flex-wrap: wrap;
+  padding: 0 var(--wx-space-6) var(--wx-space-6);
+}
+
+/* 表单：输入 / 选择 / 文本域统一 32px 高、8px 圆角、13px 字。 */
+.wx-bots-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--wx-space-1);
+  min-width: 0;
+}
+
+.wx-bots-field > span {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--wx-label-secondary);
+}
+
+.wx-bots-input,
+.wx-bots-select,
+.wx-bots-textarea,
+.wx-bot-panel-form input,
+.wx-bot-panel-form select,
+.wx-bot-panel-inline input,
+.wx-bot-item-view input,
+.wx-bot-item-view select,
+.wx-bot-item-view textarea,
+.wx-bot-room-input input,
+.wx-new-bot input,
+.wx-new-bot select,
+.wx-bot-import input {
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border-radius: var(--wx-radius-control);
+  border: 1px solid var(--wx-border-l2);
+  background: var(--wx-bg-layer-1);
+  color: var(--wx-label-primary);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  outline: none;
+  transition: border-color var(--wx-duration-fast) var(--wx-ease-in-out);
+}
+
+.wx-bots-input:focus,
+.wx-bots-select:focus,
+.wx-bots-textarea:focus,
+.wx-bot-panel-form input:focus,
+.wx-bot-panel-form select:focus,
+.wx-bot-panel-inline input:focus,
+.wx-bot-item-view input:focus,
+.wx-bot-item-view select:focus,
+.wx-bot-item-view textarea:focus,
+.wx-bot-room-input input:focus,
+.wx-new-bot input:focus,
+.wx-new-bot select:focus,
+.wx-bot-import input:focus {
+  border-color: var(--wx-state-business-primary);
+}
+
+.wx-bots-textarea {
+  resize: vertical;
+  min-height: 72px;
+}
+
+.wx-bots-code {
+  font-family: var(--wx-font-mono);
+  font-size: 12.5px;
+  line-height: 19px;
+}
+
+/* 分段控件（头像类型 / 标签切换）。 */
+.wx-bots-segmented,
+.wx-new-bot-segmented {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--wx-bg-layer-1);
+}
+
+.wx-bots-segmented button,
+.wx-new-bot-segmented button {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: 0 0;
+  color: var(--wx-label-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.wx-bots-segmented button[data-active='true'],
+.wx-new-bot-segmented button[data-active='true'] {
+  background: var(--wx-bg-layer-3);
+  color: var(--wx-label-primary);
+  box-shadow: var(--wx-shadow-lv1);
+}
+
+/* 色板：选中态用双层描边，暗色下仍清晰。 */
+.wx-bots-avatar-row {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-4);
+  flex-wrap: wrap;
+}
+
+.wx-bots-emoji-input {
+  width: 56px;
+  text-align: center;
+}
+
+.wx-bots-swatches,
+.wx-new-bot-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--wx-space-2);
+}
+
+.wx-bots-swatch,
+.wx-new-bot-swatch {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: var(--wx-radius-pill);
+  border: 1px solid var(--wx-border-l2);
+  cursor: pointer;
+}
+
+.wx-bots-swatch[data-active='true'],
+.wx-new-bot-swatch[data-active='true'] {
+  box-shadow: 0 0 0 2px var(--wx-bg-layer-3), 0 0 0 3px var(--wx-label-primary);
+}
+
+/* 开关行：整行可点，说明文字在下一行。 */
+.wx-bots-switch-row,
+.wx-bot-panel-switch {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-3);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--wx-label-primary);
+  cursor: pointer;
+}
+
+.wx-bots-inline-hint {
+  display: block;
+  font-style: normal;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--wx-label-tertiary);
+}
+
+/* 元信息：两列栅格，窄窗口收成一列。 */
+.wx-bots-meta {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--wx-space-3) var(--wx-space-6);
+}
+
+.wx-bots-meta > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.wx-bots-meta dt {
+  font-size: 11px;
+  line-height: 16px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--wx-label-tertiary);
+}
+
+.wx-bots-meta dd {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 19px;
+  color: var(--wx-label-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wx-bots-meta code,
+.wx-bots-list-plain code {
+  font-family: var(--wx-font-mono);
+  font-size: 12px;
+}
+
+/* 空 / 加载 / 错误 / 提示：四个状态共用一套排版。 */
+.wx-bots-empty,
+.wx-bot-panel-empty,
+.wx-bot-home-empty {
+  padding: 20px 14px;
+  color: var(--wx-label-tertiary);
+  font-size: 13px;
+  line-height: 20px;
+  text-align: center;
+}
+
+.wx-bot-panel > .wx-bot-panel-empty,
+.wx-bot-panel > .wx-bots-empty {
+  border: 1px dashed var(--wx-border-l2);
+  border-radius: var(--wx-radius-card);
+}
+
+.wx-bots-error,
+.wx-bot-panel-error,
+.wx-bot-home-error,
+.wx-bot-item-error,
+.wx-new-bot-error,
+.wx-bot-import-error {
+  margin: 0;
+  color: var(--wx-error);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.wx-bots-notice,
+.wx-bot-panel-notice {
+  margin: 0;
+  color: var(--wx-success);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.wx-bots-hint {
+  margin: 0;
+  color: var(--wx-label-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* 空态大卡：页面级无数据。 */
+.wx-bots-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--wx-space-3);
+  padding: 56px 24px;
+  border: 1px dashed var(--wx-border-l2);
+  border-radius: var(--wx-radius-card);
+  text-align: center;
+}
+
+.wx-bots-empty-state h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 24px;
+}
+
+.wx-bots-empty-state p {
+  margin: 0 0 var(--wx-space-2);
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--wx-label-tertiary);
+  max-width: 420px;
+}
+
+/* ------------------------------------------------------------------
+ * 2. BotsPage：页头 / 列表 / 详情 / 标签页
+ * ------------------------------------------------------------------ */
+
+.wx-bots-page {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: var(--wx-space-6);
+}
+
+.wx-bots-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--wx-space-5);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.wx-bots-head-text {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.wx-bots-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 28px;
+  color: var(--wx-label-primary);
+}
+
+.wx-bots-subtitle {
+  margin: 2px 0 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--wx-label-tertiary);
+}
+
+.wx-bots-head-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--wx-space-3);
+  flex-wrap: wrap;
+}
+
+.wx-bots-body {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--wx-space-6);
+  min-width: 0;
+}
+
+/* 左列：bot 列表（搜索 + 分组）。 */
+.wx-bots-list {
+  width: 300px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--wx-border-l2);
+  border-radius: var(--wx-radius-card);
+  background: var(--wx-bg-layer-3);
+  overflow: hidden;
+}
+
+.wx-bots-list-search {
+  padding: var(--wx-space-4) var(--wx-space-4) var(--wx-space-3);
+  border-bottom: 1px solid var(--wx-border-l1);
+}
+
+.wx-bots-search-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--wx-radius-control);
+  border: 1px solid var(--wx-border-l2);
+  background: var(--wx-bg-layer-1);
+  color: var(--wx-label-primary);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  outline: none;
+}
+
+.wx-bots-search-input::placeholder {
+  color: var(--wx-label-caption);
+}
+
+.wx-bots-search-input:focus {
+  border-color: var(--wx-state-business-primary);
+}
+
+.wx-bots-groups {
+  padding: var(--wx-space-2);
+  max-height: calc(100vh - 240px);
+  overflow: auto;
+}
+
+.wx-bots-group {
+  margin-bottom: var(--wx-space-2);
+}
+
+.wx-bots-group:last-child {
+  margin-bottom: 0;
+}
+
+.wx-bots-group-head {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-2);
+  padding: var(--wx-space-2) var(--wx-space-3) var(--wx-space-1);
+  font-size: 11px;
+  line-height: 16px;
+  letter-spacing: 0.04em;
+  color: var(--wx-label-tertiary);
+  text-transform: uppercase;
+}
+
+.wx-bots-group-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wx-bots-group-count {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+/* bot 行：头像 + 名字 / 职责 + 状态角标。 */
+.wx-bots-row {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-4);
+  width: 100%;
+  padding: 7px var(--wx-space-3);
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  transition: background var(--wx-duration-fast) var(--wx-ease-in-out);
+}
+
+.wx-bots-row:hover {
+  background: var(--wx-interactive-bg-hover);
+}
+
+.wx-bots-row[data-active='true'] {
+  background: var(--wx-sidebar-nav-item-active);
+}
+
+.wx-bots-row-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.wx-bots-row-name {
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 500;
+  color: var(--wx-label-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wx-bots-row-purpose {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--wx-label-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wx-bots-tag-warn .wx-tag {
+  color: var(--wx-warn);
+  border-color: transparent;
+  background: color-mix(in srgb, var(--wx-warn) 14%, transparent);
+}
+
+/* 右列：详情。 */
+.wx-bots-detail {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--wx-space-5);
+}
+
+.wx-bots-hero {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--wx-space-6);
+  padding: var(--wx-space-6);
+  border: 1px solid var(--wx-border-l2);
+  border-radius: var(--wx-radius-card);
+  background: var(--wx-bg-layer-3);
+  flex-wrap: wrap;
+}
+
+.wx-bots-avatar-lg .wx-icon-fallback {
+  color: var(--wx-label-primary);
+  font-weight: 600;
+}
+
+.wx-bots-hero-main {
+  flex: 1;
+  min-width: 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wx-bots-hero-name {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 24px;
+  color: var(--wx-label-primary);
+}
+
+.wx-bots-hero-purpose {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--wx-label-secondary);
+}
+
+.wx-bots-hero-tags {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-2);
+  flex-wrap: wrap;
+  margin-top: var(--wx-space-1);
+}
+
+.wx-bots-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-3);
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+/* 标签页：分段式，窄窗口横向滚动。 */
+.wx-bots-tabs {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 10px;
+  background: var(--wx-bg-layer-1);
+  align-self: flex-start;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.wx-bots-tab {
+  height: 28px;
+  padding: 0 var(--wx-space-5);
+  border: 0;
+  border-radius: var(--wx-radius-control);
+  background: 0 0;
+  color: var(--wx-label-secondary);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 18px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.wx-bots-tab:hover {
+  color: var(--wx-label-primary);
+}
+
+.wx-bots-tab[data-active='true'] {
+  background: var(--wx-bg-layer-3);
+  color: var(--wx-label-primary);
+  box-shadow: var(--wx-shadow-lv1);
+}
+
+.wx-bots-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--wx-space-4);
+  min-width: 0;
+}
+
+.wx-bots-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--wx-space-5);
+}
+
+.wx-bots-save {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-4);
+}
+
+.wx-bots-diff {
+  margin: 0;
+  padding: var(--wx-space-4) var(--wx-space-5);
+  border-radius: var(--wx-radius-control);
+  background: var(--wx-code-block);
+  border: 1px solid var(--wx-border-l1);
+  font-family: var(--wx-font-mono);
+  font-size: 11.5px;
+  line-height: 17px;
+  white-space: pre-wrap;
+  max-height: 220px;
+  overflow: auto;
+  color: var(--wx-label-secondary);
+}
+
+.wx-bots-list-plain {
+  margin: 0;
+  padding: var(--wx-space-1) var(--wx-space-6) var(--wx-space-5) 30px;
+  color: var(--wx-label-secondary);
+  font-size: 12.5px;
+  line-height: 20px;
+}
+
+/* 危险区。 */
+.wx-bots-danger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--wx-space-6);
+  padding: var(--wx-space-6);
+  border-color: color-mix(in srgb, var(--wx-error) 28%, transparent);
+  flex-wrap: wrap;
+}
+
+.wx-bots-danger-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.wx-bots-danger-btn {
+  border-color: transparent;
+  color: var(--wx-error);
+}
+
+.wx-bots-danger-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--wx-error) 10%, transparent);
+}
+
+/* ------------------------------------------------------------------
+ * 3. 通用面板（自动化 / 连接器 / 成员 / workers / 群聊 / 文件夹 / 用量 / 审计）
+ * ------------------------------------------------------------------ */
+
+.wx-bot-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--wx-space-3);
+  min-width: 0;
+}
+
+.wx-bot-panel-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--wx-space-3);
+  padding: var(--wx-space-5) var(--wx-space-6) var(--wx-space-6);
+}
+
+.wx-bot-panel-form input,
+.wx-bot-panel-form select {
+  width: auto;
+  flex: 1;
+  min-width: 150px;
+}
+
+.wx-bot-panel-switches {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-6);
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.wx-bot-panel-form-foot {
+  display: flex;
+  justify-content: flex-end;
+  width: 100%;
+}
+
+/* 成员胶囊（群聊成员多选）。 */
+.wx-bot-panel-members {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-2);
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.wx-bot-panel-member {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--wx-space-2);
+  height: 26px;
+  padding: 0 var(--wx-space-3);
+  border-radius: var(--wx-radius-pill);
+  border: 1px solid var(--wx-border-l2);
+  background: transparent;
+  color: var(--wx-label-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.wx-bot-panel-member:hover {
+  background: var(--wx-interactive-bg-hover);
+}
+
+.wx-bot-panel-member[data-active='true'] {
+  border-color: var(--wx-state-business-primary);
+  color: var(--wx-label-primary);
+  background: color-mix(in srgb, var(--wx-state-business-primary) 10%, transparent);
+}
+
+.wx-bot-panel-inline {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-2);
+  width: 100%;
+}
+
+.wx-bot-panel-inline input {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 用量统计卡。 */
+.wx-bot-panel-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--wx-space-3);
+}
+
+.wx-bot-panel-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--wx-space-5) var(--wx-space-6);
+  border: 1px solid var(--wx-border-l2);
+  border-radius: var(--wx-radius-card);
+  background: var(--wx-bg-layer-3);
+  min-width: 0;
+}
+
+.wx-bot-panel-stat-value {
+  font-size: 20px;
+  line-height: 28px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--wx-label-primary);
+}
+
+.wx-bot-panel-stat-label {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--wx-label-tertiary);
+}
+
+/* 简单列表（用量按模型 / 审计）。 */
+.wx-bot-panel-list {
+  margin: 0;
+  padding: var(--wx-space-1) var(--wx-space-6) var(--wx-space-3);
+  list-style: none;
+}
+
+.wx-bot-panel-list-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--wx-space-5);
+  padding: var(--wx-space-3) 0;
+  border-top: 1px solid var(--wx-border-l1);
+  flex-wrap: wrap;
+}
+
+.wx-bot-panel-list-row:first-child {
+  border-top: 0;
+}
+
+/* 行卡：自动化 / 连接器 / 成员 / worker / 房间 / 文件夹。 */
+.wx-bot-panel-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--wx-space-5);
+  padding: var(--wx-space-5) var(--wx-space-6);
+  flex-wrap: wrap;
+  transition: border-color var(--wx-duration-fast) var(--wx-ease-in-out);
+}
+
+.wx-bot-panel-row:hover {
+  border-color: var(--wx-border-l3);
+}
+
+.wx-bot-panel-main {
+  flex: 1;
+  min-width: 220px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--wx-space-1);
+}
+
+.wx-bot-panel-title-line {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-2);
+  flex-wrap: wrap;
+}
+
+.wx-bot-panel-name {
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 500;
+  color: var(--wx-label-primary);
+}
+
+.wx-bot-panel-meta {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--wx-label-tertiary);
+}
+
+.wx-bot-panel-code {
+  font-family: var(--wx-font-mono);
+  font-size: 11.5px;
+  line-height: 18px;
+  color: var(--wx-label-secondary);
+  overflow-wrap: anywhere;
+}
+
+.wx-bot-panel-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-2);
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+/* run history。 */
+.wx-bot-panel-history {
+  margin: var(--wx-space-3) 0 0;
+  padding: var(--wx-space-3) var(--wx-space-4);
+  border-radius: var(--wx-radius-control);
+  background: var(--wx-code-block);
+  border: 1px solid var(--wx-border-l1);
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--wx-space-1);
+  width: 100%;
+}
+
+.wx-bot-panel-history li {
+  display: flex;
+  gap: var(--wx-space-3);
+  font-size: 11.5px;
+  line-height: 18px;
+  color: var(--wx-label-secondary);
+  min-width: 0;
+}
+
+.wx-bot-panel-history-status {
+  flex: none;
+  width: 64px;
+  color: var(--wx-label-tertiary);
+  font-family: var(--wx-font-mono);
+}
+
+.wx-bot-panel-history-status[data-status='done'] {
+  color: var(--wx-success);
+}
+
+.wx-bot-panel-history-status[data-status='error'] {
+  color: var(--wx-error);
+}
+
+.wx-bot-panel-history-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 状态标签：connected / error / disconnected / running / done / ok / stopped。 */
+.wx-bot-panel-status .wx-tag {
+  border-color: transparent;
+}
+
+.wx-bot-panel-status[data-status='connected'] .wx-tag,
+.wx-bot-panel-status[data-status='done'] .wx-tag,
+.wx-bot-panel-status[data-status='ok'] .wx-tag {
+  color: var(--wx-success);
+  background: color-mix(in srgb, var(--wx-success) 14%, transparent);
+}
+
+.wx-bot-panel-status[data-status='error'] .wx-tag {
+  color: var(--wx-error);
+  background: color-mix(in srgb, var(--wx-error) 12%, transparent);
+}
+
+.wx-bot-panel-status[data-status='disconnected'] .wx-tag,
+.wx-bot-panel-status[data-status='stopped'] .wx-tag,
+.wx-bot-panel-status[data-status='interrupted'] .wx-tag,
+.wx-bot-panel-status[data-status='cancelled'] .wx-tag {
+  color: var(--wx-label-tertiary);
+  background: var(--wx-bg-layer-1);
+}
+
+.wx-bot-panel-status[data-status='running'] .wx-tag {
+  color: var(--wx-state-business-primary);
+  background: color-mix(in srgb, var(--wx-state-business-primary) 12%, transparent);
+}
+
+/* ------------------------------------------------------------------
+ * 4. 右栏 Home 面板（Needs you / In progress / Planned / Done）
+ * ------------------------------------------------------------------ */
+
+.wx-bot-home {
+  padding: var(--wx-space-6) var(--wx-space-6) 24px;
+}
+
+.wx-bot-home-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--wx-space-5);
+  margin-bottom: var(--wx-space-5);
+}
+
+.wx-bot-home-head h2 {
+  margin: 0;
+  font-size: 15px;
+  line-height: 22px;
+  color: var(--wx-label-primary);
+}
+
+.wx-bot-home-head p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--wx-label-secondary);
+}
+
+.wx-bot-home-head button {
+  border: none;
+  background: transparent;
+  color: var(--wx-label-secondary);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: var(--wx-radius-control);
+}
+
+.wx-bot-home-head button:hover {
+  background: var(--wx-interactive-bg-hover);
+  color: var(--wx-label-primary);
+}
+
+.wx-bot-home-create {
+  display: flex;
+  gap: var(--wx-space-2);
+  margin-bottom: var(--wx-space-6);
+}
+
+.wx-bot-home-create input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--wx-border-l2);
+  background: var(--wx-bg-base);
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.wx-bot-home-create input:focus {
+  border-color: var(--wx-state-business-primary);
+}
+
+.wx-bot-home-create button {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--wx-border-l2);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.wx-bot-home-create button:hover:not(:disabled) {
+  background: var(--wx-interactive-bg-hover);
+}
+
+.wx-bot-home-create button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.wx-bot-home-group {
+  margin-bottom: var(--wx-space-6);
+}
+
+.wx-bot-home-group h3 {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-2);
+  margin: 0 0 var(--wx-space-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--wx-label-secondary);
+  text-transform: uppercase;
+}
+
+.wx-bot-home-group h3 span {
+  font-weight: 400;
+  opacity: 0.7;
+}
+
+.wx-bot-home-item {
+  border: 1px solid var(--wx-border-l1);
+  border-radius: 9px;
+  margin-bottom: var(--wx-space-2);
+  padding: 7px 9px;
+  background: var(--wx-bg-base);
+}
+
+.wx-bot-home-item[data-status='needs_you'] {
+  border-color: var(--wx-warn);
+  background: color-mix(in srgb, var(--wx-warn) 6%, transparent);
+}
+
+.wx-bot-home-item-main {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+
+.wx-bot-home-item-no {
+  font-size: 11px;
+  color: var(--wx-label-tertiary);
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.wx-bot-home-item-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wx-bot-home-item-time {
+  font-size: 10.5px;
+  color: var(--wx-label-tertiary);
+  flex: none;
+}
+
+.wx-bot-home-answer {
+  margin-top: var(--wx-space-2);
+  padding-top: var(--wx-space-2);
+  border-top: 1px dashed var(--wx-border-l1);
+}
+
+.wx-bot-home-question {
+  font-size: 11.5px;
+  color: var(--wx-label-secondary);
+  margin-bottom: var(--wx-space-2);
+}
+
+.wx-bot-home-quick {
+  display: flex;
+  gap: var(--wx-space-2);
+  flex-wrap: wrap;
+}
+
+.wx-bot-home-quick button {
+  height: 24px;
+  padding: 0 var(--wx-space-3);
+  border-radius: var(--wx-radius-control);
+  border: 1px solid var(--wx-border-l2);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.wx-bot-home-quick button:hover {
+  background: var(--wx-interactive-bg-hover);
+}
+
+.wx-bot-home-assignee {
+  display: block;
+  margin-top: var(--wx-space-1);
+  font-size: 10.5px;
+  color: var(--wx-label-tertiary);
+}
+
+/* ------------------------------------------------------------------
+ * 5. 工作项详情弹层
+ * ------------------------------------------------------------------ */
+
+.wx-bot-item-view {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  margin: auto;
+  width: min(620px, calc(100vw - 48px));
+  height: fit-content;
+  max-height: calc(100vh - 64px);
+  overflow: auto;
+  padding: 18px 20px 22px;
+  border-radius: 14px;
+  background: var(--wx-bg-base);
+  color: var(--wx-label-primary);
+  box-shadow: var(--wx-shadow-lv3);
+  font: 13px/20px var(--wx-font-sans);
+}
+
+.wx-bot-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--wx-space-4);
+}
+
+.wx-bot-item-head > div {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-3);
+}
+
+.wx-bot-item-head button {
+  border: none;
+  background: transparent;
+  color: var(--wx-label-secondary);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: var(--wx-radius-control);
+}
+
+.wx-bot-item-head button:hover {
+  background: var(--wx-interactive-bg-hover);
+  color: var(--wx-label-primary);
+}
+
+.wx-bot-item-no {
+  font-size: 12px;
+  color: var(--wx-label-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.wx-bot-item-status {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: var(--wx-radius-pill);
+  background: var(--wx-interactive-bg-hover);
+}
+
+.wx-bot-item-status[data-status='needs_you'] {
+  background: color-mix(in srgb, var(--wx-warn) 20%, transparent);
+  color: var(--wx-warn);
+}
+
+.wx-bot-item-status[data-status='working'] {
+  background: color-mix(in srgb, var(--wx-state-business-primary) 14%, transparent);
+  color: var(--wx-state-business-primary);
+}
+
+.wx-bot-item-status[data-status='done'] {
+  background: color-mix(in srgb, var(--wx-success) 14%, transparent);
+  color: var(--wx-success);
+}
+
+.wx-bot-item-status[data-status='canceled'] {
+  color: var(--wx-label-tertiary);
+}
+
+.wx-bot-item-title {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--wx-radius-control);
+  border: 1px solid var(--wx-border-l2);
+  background: var(--wx-bg-base);
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  outline: none;
+}
+
+.wx-bot-item-desc {
+  width: 100%;
+  margin-top: var(--wx-space-3);
+  padding: var(--wx-space-3) 10px;
+  border-radius: var(--wx-radius-control);
+  border: 1px solid var(--wx-border-l2);
+  background: var(--wx-bg-base);
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  resize: vertical;
+  outline: none;
+}
+
+.wx-bot-item-actions {
+  display: flex;
+  gap: var(--wx-space-2);
+  margin: var(--wx-space-3) 0 var(--wx-space-5);
+}
+
+.wx-bot-item-actions button,
+.wx-bot-item-statuses button,
+.wx-bot-item-section button,
+.wx-bot-item-ask button {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--wx-border-l2);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.wx-bot-item-actions button:hover:not(:disabled),
+.wx-bot-item-statuses button:hover:not(:disabled),
+.wx-bot-item-section button:hover:not(:disabled),
+.wx-bot-item-ask button:hover:not(:disabled) {
+  background: var(--wx-interactive-bg-hover);
+}
+
+.wx-bot-item-actions button:disabled,
+.wx-bot-item-statuses button:disabled,
+.wx-bot-item-section button:disabled,
+.wx-bot-item-ask button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.wx-bot-item-statuses {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--wx-space-2);
+  margin-bottom: var(--wx-space-5);
+}
+
+.wx-bot-item-statuses button[data-active='1'] {
+  background: var(--wx-interactive-bg-hover);
+  font-weight: 600;
+}
+
+.wx-bot-item-section,
+.wx-bot-item-ask {
+  margin-top: var(--wx-space-6);
+  padding-top: var(--wx-space-5);
+  border-top: 1px solid var(--wx-border-l1);
+}
+
+.wx-bot-item-label {
+  font-size: 11.5px;
+  color: var(--wx-label-secondary);
+  margin-bottom: var(--wx-space-2);
+}
+
+.wx-bot-item-inline {
+  display: flex;
+  gap: var(--wx-space-2);
+  align-items: center;
+}
+
+.wx-bot-item-inline input {
+  flex: 1;
+  min-width: 0;
+}
+
+.wx-bot-item-inline select {
+  width: auto;
+  flex: none;
+}
+
+.wx-bot-item-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--wx-space-2);
+  margin-top: var(--wx-space-2);
+}
+
+.wx-bot-item-options button {
+  height: 24px;
+  padding: 0 var(--wx-space-3);
+  border-radius: var(--wx-radius-control);
+  border: 1px solid var(--wx-border-l2);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.wx-bot-item-section textarea {
+  width: 100%;
+  padding: var(--wx-space-3) 10px;
+  border-radius: var(--wx-radius-control);
+  border: 1px solid var(--wx-border-l2);
+  background: var(--wx-bg-base);
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  resize: vertical;
+  outline: none;
+  margin-bottom: var(--wx-space-2);
+}
+
+.wx-bot-item-links,
+.wx-bot-item-events {
+  margin: var(--wx-space-3) 0 0;
+  padding-left: 16px;
+  font-size: 12px;
+  color: var(--wx-label-secondary);
+}
+
+.wx-bot-item-links a {
+  color: var(--wx-state-business-primary);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.wx-bot-item-links a:hover {
+  text-decoration: underline;
+}
+
+.wx-bot-item-events li {
+  display: flex;
+  gap: var(--wx-space-3);
+  margin-bottom: 3px;
+}
+
+.wx-bot-item-event-kind {
+  flex: none;
+  width: 78px;
+  color: var(--wx-label-tertiary);
+}
+
+.wx-bot-item-event-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------
+ * 6. 群聊房间视图
+ * ------------------------------------------------------------------ */
+
+.wx-bot-room {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  padding: var(--wx-space-5) var(--wx-space-6);
+}
+
+.wx-bot-room-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--wx-space-3);
+  margin-bottom: var(--wx-space-3);
+}
+
+.wx-bot-room-head strong {
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.wx-bot-room-head span {
+  font-size: 11px;
+  color: var(--wx-label-tertiary);
+}
+
+.wx-bot-room-messages {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--wx-space-3);
+  padding-right: 2px;
+}
+
+.wx-bot-room-msg {
+  border: 1px solid var(--wx-border-l1);
+  border-radius: 9px;
+  padding: 7px 9px;
+  background: var(--wx-bg-base);
+}
+
+.wx-bot-room-msg[data-author='bot'] {
+  background: var(--wx-interactive-bg-hover);
+}
+
+.wx-bot-room-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--wx-space-3);
+  font-size: 10.5px;
+  color: var(--wx-label-tertiary);
+  margin-bottom: 3px;
+}
+
+.wx-bot-room-text {
+  font-size: 12.5px;
+  line-height: 19px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.wx-bot-room-input {
+  display: flex;
+  gap: var(--wx-space-2);
+  margin-top: var(--wx-space-4);
+}
+
+.wx-bot-room-input input {
+  flex: 1;
+  min-width: 0;
+}
+
+.wx-bot-room-input button {
+  height: 32px;
+  padding: 0 var(--wx-space-5);
+  border-radius: var(--wx-radius-control);
+  border: 1px solid var(--wx-border-l2);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  flex: none;
+}
+
+.wx-bot-room-input button:hover:not(:disabled) {
+  background: var(--wx-interactive-bg-hover);
+}
+
+.wx-bot-room-input button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* ------------------------------------------------------------------
+ * 7. 新建 bot / 导入 弹层
+ * ------------------------------------------------------------------ */
+
+.wx-new-bot {
+  display: flex;
+  flex-direction: column;
+  gap: var(--wx-space-5);
+}
+
+.wx-new-bot-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--wx-space-1);
+}
+
+.wx-new-bot-field > span {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--wx-label-secondary);
+}
+
+.wx-new-bot-avatar {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-4);
+  flex-wrap: wrap;
+}
+
+.wx-new-bot-emoji {
+  width: 56px;
+  text-align: center;
+}
+
+.wx-bot-import {
+  display: flex;
+  flex-direction: column;
+  gap: var(--wx-space-4);
+}
+
+.wx-bot-import-row {
+  display: flex;
+  gap: var(--wx-space-2);
+  flex-wrap: wrap;
+}
+
+.wx-bot-import-row input {
+  flex: 1;
+  min-width: 160px;
+}
+
+.wx-bot-import-plan {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--wx-space-4) var(--wx-space-5);
+  border-radius: var(--wx-radius-control);
+  background: var(--wx-code-block);
+  border: 1px solid var(--wx-border-l1);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--wx-label-secondary);
+}
+
+/* ------------------------------------------------------------------
+ * 8. 侧栏 Bots 区（client.tsx 注入的 DOM）
+ * ------------------------------------------------------------------ */
+
+.wexora-bots-section {
+  flex: none;
+  padding: 0 8px 6px;
+  margin: 0 0 4px;
+}
+
+.wexora-bots-section[data-collapsed='1'] {
+  display: none;
+}
+
+.wexora-bots-section .wb-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 26px;
+  padding: 0 6px;
+  color: var(--wx-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.wexora-bots-section .wb-head > span:last-child {
+  position: relative;
+}
+
+.wexora-bots-section .wb-head button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--wx-label-secondary);
+  font: 16px/18px var(--wx-font-sans);
+  cursor: pointer;
+}
+
+.wexora-bots-section .wb-head button:hover {
+  background: var(--wx-interactive-bg-hover);
+  color: var(--wx-label-primary);
+}
+
+.wexora-bots-section .wb-row {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-3);
+  width: 100%;
+  height: 34px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  cursor: pointer;
+  color: var(--wx-label-primary);
+  text-align: left;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.wexora-bots-section .wb-row:hover {
+  background: var(--wx-interactive-bg-hover);
+}
+
+.wexora-bots-section .wb-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--wx-bg-layer-1);
+  color: var(--wx-label-primary);
+  font-size: 11px;
+  line-height: 20px;
+  flex: none;
+  overflow: hidden;
+}
+
+.wexora-bots-section .wb-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wexora-bots-section .wb-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--wx-error);
+  color: var(--wx-label-primary-foreground);
+  font-size: 10px;
+  line-height: 16px;
+  flex: none;
+}
+
+.wexora-bots-section .wb-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--wx-radius-pill);
+  background: var(--wx-label-tertiary);
+  flex: none;
+}
+
+.wexora-bots-section .wb-dot[data-state='running'] {
+  background: var(--wx-success);
+}
+
+.wexora-bots-section .wb-dot[data-state='idle'] {
+  background: var(--wx-label-tertiary);
+}
+
+.wexora-bots-section .wb-dot[data-state='paused'] {
+  background: var(--wx-label-tertiary);
+  opacity: 0.5;
+}
+
+.wexora-bots-section .wb-dot[data-state='first'] {
+  background: var(--wx-warn);
+}
+
+.wexora-bots-section .wb-dot[data-state='error'] {
+  background: var(--wx-error);
+}
+
+.wexora-bots-section .wb-worker {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-2);
+  width: 100%;
+  height: 26px;
+  padding: 0 8px 0 34px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+  color: var(--wx-label-secondary);
+  text-align: left;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.wexora-bots-section .wb-worker:hover {
+  background: var(--wx-interactive-bg-hover);
+}
+
+.wexora-bots-section .wb-worker-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: var(--wx-radius-pill);
+  background: var(--wx-label-tertiary);
+  flex: none;
+}
+
+.wexora-bots-section .wb-worker-dot[data-status='running'] {
+  background: var(--wx-success);
+}
+
+.wexora-bots-section .wb-worker-dot[data-status='done'] {
+  background: var(--wx-success);
+}
+
+.wexora-bots-section .wb-worker-dot[data-status='error'] {
+  background: var(--wx-error);
+}
+
+.wexora-bots-section .wb-worker-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wexora-bots-section .wb-rooms {
+  margin-top: var(--wx-space-2);
+  padding-top: var(--wx-space-2);
+  border-top: 1px solid var(--wx-border-l2);
+}
+
+.wexora-bots-section .wb-rooms-head {
+  padding: 0 6px 4px;
+  color: var(--wx-label-tertiary);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.wexora-bots-section .wb-room {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  cursor: pointer;
+  color: var(--wx-label-primary);
+  text-align: left;
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.wexora-bots-section .wb-room:hover {
+  background: var(--wx-interactive-bg-hover);
+}
+
+.wexora-bots-section .wb-room-icon {
+  color: var(--wx-label-tertiary);
+  flex: none;
+}
+
+.wexora-bots-section .wb-room-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wexora-bots-section .wb-folder {
+  margin-bottom: 2px;
+}
+
+.wexora-bots-section .wb-folder-head {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-2);
+  width: 100%;
+  height: 24px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--wx-label-secondary);
+  cursor: pointer;
+  text-align: left;
+  font-size: 11.5px;
+  line-height: 16px;
+}
+
+.wexora-bots-section .wb-folder-head:hover {
+  background: var(--wx-interactive-bg-hover);
+}
+
+.wexora-bots-section .wb-folder-toggle {
+  flex: none;
+  opacity: 0.7;
+}
+
+.wexora-bots-section .wb-folder-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wexora-bots-section .wb-folder-count {
+  font-size: 10px;
+  opacity: 0.6;
+  flex: none;
+}
+
+.wexora-bots-section .wb-menu {
+  position: absolute;
+  right: 0;
+  top: 24px;
+  z-index: 20;
+  min-width: 120px;
+  padding: 4px;
+  border-radius: 9px;
+  background: var(--wx-bg-base);
+  box-shadow: var(--wx-shadow-lv3);
+  border: 1px solid var(--wx-border-l2);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.wexora-bots-section .wb-menu button {
+  display: block;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--wx-label-primary);
+  text-align: left;
+  cursor: pointer;
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.wexora-bots-section .wb-menu button:hover {
+  background: var(--wx-interactive-bg-hover);
+}
+
+/* ------------------------------------------------------------------
+ * 9. 补充：侧栏行内操作 / 房间提及 / 拖拽 / 历史标题
+ * ------------------------------------------------------------------ */
+
+/* 侧栏 bot 行：主按钮 + 两个行内动作（Home / 设置）。 */
+.wexora-bots-section .wb-bot-line {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.wexora-bots-section .wb-bot-line .wb-row {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
+
+.wexora-bots-section .wb-row-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--wx-label-secondary);
+  cursor: pointer;
+  flex: none;
+  font-size: 12px;
+  line-height: 1;
+  opacity: 0;
+  transition: opacity var(--wx-duration-fast) var(--wx-ease-in-out);
+}
+
+.wexora-bots-section .wb-bot-line:hover .wb-row-action,
+.wexora-bots-section .wb-row-action:focus-visible {
+  opacity: 1;
+}
+
+.wexora-bots-section .wb-row-action:hover {
+  background: var(--wx-interactive-bg-hover);
+  color: var(--wx-label-primary);
+}
+
+.wexora-bots-section .wb-empty,
+.wexora-bots-section .wb-error {
+  padding: 0 6px 6px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.wexora-bots-section .wb-empty {
+  color: var(--wx-label-tertiary);
+}
+
+.wexora-bots-section .wb-error {
+  color: var(--wx-error);
+}
+
+/* 房间：@提及高亮 + 成员快捷提及。 */
+.wx-bot-room-mention {
+  color: var(--wx-state-business-primary);
+  font-weight: 500;
+}
+
+.wx-bot-room-mention[data-known='false'] {
+  color: var(--wx-label-tertiary);
+}
+
+.wx-bot-room-mentions {
+  display: flex;
+  align-items: center;
+  gap: var(--wx-space-2);
+  flex-wrap: wrap;
+  margin-top: var(--wx-space-2);
+}
+
+.wx-bot-room-mention-chip {
+  height: 22px;
+  padding: 0 var(--wx-space-3);
+  border-radius: var(--wx-radius-pill);
+  border: 1px solid var(--wx-border-l2);
+  background: transparent;
+  color: var(--wx-label-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.wx-bot-room-mention-chip:hover {
+  background: var(--wx-interactive-bg-hover);
+  color: var(--wx-label-primary);
+}
+
+/* run history 标题行。 */
+.wx-bot-panel-history-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--wx-space-2);
+  width: 100%;
+}
+
+/* 文件夹拖拽中的行。 */
+.wx-bot-panel-row[data-dragging='true'] {
+  opacity: 0.45;
+  border-style: dashed;
+}
+
+/* ------------------------------------------------------------------
+ * 10. 响应式 / 暗色
+ * ------------------------------------------------------------------ */
+
+@media (max-width: 980px) {
+  .wx-bots-body {
+    flex-direction: column;
+  }
+
+  .wx-bots-list {
+    width: 100%;
+  }
+
+  .wx-bots-groups {
+    max-height: none;
+  }
+
+  .wx-bots-grid-2,
+  .wx-bots-meta {
+    grid-template-columns: 1fr;
+  }
+
+  .wx-bots-hero-actions {
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 900px) {
+  .wx-bot-panel-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .wx-bots-head-actions {
+    margin-left: 0;
+  }
+
+  .wx-bots-hero {
+    padding: var(--wx-space-5);
+  }
+
+  .wx-bots-tabs {
+    align-self: stretch;
+  }
+
+  .wx-bot-panel-stats {
+    grid-template-columns: 1fr;
+  }
+
+  .wx-bot-item-view {
+    width: calc(100vw - 24px);
+    max-height: calc(100vh - 24px);
+    padding: 14px;
+  }
+}
+
+/* 暗色：token 已桥接框架主题，这里只补 color-mix 混色在深底上的对比。 */
+body[data-ds-dark-theme] .wx-bots-row[data-active='true'],
+body[data-ds-dark-theme] .wx-bots-tab[data-active='true'],
+body[data-ds-dark-theme] .wx-bots-segmented button[data-active='true'],
+body[data-ds-dark-theme] .wx-new-bot-segmented button[data-active='true'] {
+  background: color-mix(in srgb, var(--wx-label-primary) 10%, transparent);
+}
+
+body[data-ds-dark-theme] .wx-bots-card,
+body[data-ds-dark-theme] .wx-bot-panel-card,
+body[data-ds-dark-theme] .wx-bot-panel-row,
+body[data-ds-dark-theme] .wx-bots-hero,
+body[data-ds-dark-theme] .wx-bots-list {
+  background: var(--wx-bg-layer-2);
+}
+
+body[data-ds-dark-theme] .wx-bot-home-item[data-status='needs_you'] {
+  background: color-mix(in srgb, var(--wx-warn) 12%, transparent);
+}
+

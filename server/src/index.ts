@@ -23,14 +23,22 @@ import { AgentPresetService } from './services/agent-presets.js'
 import { GoalService, setGoalSessionEventSink } from './services/goals.js'
 import { SkillService } from './services/skills.js'
 import { McpService } from './services/mcp.js'
+import { warmMarketCache } from './services/marketCatalog.js'
 import { SubagentService } from './services/subagents.js'
 import { customToolDefinitions } from './services/customTools.js'
 import { runOrchestration } from './services/orchestrator.js'
 import { SchedulerService } from './services/scheduler.js'
 import { TriggerService } from './services/triggers.js'
-import { writeDocx, writeCsv, chartSvg, writeSvg, appendIcs, writeEml } from './services/officeWrite.js'
+import { writeDocx, writeCsv, writePptx, writeXlsx, PPTX_THEMES, type PptxSlide, type PptxPreset, type XlsxSheet, chartSvg, writeSvg, appendIcs, writeEml } from './services/officeWrite.js'
 import { runNotebook } from './services/notebook.js'
 import { runOcr } from './services/ocr.js'
+import * as gitService from './services/git.js'
+import * as worktreeService from './services/worktree.js'
+import * as ptyService from './services/pty.js'
+import * as notebooks from './services/notebooks.js'
+import * as codeIndex from './services/codeIndex.js'
+import { findAgentFile } from './services/agentFiles.js'
+import { runRemoteTask } from './services/remoteAgents.js'
 import { readClipboard, writeClipboard } from './services/clipboard.js'
 import { captureScreen } from './services/screenshot.js'
 import { openBrowser } from './services/browser.js'
@@ -45,10 +53,12 @@ import { recordScreen } from './services/screenshot.js'
 import { generateImage } from './services/imageGen.js'
 import { openTunnel, closeTunnel, listTunnels } from './services/tunnel.js'
 import { findSubagentTemplate } from './services/subagentTemplates.js'
+import { intersectCapabilities, isNarrowed, type SubagentCapabilities } from './services/subagentCaps.js'
 import { JobService } from './services/jobs.js'
 import { WorkflowService } from './services/workflows.js'
-import { ToolRegistry, runWithToolRoot } from './tools/registry.js'
+import { ToolRegistry, runWithToolRoot, runWithWriteScope } from './tools/registry.js'
 import {
+  DEFAULT_SESSION_ACCESS_MODE,
   checkExecutionGate,
   currentToolSession,
   getAgentDepth,
@@ -59,20 +69,37 @@ import {
   runWithAccessModeSession,
   setJsonMode,
   setPlanMode,
+  setSessionAccessMode,
 } from './services/toolPermissions.js'
 import {
   closeShellSession,
   createShellSession,
   getShellSession,
 } from './services/terminal.js'
+import { setConfiguredTier } from './services/trustPolicy.js'
+import { TaskCenter } from './services/taskCenter.js'
+import { PromptLibrary } from './services/promptLibrary.js'
+import { startupProfiler } from './services/startupProfile.js'
+import { Updater } from './services/updater.js'
+import { ResourceRegistry } from './services/resourceRegistry.js'
 import { filterTools } from './services/memory.js'
 import { setPlanSessionEventSink } from './services/plans.js'
 import { TODO_TOOL, setTodoSessionEventSink, runWithTodoSession, todoService } from './services/todos.js'
 import { QUESTION_TOOL, runWithQuestionSession, getCurrentQuestionSession, questionService } from './services/questions.js'
-import { registerAllMethods } from './methods.js'
+import { HOST_VERSION, registerAllMethods } from './methods.js'
 import { PluginMarketService } from './services/pluginMarket.js'
 import { PluginWebServerService } from './services/pluginWebServer.js'
 import { registerPluginMarketMethods } from './methods/pluginMarket.js'
+import { BotService } from './services/bots.js'
+import { BotItemService } from './services/botItems.js'
+import { BotAutomationService } from './services/botAutomations.js'
+import { BotConnectorService } from './services/botConnectors.js'
+import { BotWorkerService } from './services/botWorkers.js'
+import { BotRoomService } from './services/botRooms.js'
+import { BotImportService } from './services/botImport.js'
+import { createBotWorktree, removeWorktree } from './services/worktree.js'
+import { canAsk as botCanAsk } from './services/botAccess.js'
+import { BOT_TOOL_NAMES, botToolDefinitions } from './tools/botTools.js'
 import { eventBus } from './services/events.js'
 import { auditLog } from './services/audit.js'
 import { compileSchema, objectNode } from './settings/schema.js'
@@ -148,7 +175,27 @@ async function loadOptionalServiceCtors(): Promise<Partial<Record<OptionalServic
   return Object.fromEntries(entries)
 }
 
+/**
+ * 子智能体嵌套深度上限（P1-9）。
+ *
+ * 默认 2；`WEXORA_SUBAGENT_MAX_DEPTH` 调到 1–4。超过上限时 `task` 工具
+ * 降级为「在当前层直接完成」而不是直接失败。
+ */
+function subagentMaxDepth(): number {
+  const raw = Number(process.env.WEXORA_SUBAGENT_MAX_DEPTH)
+  if (!Number.isFinite(raw) || raw < 1) return 2
+  return Math.min(4, Math.floor(raw))
+}
+
+/** 工具入参取字符串（与 registry 的 str 同语义）。 */
+function str(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value === undefined || value === null) return ''
+  return String(value)
+}
+
 async function main(): Promise<void> {
+  startupProfiler.mark('server:start')
   const host = process.env.WEXORA_SERVER_HOST ?? '127.0.0.1'
   const port = envNumber('WEXORA_SERVER_PORT', 8000)
 
@@ -169,7 +216,9 @@ async function main(): Promise<void> {
     'MINIMAX_API_KEY',
   ])
 
+  startupProfiler.mark('settings:loaded')
   const llm = new LlmService(settings, credentials)
+  startupProfiler.mark('llm:ready')
 
   // 默认模型选择命名空间（设置页读取）。
   settings.register({
@@ -217,6 +266,10 @@ async function main(): Promise<void> {
     'goals', // 会话目标
     // 会话级访问模式（composer 三档）持久化体：{ modes: { [sessionId]: mode } }。
     'session-access-mode',
+    // 信任层级：{ tier: 'local' | 'server' | 'auto' }。
+    'trust',
+    // 提示词分层：{ projectChannel: 'user' | 'developer' }。默认 user。
+    'prompt-trust',
   ]) {
     settings.register({
       ns,
@@ -235,6 +288,14 @@ async function main(): Promise<void> {
     restoreSessionAccessModes(JSON.stringify(settings.value<unknown>('session-access-mode') ?? {}))
   } catch (error) {
     console.warn('[wexora-server] 会话访问模式恢复失败：', error)
+  }
+  // 恢复信任层级（P0-05）。未配置时按部署属性自动推断（auto）。
+  try {
+    const trust = settings.value<unknown>('trust')
+    const tier = typeof trust === 'object' && trust !== null ? (trust as { tier?: unknown }).tier : undefined
+    if (tier === 'local' || tier === 'server' || tier === 'auto') setConfiguredTier(tier)
+  } catch (error) {
+    console.warn('[wexora-server] 信任层级恢复失败：', error)
   }
   // 外观偏好：官方 ThemeRuntime.adopt() 读 `preference` 字段；缺字段会得到
   // undefined 并抛「theme registry lost “undefined”」（每次启动必现）。
@@ -305,6 +366,41 @@ async function main(): Promise<void> {
   const mcp = new McpService(() => {
     void registryRef?.registerMcpTools()
   }, credentials)
+  // P2-10：MCP sampling —— 服务器借用当前会话的模型补全。
+  // 用会话选中的模型；没选模型时明确报错，不静默降级到默认模型。
+  mcp.setSamplingHandler(async (params) => {
+    const sessionId = currentToolSession()
+    const selection = sessionId === undefined ? undefined : sessions.currentSelection(sessionId)
+    if (selection === undefined) throw new Error('当前会话没有选中模型，无法响应 sampling 请求')
+    const route = llm.resolveRoute(selection.provider)
+    const messages = Array.isArray(params.messages)
+      ? (params.messages as Array<Record<string, unknown>>).map((message) => ({
+          role: typeof message.role === 'string' ? message.role : 'user',
+          content: typeof message.content === 'string' ? message.content : JSON.stringify(message.content ?? ''),
+        }))
+      : []
+    const system = typeof params.systemPrompt === 'string' ? params.systemPrompt : ''
+    const maxTokens = typeof params.maxTokens === 'number' ? params.maxTokens : 1024
+    let text = ''
+    for await (const chunk of chatStream({
+      provider: selection.provider,
+      model: selection.model,
+      messages: [
+        ...(system.length === 0 ? [] : [{ role: 'system', content: system }]),
+        ...messages,
+      ],
+      route: { api: route.api, baseURL: route.baseURL, apiKey: route.apiKey },
+      ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+    })) {
+      if (chunk.type === 'text-delta') text += chunk.text
+    }
+    return {
+      model: selection.model,
+      stopReason: 'endTurn',
+      role: 'assistant',
+      content: { type: 'text', text: text.slice(0, maxTokens * 4) },
+    }
+  })
   const jobs = new JobService()
   // 后台任务完成通知（P5-10）：host 面事件，前端 / 托盘可订阅。
   jobs.setFinishListener((job) => {
@@ -434,6 +530,24 @@ async function main(): Promise<void> {
     run: (workflowId, inputs) => workflows.run(workflowId, inputs, ''),
   })
   scheduler.start()
+  // P4-3：定时任务失败 → 审计 + 任务中心。前端在「定时任务」面板里能看到
+  // 失败原因；连续失败到阈值会自动停用（见 scheduler.ts）。
+  scheduler.setFailureHandler((failure) => {
+    auditLog.record({
+      type: failure.final ? 'schedule.failed' : 'schedule.retry',
+      actor: 'scheduler',
+      target: failure.scheduleId,
+      outcome: failure.final ? 'failed' : 'retrying',
+      data: {
+        name: failure.name,
+        workflowId: failure.workflowId,
+        attempt: failure.attempt,
+        maxAttempts: failure.maxAttempts,
+        error: failure.error,
+      },
+      ...(failure.final ? { alert: true } : {}),
+    })
+  })
   // 事件触发（P5-09）：文件 / 消息 / webhook。
   const triggers = new TriggerService({
     run: (workflowId, inputs) => workflows.run(workflowId, inputs, ''),
@@ -590,6 +704,10 @@ async function main(): Promise<void> {
           enum: ['shared', 'worktree'],
           description: 'shared = 共享工作区；worktree = git worktree 隔离（非 git 工作区自动回退）',
         },
+        remote: {
+          type: 'string',
+          description: '可选：已配置的远程 agent id。传了就把任务派到那台机器执行（P4-8）。',
+        },
       },
       required: ['description', 'prompt'],
     },
@@ -599,23 +717,99 @@ async function main(): Promise<void> {
         return { content: 'task 需要所属会话', isError: true, error: { code: 'NO_SESSION', message: 'no session' } }
       }
       const depth = getAgentDepth(parentSessionId)
-      if (depth >= 2) {
+      // P1-9：嵌套深度可配置（默认 2，上限 4）。复杂任务需要「规划者 →
+      // 分解者 → 执行者」三层；超过上限时降级为「在当前层顺序执行」而不是
+      // 直接报错，避免整个任务因为一次嵌套而失败。
+      const maxDepth = subagentMaxDepth()
+      if (depth >= maxDepth) {
         return {
-          content: '子智能体嵌套过深（最多 2 层）',
+          content: `子智能体嵌套过深（最多 ${maxDepth} 层）。请把这一步交给当前层直接完成，或拆成多个平级子任务。`,
           isError: true,
-          error: { code: 'TASK_DEPTH_LIMIT', message: 'depth limit' },
+          error: { code: 'TASK_DEPTH_LIMIT', message: `depth limit ${maxDepth}` },
         }
       }
       const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
       if (prompt.length === 0) {
         return { content: 'task 需要 prompt', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'prompt required' } }
       }
+      // P4-8：远程 agent。`remote` 指定已配置的远端 agent id，任务派到那台机器
+      // 执行，结果回传。与本地子代理走同一条 `task` 入口，模型不需要知道区别。
+      if (typeof args.remote === 'string' && args.remote.trim().length > 0) {
+        const result = await runRemoteTask({
+          agentId: args.remote.trim(),
+          prompt,
+          ...(typeof args.context === 'string' ? { context: args.context } : {}),
+          ...(Array.isArray(args.tools)
+            ? { tools: args.tools.filter((item): item is string => typeof item === 'string') }
+            : {}),
+          resolveToken: (ref) => (ref === undefined ? undefined : credentials.resolve(ref)),
+        })
+        if (!result.ok) {
+          return {
+            content: `远程任务失败：${result.error ?? '未知原因'}`,
+            isError: true,
+            error: { code: 'REMOTE_TASK_FAILED', message: result.error ?? 'remote task failed' },
+            output: result,
+          }
+        }
+        return {
+          output: result,
+          content: result.text ?? '（远端任务完成，无输出）',
+        }
+      }
       const selection = sessions.currentSelection(parentSessionId)
-      const template = typeof args.template === 'string' ? findSubagentTemplate(args.template) : undefined
-      const tools =
+      // P4-6：模板名先在内置 / 用户模板里找，找不到再看项目里的
+      // `.wexora/agents/*.md`（兼容 `.claude/agents`）。这样团队可以把
+      // 「项目专用子代理」提交进仓库共享。
+      const template =
+        typeof args.template === 'string'
+          ? findSubagentTemplate(args.template) ??
+            (() => {
+              const cwd = sessions.cwdOf(parentSessionId)
+              if (cwd === undefined) return undefined
+              const file = findAgentFile(cwd, args.template as string)
+              if (file === undefined) return undefined
+              return {
+                id: `file-${file.name}`,
+                name: file.name,
+                description: file.description,
+                prompt: file.prompt,
+                ...(file.tools === undefined ? {} : { tools: file.tools }),
+                ...(file.maxTurns === undefined ? {} : { maxTurns: file.maxTurns }),
+                writeScope: undefined,
+                sandbox: undefined,
+                builtin: false,
+              }
+            })()
+          : undefined
+      const declaredTools =
         Array.isArray(args.tools) && args.tools.length > 0
           ? args.tools.filter((item): item is string => typeof item === 'string')
           : template?.tools
+      // P1-8：子智能体能力 = 父能力 ∩ 声明能力。父能力是硬边界，声明超出时
+      // 降级并打日志，不报错。
+      const parentCaps: SubagentCapabilities = {
+        ...(sessions.toolAllowlistOf(parentSessionId) === undefined
+          ? {}
+          : { tools: sessions.toolAllowlistOf(parentSessionId) }),
+        maxTurns: 8,
+      }
+      const declaredCaps: SubagentCapabilities = {
+        ...(declaredTools === undefined ? {} : { tools: declaredTools }),
+        ...(typeof args.maxTurns === 'number'
+          ? { maxTurns: args.maxTurns }
+          : template?.maxTurns === undefined
+            ? {}
+            : { maxTurns: template.maxTurns }),
+        ...(template?.writeScope === undefined ? {} : { writeScope: template.writeScope }),
+        ...(template?.sandbox === undefined ? {} : { sandbox: template.sandbox }),
+      }
+      const caps = intersectCapabilities(parentCaps, declaredCaps)
+      if (isNarrowed(parentCaps, declaredCaps)) {
+        console.warn(
+          `[wexora-server] 子智能体「${template?.name ?? 'task'}」声明的能力被父会话收窄：${JSON.stringify(caps)}`,
+        )
+      }
       try {
         const result = await subagents.runAndWait(parentSessionId, prompt, {
           selection,
@@ -630,7 +824,9 @@ async function main(): Promise<void> {
             : template === undefined
               ? {}
               : { role: template.name }),
-          ...(tools === undefined ? {} : { toolAllowlist: tools }),
+          ...(caps.tools === undefined ? {} : { toolAllowlist: caps.tools }),
+          ...(caps.maxTurns === undefined ? {} : { maxTurns: caps.maxTurns }),
+          ...(caps.writeScope === undefined ? {} : { writeScope: caps.writeScope }),
           ...(typeof args.retry === 'number' ? { retry: args.retry } : {}),
           ...(typeof args.maxTokens === 'number' ? { maxTokens: args.maxTokens } : {}),
           ...(args.isolation === 'worktree' ? { isolation: 'worktree' as const } : {}),
@@ -905,7 +1101,7 @@ async function main(): Promise<void> {
       if (memory === undefined) {
         return { content: '记忆服务不可用', isError: true, error: { code: 'MEMORY_UNAVAILABLE', message: 'memory unavailable' } }
       }
-      const target = typeof args.path === 'string' ? args.path : ''
+      const target = registry.resolvePath(typeof args.path === 'string' ? args.path : '')
       if (target.trim().length === 0) {
         return { content: 'path 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'path required' } }
       }
@@ -924,42 +1120,221 @@ async function main(): Promise<void> {
 
   registry.register({
     name: 'office_write',
-    description: '生成办公文件：docx（段落 / 标题）或 csv（二维表）。',
+    description:
+      '生成办公文件：docx（段落 / 标题 / 表格）、csv（二维表）、xlsx（多 sheet 表格）或 pptx（幻灯片）。' +
+      'docx 用 paragraphs 数组，每项 { text, heading?, bold?, italic?, size?, color?, align?, list?, spaceBefore?, spaceAfter? }，也可传 { type:"table", headers, rows } 或 { type:"pagebreak" }。' +
+      'xlsx 用 sheets 数组，每项 { name, headers?, rows, widths?, freezeHeader? }。' +
+      'pptx 用 slides 数组，每项 { title, subtitle?, bullets?, body?, layout?, leftTitle?, left?, rightTitle?, right?, quote?, author?, steps? }；' +
+      'layout 可选 cover / section / content / quote / two-col / timeline / compare / closing（默认第一张 cover，其余 content）。' +
+      'theme 可选 ' + Object.keys(PPTX_THEMES).join(' / ') + '（默认 dark-tech；培训/宣讲推荐 dark-tech 或 business，学术推荐 academic，创意推荐 gradient）。' +
+      'preset 可选 training / pitch / report / academic，按位置自动分配版式。',
     inputSchema: {
       type: 'object',
       properties: {
         path: { type: 'string' },
-        format: { type: 'string', enum: ['docx', 'csv'] },
+        format: { type: 'string', enum: ['docx', 'csv', 'xlsx', 'pptx'] },
+        theme: { type: 'string', enum: Object.keys(PPTX_THEMES), description: 'pptx 模板（默认 dark-tech）' },
+        preset: {
+          type: 'string',
+          enum: ['training', 'pitch', 'report', 'academic'],
+          description: '一键版式预设：按位置自动分配 cover / section / compare / timeline / closing 等版式；显式 layout 优先',
+        },
         paragraphs: {
           type: 'array',
-          description: 'docx 段落',
+          description: 'docx 内容块：段落 / 标题 / 表格 / 分页',
           items: {
             type: 'object',
             properties: {
               text: { type: 'string' },
               heading: { type: 'boolean' },
+              bold: { type: 'boolean' },
+              italic: { type: 'boolean' },
+              size: { type: 'integer', description: '字号（半磅，32 = 16pt）' },
+              color: { type: 'string', description: '十六进制颜色（不含 #）' },
+              align: { type: 'string', enum: ['left', 'center', 'right', 'justify'] },
+              list: { type: 'string', enum: ['bullet', 'number'] },
+              spaceBefore: { type: 'integer' },
+              spaceAfter: { type: 'integer' },
+              type: { type: 'string', enum: ['table', 'pagebreak'] },
+              headers: { type: 'array', items: { type: 'string' } },
+              rows: { type: 'array', items: { type: 'array', items: {} } },
             },
             required: ['text'],
           },
         },
         rows: { type: 'array', description: 'csv 二维表', items: { type: 'array', items: {} } },
+        sheets: {
+          type: 'array',
+          description: 'xlsx 工作表',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              headers: { type: 'array', items: { type: 'string' } },
+              rows: { type: 'array', items: { type: 'array', items: {} } },
+              widths: { type: 'array', items: { type: 'number' } },
+              freezeHeader: { type: 'boolean' },
+            },
+            required: ['name', 'rows'],
+          },
+        },
+        slides: {
+          type: 'array',
+          description: 'pptx 幻灯片',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              subtitle: { type: 'string' },
+              bullets: { type: 'array', items: { type: 'string' } },
+              body: { type: 'string' },
+              layout: { type: 'string', enum: ['cover', 'section', 'content', 'quote', 'two-col', 'timeline', 'compare', 'table', 'closing'] },
+              leftTitle: { type: 'string' },
+              left: { type: 'array', items: { type: 'string' } },
+              rightTitle: { type: 'string' },
+              right: { type: 'array', items: { type: 'string' } },
+              quote: { type: 'string' },
+              author: { type: 'string' },
+              steps: { type: 'array', items: { type: 'string' } },
+              table: {
+                type: 'object',
+                properties: {
+                  headers: { type: 'array', items: { type: 'string' } },
+                  rows: { type: 'array', items: { type: 'array', items: {} } },
+                },
+              },
+            },
+            required: ['title'],
+          },
+        },
       },
       required: ['path', 'format'],
     },
     run: async (args) => {
-      const target = typeof args.path === 'string' ? args.path : ''
-      const format = args.format === 'csv' ? 'csv' : 'docx'
+      const target = registry.resolvePath(typeof args.path === 'string' ? args.path : '')
+      const format =
+        args.format === 'csv' ? 'csv' : args.format === 'pptx' ? 'pptx' : args.format === 'xlsx' ? 'xlsx' : 'docx'
       try {
         if (format === 'docx') {
           const paragraphs = Array.isArray(args.paragraphs)
             ? args.paragraphs
-                .filter((item): item is { text: string; heading?: boolean } => {
-                  return item !== null && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string'
+                .filter((item): item is Record<string, unknown> => {
+                  return item !== null && typeof item === 'object'
                 })
-                .map((item) => ({ text: item.text, ...(item.heading === true ? { heading: true } : {}) }))
+                .map((item) => {
+                  const text = typeof item.text === 'string' ? item.text : ''
+                  const type = item.type === 'table' ? 'table' : item.type === 'pagebreak' ? 'pagebreak' : undefined
+                  if (type === 'pagebreak') return { type: 'pagebreak' as const }
+                  if (type === 'table') {
+                    return {
+                      type: 'table' as const,
+                      headers: Array.isArray(item.headers) ? item.headers.map((value) => String(value ?? '')) : [],
+                      rows: Array.isArray(item.rows)
+                        ? item.rows.map((row) => (Array.isArray(row) ? row.map((cell) => String(cell ?? '')) : [String(row ?? '')]))
+                        : [],
+                    }
+                  }
+                  const align = item.align === 'center' || item.align === 'right' || item.align === 'justify' ? item.align : undefined
+                  const list = item.list === 'bullet' || item.list === 'number' ? item.list : undefined
+                  return {
+                    text,
+                    ...(item.heading === true ? { heading: true } : {}),
+                    ...(item.bold === true ? { bold: true } : {}),
+                    ...(item.italic === true ? { italic: true } : {}),
+                    ...(typeof item.size === 'number' ? { size: item.size } : {}),
+                    ...(typeof item.color === 'string' ? { color: item.color } : {}),
+                    ...(align === undefined ? {} : { align }),
+                    ...(list === undefined ? {} : { list }),
+                    ...(typeof item.spaceBefore === 'number' ? { spaceBefore: item.spaceBefore } : {}),
+                    ...(typeof item.spaceAfter === 'number' ? { spaceAfter: item.spaceAfter } : {}),
+                  }
+                })
             : []
           writeDocx(target, paragraphs)
           return { output: { path: target, format, paragraphs: paragraphs.length }, content: `已生成 DOCX：${target}` }
+        }
+        if (format === 'xlsx') {
+          const sheets: XlsxSheet[] = Array.isArray(args.sheets)
+            ? args.sheets
+                .filter((item): item is Record<string, unknown> => item !== null && typeof item === 'object')
+                .map((item, index) => ({
+                  name: typeof item.name === 'string' && item.name.length > 0 ? item.name : `Sheet${index + 1}`,
+                  ...(Array.isArray(item.headers) ? { headers: item.headers.map((value) => String(value ?? '')) } : {}),
+                  rows: Array.isArray(item.rows)
+                    ? item.rows.map((row) => (Array.isArray(row) ? row.map((cell) => (typeof cell === 'number' ? cell : String(cell ?? ''))) : [String(row ?? '')]))
+                    : [],
+                  ...(Array.isArray(item.widths)
+                    ? { widths: item.widths.filter((value): value is number => typeof value === 'number' && Number.isFinite(value)) }
+                    : {}),
+                  ...(item.freezeHeader === false ? { freezeHeader: false } : {}),
+                }))
+            : []
+          if (sheets.length === 0) {
+            return { content: 'sheets 不能为空（xlsx 至少需要一个工作表）', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'sheets required' } }
+          }
+          writeXlsx(target, sheets)
+          return {
+            output: { path: target, format, sheets: sheets.length, rows: sheets.reduce((sum, sheet) => sum + sheet.rows.length, 0) },
+            content: `已生成 XLSX：${target}（${sheets.length} 个工作表）`,
+          }
+        }
+        if (format === 'pptx') {
+          const slides = Array.isArray(args.slides)
+            ? args.slides
+                .filter((item): item is Record<string, unknown> => {
+                  return item !== null && typeof item === 'object' && typeof (item as { title?: unknown }).title === 'string'
+                })
+                .map((item) => {
+                  const strings = (key: string): string[] | undefined =>
+                    Array.isArray(item[key])
+                      ? (item[key] as unknown[]).filter((value): value is string => typeof value === 'string')
+                      : undefined
+                  const text = (key: string): string | undefined =>
+                    typeof item[key] === 'string' ? (item[key] as string) : undefined
+                  const layout = text('layout')
+                  return {
+                    title: item.title as string,
+                    ...(text('subtitle') === undefined ? {} : { subtitle: text('subtitle')! }),
+                    ...(strings('bullets') === undefined ? {} : { bullets: strings('bullets')! }),
+                    ...(text('body') === undefined ? {} : { body: text('body')! }),
+                    ...(layout === undefined ? {} : { layout: layout as PptxSlide['layout'] }),
+                    ...(text('leftTitle') === undefined ? {} : { leftTitle: text('leftTitle')! }),
+                    ...(strings('left') === undefined ? {} : { left: strings('left')! }),
+                    ...(text('rightTitle') === undefined ? {} : { rightTitle: text('rightTitle')! }),
+                    ...(strings('right') === undefined ? {} : { right: strings('right')! }),
+                    ...(text('quote') === undefined ? {} : { quote: text('quote')! }),
+                    ...(text('author') === undefined ? {} : { author: text('author')! }),
+                    ...(strings('steps') === undefined ? {} : { steps: strings('steps')! }),
+                    ...(item.table !== null && typeof item.table === 'object'
+                      ? {
+                          table: {
+                            headers: Array.isArray((item.table as Record<string, unknown>).headers)
+                              ? ((item.table as Record<string, unknown>).headers as unknown[]).map((value) => String(value ?? ''))
+                              : [],
+                            rows: Array.isArray((item.table as Record<string, unknown>).rows)
+                              ? ((item.table as Record<string, unknown>).rows as unknown[]).map((row) =>
+                                  Array.isArray(row) ? row.map((cell) => (typeof cell === 'number' ? cell : String(cell ?? ''))) : [String(row ?? '')],
+                                )
+                              : [],
+                          },
+                        }
+                      : {}),
+                  }
+                })
+            : []
+          if (slides.length === 0) {
+            return { content: 'slides 不能为空（pptx 至少需要一张幻灯片）', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'slides required' } }
+          }
+          const theme = typeof args.theme === 'string' && args.theme in PPTX_THEMES ? (args.theme as keyof typeof PPTX_THEMES) : 'dark-tech'
+          const preset =
+            args.preset === 'training' || args.preset === 'pitch' || args.preset === 'report' || args.preset === 'academic'
+              ? (args.preset as PptxPreset)
+              : undefined
+          writePptx(target, slides, theme, preset)
+          return {
+            output: { path: target, format, slides: slides.length, theme, ...(preset === undefined ? {} : { preset }) },
+            content: `已生成 PPTX：${target}（${slides.length} 页，模板 ${PPTX_THEMES[theme].name}${preset === undefined ? '' : `，预设 ${preset}`}）`,
+          }
         }
         const rows = Array.isArray(args.rows)
           ? args.rows.map((row) => (Array.isArray(row) ? row.map((cell) => String(cell ?? '')) : [String(row ?? '')]))
@@ -991,7 +1366,7 @@ async function main(): Promise<void> {
       required: ['path', 'labels', 'values'],
     },
     run: async (args) => {
-      const target = typeof args.path === 'string' ? args.path : ''
+      const target = registry.resolvePath(typeof args.path === 'string' ? args.path : '')
       const labels = Array.isArray(args.labels) ? args.labels.map((item) => String(item)) : []
       const values = Array.isArray(args.values) ? args.values.map((item) => Number(item)).filter((item) => Number.isFinite(item)) : []
       if (labels.length === 0 || values.length === 0) {
@@ -1018,13 +1393,16 @@ async function main(): Promise<void> {
 
   registry.register({
     name: 'notebook_exec',
-    description: '在临时目录执行 Python / Node 代码，返回 stdout / stderr / 退出码。',
+    description:
+      '执行 Python / Node 代码，返回 stdout / stderr / 退出码。默认在 <dataDir>/notebook 临时目录运行；' +
+      '传 cwd（相对工作区根）可在工作区内运行，脚本里写出的文件会直接落到工作区。',
     inputSchema: {
       type: 'object',
       properties: {
         language: { type: 'string', enum: ['python', 'node'] },
         code: { type: 'string' },
         timeout_ms: { type: 'integer', minimum: 1000, maximum: 120000 },
+        cwd: { type: 'string', description: '可选：工作目录，相对工作区根；不传用临时目录' },
       },
       required: ['language', 'code'],
     },
@@ -1035,10 +1413,12 @@ async function main(): Promise<void> {
         return { content: 'code 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'code required' } }
       }
       try {
+        const cwd = typeof args.cwd === 'string' && args.cwd.trim().length > 0 ? registry.resolvePath(args.cwd) : undefined
         const result = await runNotebook({
           language,
           code,
           ...(typeof args.timeout_ms === 'number' ? { timeoutMs: args.timeout_ms } : {}),
+          ...(cwd === undefined ? {} : { cwd }),
         })
         return {
           output: result,
@@ -1066,14 +1446,16 @@ async function main(): Promise<void> {
       required: ['path'],
     },
     run: async (args) => {
-      const target = typeof args.path === 'string' ? args.path : ''
+      const target = registry.resolvePath(typeof args.path === 'string' ? args.path : '')
       if (target.trim().length === 0) {
         return { content: 'path 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'path required' } }
       }
       const result = await runOcr(target)
       return {
         output: result,
-        content: result.available ? result.text : `OCR 不可用：${result.error ?? ''}`,
+        content: result.available
+          ? result.text
+          : `OCR 不可用：${result.error ?? ''}；可改用 view_image 让视觉模型直接看图`,
         ...(result.available ? {} : { isError: true, error: { code: 'OCR_UNAVAILABLE', message: result.error ?? 'tesseract unavailable' } }),
       }
     },
@@ -1095,7 +1477,7 @@ async function main(): Promise<void> {
       required: ['path', 'title', 'start', 'end'],
     },
     run: async (args) => {
-      const target = typeof args.path === 'string' ? args.path : ''
+      const target = registry.resolvePath(typeof args.path === 'string' ? args.path : '')
       const title = typeof args.title === 'string' ? args.title : ''
       const start = typeof args.start === 'string' ? args.start : ''
       const end = typeof args.end === 'string' ? args.end : ''
@@ -1136,7 +1518,7 @@ async function main(): Promise<void> {
       required: ['path', 'to', 'subject', 'body'],
     },
     run: async (args) => {
-      const target = typeof args.path === 'string' ? args.path : ''
+      const target = registry.resolvePath(typeof args.path === 'string' ? args.path : '')
       const to = typeof args.to === 'string' ? args.to : ''
       const subject = typeof args.subject === 'string' ? args.subject : ''
       const body = typeof args.body === 'string' ? args.body : ''
@@ -1189,7 +1571,7 @@ async function main(): Promise<void> {
       required: ['path', 'elements'],
     },
     run: async (args) => {
-      const target = typeof args.path === 'string' ? args.path : ''
+      const target = registry.resolvePath(typeof args.path === 'string' ? args.path : '')
       const width = typeof args.width === 'number' ? args.width : 800
       const height = typeof args.height === 'number' ? args.height : 600
       const elements = Array.isArray(args.elements) ? args.elements : []
@@ -1271,7 +1653,7 @@ async function main(): Promise<void> {
       required: ['path'],
     },
     run: async (args) => {
-      const target = typeof args.path === 'string' ? args.path : ''
+      const target = registry.resolvePath(typeof args.path === 'string' ? args.path : '')
       if (target.trim().length === 0) {
         return { content: 'path 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'path required' } }
       }
@@ -1405,8 +1787,8 @@ async function main(): Promise<void> {
       required: ['path'],
     },
     run: async (args) => {
-      const target = typeof args.path === 'string' ? args.path : ''
-      const output = typeof args.output === 'string' && args.output.length > 0 ? args.output : target
+      const target = registry.resolvePath(typeof args.path === 'string' ? args.path : '')
+      const output = typeof args.output === 'string' && args.output.length > 0 ? registry.resolvePath(args.output) : target
       if (target.length === 0) {
         return { content: 'path 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'path required' } }
       }
@@ -1582,7 +1964,7 @@ async function main(): Promise<void> {
     run: async (args) => {
       const result = await generateImage({
         prompt: typeof args.prompt === 'string' ? args.prompt : '',
-        path: typeof args.path === 'string' ? args.path : '',
+        path: registry.resolvePath(typeof args.path === 'string' ? args.path : ''),
         ...(typeof args.model === 'string' ? { model: args.model } : {}),
         ...(typeof args.size === 'string' ? { size: args.size } : {}),
       })
@@ -1663,6 +2045,8 @@ async function main(): Promise<void> {
   const serviceCtors = await loadOptionalServiceCtors()
 
   let sessionsRef: SessionService | undefined
+  let botsRef: BotService | undefined
+  let connectorsRef: BotConnectorService | undefined
 
   const memory =
     serviceCtors.memory === undefined ? undefined : new serviceCtors.memory()
@@ -1696,6 +2080,505 @@ async function main(): Promise<void> {
     })
   }
 
+  // ---------------------------------------------------------- git 安全网（P0-3）
+  // 之前 agent 改坏了代码只能靠编辑器撤销或备份还原。这里补上最小可用的一套：
+  // 只读的 status / diff / log，需审批的 commit / restore，以及回合快照。
+  // 全部走 `execFile` + 参数数组，不拼 shell 字符串。
+  const gitFailure = (code: string, message: string): { content: string; isError: true; error: { code: string; message: string } } => ({
+    content: message,
+    isError: true,
+    error: { code, message },
+  })
+
+  const gitRun = async <T>(fn: () => Promise<T>): Promise<T | { content: string; isError: true; error: { code: string; message: string } }> => {
+    try {
+      return await fn()
+    } catch (error) {
+      const code = error instanceof gitService.GitError ? 'GIT_FAILED' : 'GIT_UNAVAILABLE'
+      return gitFailure(code, error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  registry.register({
+    name: 'git_status',
+    description: '查看工作区的 git 状态：当前分支、与上游的领先/落后、改动文件列表（含未跟踪）。只读，不需要审批。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    run: async () => {
+      const cwd = registry.workspaceRoot()
+      if (!(await gitService.isGitRepo(cwd))) return gitFailure('NOT_A_GIT_REPO', '当前工作区不是 git 仓库')
+      const result = await gitRun(() => gitService.status(cwd))
+      if ('isError' in result) return result
+      const lines = result.entries.map((entry) => `${entry.code} ${entry.path}`)
+      return {
+        output: result,
+        content: result.dirty ? lines.join('\n') : '（工作区干净）',
+      }
+    },
+  })
+
+  registry.register({
+    name: 'git_diff',
+    description:
+      '查看 git 差异（unified diff）。参数 path 可选，限定单个文件；staged 为 true 时看已暂存的差异；ref 可指定比较的提交。只读，不需要审批。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: '限定文件（相对工作区根）' },
+        staged: { type: 'boolean', description: '看已暂存的差异' },
+        ref: { type: 'string', description: '与某个提交比较' },
+        context: { type: 'number', description: '上下文行数，默认 3' },
+      },
+      additionalProperties: false,
+    },
+    run: async (args) => {
+      const cwd = registry.workspaceRoot()
+      if (!(await gitService.isGitRepo(cwd))) return gitFailure('NOT_A_GIT_REPO', '当前工作区不是 git 仓库')
+      const paths: string[] = []
+      if (typeof args.path === 'string' && args.path.trim().length > 0) {
+        registry.resolvePath(args.path) // 越界校验
+        paths.push(args.path.trim())
+      }
+      const result = await gitRun(() =>
+        gitService.diff({
+          cwd,
+          ...(args.staged === true ? { staged: true } : {}),
+          ...(typeof args.ref === 'string' && args.ref.trim().length > 0 ? { ref: args.ref.trim() } : {}),
+          ...(typeof args.context === 'number' ? { context: args.context } : {}),
+          ...(paths.length === 0 ? {} : { paths }),
+        }),
+      )
+      if (typeof result !== 'string') return result
+      return {
+        output: { diff: result, changed: result.length > 0 },
+        content: result.length === 0 ? '（没有差异）' : result,
+      }
+    },
+  })
+
+  registry.register({
+    name: 'git_log',
+    description: '查看 git 提交历史（最近 limit 条，默认 20）。只读，不需要审批。',
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'number', description: '条数，默认 20，上限 500' } },
+      additionalProperties: false,
+    },
+    run: async (args) => {
+      const cwd = registry.workspaceRoot()
+      if (!(await gitService.isGitRepo(cwd))) return gitFailure('NOT_A_GIT_REPO', '当前工作区不是 git 仓库')
+      const limit = typeof args.limit === 'number' ? args.limit : 20
+      const result = await gitRun(() => gitService.log(cwd, limit))
+      if ('isError' in result) return result
+      const lines = result.map((entry) => `${entry.shortHash} ${entry.subject} (${entry.author})`)
+      return { output: { entries: result }, content: lines.join('\n') || '（没有提交）' }
+    },
+  })
+
+  registry.register({
+    name: 'git_checkpoint',
+    description:
+      '给当前 HEAD 打一个回合快照（只写 refs/wexora/checkpoints/<label>，不改工作区、不产生提交）。' +
+      '之后可以用 git_restore 回到这个快照。label 缺省为 checkpoint-<时间戳>。',
+    inputSchema: {
+      type: 'object',
+      properties: { label: { type: 'string', description: '快照名' } },
+      additionalProperties: false,
+    },
+    run: async (args) => {
+      const cwd = registry.workspaceRoot()
+      if (!(await gitService.isGitRepo(cwd))) return gitFailure('NOT_A_GIT_REPO', '当前工作区不是 git 仓库')
+      if (!(await gitService.hasCommits(cwd))) return gitFailure('GIT_NO_COMMITS', '仓库还没有任何提交，无法打快照')
+      const label =
+        typeof args.label === 'string' && args.label.trim().length > 0
+          ? args.label.trim().replace(/[^A-Za-z0-9._-]+/g, '-')
+          : `checkpoint-${Date.now()}`
+      const result = await gitRun(() => gitService.checkpoint(cwd, label))
+      if ('isError' in result) return result
+      return { output: result, content: `已记录快照 ${result.ref} → ${result.hash.slice(0, 8)}` }
+    },
+  })
+
+  registry.register({
+    name: 'git_commit',
+    description:
+      '把工作区改动提交到当前分支。message 必填；paths 可选，不传则提交全部改动（git add -A）。' +
+      '这是写操作，需要人工审批。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        message: { type: 'string', description: '提交信息' },
+        paths: { type: 'array', items: { type: 'string' }, description: '只提交这些文件（相对工作区根）' },
+      },
+      required: ['message'],
+      additionalProperties: false,
+    },
+    run: async (args) => {
+      const cwd = registry.workspaceRoot()
+      if (!(await gitService.isGitRepo(cwd))) return gitFailure('NOT_A_GIT_REPO', '当前工作区不是 git 仓库')
+      const message = typeof args.message === 'string' ? args.message.trim() : ''
+      if (message.length === 0) return gitFailure('INVALID_TOOL_ARGS', 'message 不能为空')
+      const paths: string[] = []
+      if (Array.isArray(args.paths)) {
+        for (const item of args.paths) {
+          if (typeof item !== 'string' || item.trim().length === 0) continue
+          registry.resolvePath(item)
+          paths.push(item.trim())
+        }
+      }
+      const result = await gitRun(() => gitService.commit(cwd, message, paths.length === 0 ? undefined : paths))
+      if ('isError' in result) return result
+      return { output: result, content: `已提交 ${result.hash}：${result.summary}` }
+    },
+  })
+
+  registry.register({
+    name: 'git_restore',
+    description:
+      '把工作区文件恢复到某个提交（默认 HEAD）。只恢复已跟踪的文件，不会删除未跟踪文件。' +
+      '这是写操作，需要人工审批。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paths: { type: 'array', items: { type: 'string' }, description: '要恢复的文件（相对工作区根）' },
+        ref: { type: 'string', description: '目标提交，默认 HEAD' },
+      },
+      required: ['paths'],
+      additionalProperties: false,
+    },
+    run: async (args) => {
+      const cwd = registry.workspaceRoot()
+      if (!(await gitService.isGitRepo(cwd))) return gitFailure('NOT_A_GIT_REPO', '当前工作区不是 git 仓库')
+      const paths: string[] = []
+      if (Array.isArray(args.paths)) {
+        for (const item of args.paths) {
+          if (typeof item !== 'string' || item.trim().length === 0) continue
+          registry.resolvePath(item)
+          paths.push(item.trim())
+        }
+      }
+      if (paths.length === 0) return gitFailure('INVALID_TOOL_ARGS', 'paths 不能为空')
+      const ref = typeof args.ref === 'string' && args.ref.trim().length > 0 ? args.ref.trim() : 'HEAD'
+      const result = await gitRun(() => gitService.restore(cwd, paths, ref))
+      if ('isError' in result) return result
+      return { output: result, content: `已恢复 ${result.restored.length} 个文件到 ${ref}` }
+    },
+  })
+
+  registry.register({
+    name: 'git_merge_worktree',
+    description:
+      '把子智能体 worktree 的改动合并回主工作区。path 是 worktree 目录（由 task 工具的 isolation:"worktree" 创建）。' +
+      'worktree 里有未提交改动会先提交；冲突时回滚合并并返回冲突文件列表。这是写操作，需要人工审批。',
+    inputSchema: {
+      type: 'object',
+      properties: { path: { type: 'string', description: 'worktree 目录' } },
+      required: ['path'],
+      additionalProperties: false,
+    },
+    run: async (args) => {
+      const cwd = registry.workspaceRoot()
+      const target = typeof args.path === 'string' ? args.path.trim() : ''
+      if (target.length === 0) return gitFailure('INVALID_TOOL_ARGS', 'path 不能为空')
+      // worktree 在 dataDir 下，不在工作区内；只允许 dataDir 下的 worktree 目录。
+      const allowedRoots = [
+        path.join(dataDir(), 'subagent-worktrees'),
+        path.join(dataDir(), 'bots'),
+      ]
+      const resolved = path.resolve(target)
+      const allowed = allowedRoots.some((root) => resolved === root || resolved.startsWith(`${root}${path.sep}`))
+      if (!allowed) return gitFailure('PATH_OUT_OF_BOUNDS', `只允许合并 dataDir 下的 worktree：${target}`)
+      const result = await gitRun(() => Promise.resolve(worktreeService.mergeWorktree(cwd, resolved)))
+      if ('isError' in result) return result
+      if (!result.ok) {
+        return {
+          content: `合并失败：${result.reason ?? '未知原因'}${result.conflicts === undefined ? '' : `\n冲突文件：\n${result.conflicts.join('\n')}`}`,
+          isError: true,
+          error: { code: 'MERGE_CONFLICT', message: result.reason ?? '合并冲突' },
+          output: result,
+        }
+      }
+      return { output: result, content: `已合并到主工作区${result.commit === undefined ? '' : `（${result.commit.slice(0, 8)}）`}` }
+    },
+  })
+
+  // ---------------------------------------------------------- 交互式 PTY（P2-3）
+  // `run_command` 是「发起 → 等结束」，处理不了登录提示 / 确认问答 / REPL。
+  // 这里给 agent 一个持久 shell：start → send / read / expect → kill。
+  registry.register({
+    name: 'run_interactive',
+    description:
+      '在持久 PTY 里执行需要交互的命令（登录提示、确认问答、REPL、TUI）。' +
+      'action=start 启动会话并返回 id；action=send 写入输入；action=read 读自上次读取以来的输出；' +
+      'action=expect 等待输出里出现正则；action=kill 终止；action=list 列出会话。' +
+      '与 run_command 的区别：run_command 适合一次性命令，这个适合需要来回交互的命令。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['start', 'send', 'read', 'expect', 'kill', 'list'] },
+        id: { type: 'string', description: '会话 id（start 返回）' },
+        command: { type: 'string', description: 'start：要执行的命令（留空则只开一个 shell）' },
+        cwd: { type: 'string', description: 'start：工作目录，相对工作区根' },
+        shell: { type: 'string', description: 'start：shell 路径（默认系统 shell）' },
+        data: { type: 'string', description: 'send：要写入的输入（换行请显式加 \\n）' },
+        pattern: { type: 'string', description: 'expect：正则' },
+        timeout_ms: { type: 'number', description: 'expect：超时毫秒，默认 30000' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    run: async (args) => {
+      const action = str(args.action)
+      try {
+        if (action === 'list') {
+          return {
+            output: { sessions: ptyService.listPty().map((item) => ({ id: item.id, shell: item.shell, cwd: item.cwd, exitCode: item.exitCode })) },
+            content: ptyService.listPty().length === 0 ? '（没有交互式会话）' : ptyService.listPty().map((item) => `${item.id} ${item.shell} ${item.cwd}`).join('\n'),
+          }
+        }
+        if (action === 'start') {
+          const cwd = registry.resolvePath(str(args.cwd) || '.')
+          const shell = str(args.shell) || ptyService.ptyDefaultShell()
+          const command = str(args.command)
+          // 有 command 时用 `shell -c command` 起一个一次性交互会话。
+          const session = command.length === 0
+            ? ptyService.startPty({ cwd, shell })
+            : ptyService.startPty({ cwd, shell, env: { WEXORA_PTY_COMMAND: command } })
+          if (command.length > 0) {
+            // 让 shell 执行命令：`-c` 对 cmd / sh 都有效。
+            ptyService.writePty(session.id, `${command}\n`)
+          }
+          return {
+            output: { id: session.id, shell: session.shell, cwd: session.cwd },
+            content: `已启动交互式会话 ${session.id}（${session.shell}）`,
+          }
+        }
+        const id = str(args.id)
+        if (id.length === 0) throw new Error('id 不能为空')
+        if (action === 'send') {
+          ptyService.writePty(id, str(args.data))
+          return { output: { id, sent: str(args.data).length }, content: `已写入 ${str(args.data).length} 字符` }
+        }
+        if (action === 'read') {
+          const result = ptyService.readPty(id)
+          return {
+            output: { id, text: result.text, eof: result.eof },
+            content: result.text.length === 0 ? (result.eof ? '（会话已结束）' : '（暂无输出）') : result.text,
+          }
+        }
+        if (action === 'expect') {
+          const pattern = str(args.pattern)
+          if (pattern.length === 0) throw new Error('expect 需要 pattern')
+          const timeoutMs = typeof args.timeout_ms === 'number' ? args.timeout_ms : 30_000
+          const result = await ptyService.expectPty(id, new RegExp(pattern), timeoutMs)
+          return {
+            output: { id, matched: result.matched, text: result.text },
+            content: result.matched ? `已匹配（${timeoutMs}ms 内）\n${result.text}` : `未匹配（${timeoutMs}ms）\n${result.text}`,
+            ...(result.matched ? {} : { isError: true, error: { code: 'EXPECT_TIMEOUT', message: '等待匹配超时' } }),
+          }
+        }
+        if (action === 'kill') {
+          const killed = ptyService.killPty(id)
+          return { output: { id, killed }, content: killed ? `已终止 ${id}` : `会话不存在：${id}` }
+        }
+        throw new Error(`未知 action：${action}`)
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'PTY_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  // ---------------------------------------------------------- Notebook 单元格（P2-7）
+  // 之前的 notebook_exec 只能「跑一段代码」，没有单元格、没有状态延续。
+  // 这里补上 Jupyter 式模型：单元格 CRUD + 拼接执行（变量能跨格延续）。
+  const notebookSession = (): string => {
+    const sessionId = currentToolSession()
+    if (sessionId === undefined) throw new Error('notebook 需要所属会话')
+    return sessionId
+  }
+  registry.register({
+    name: 'notebook_open',
+    description: '打开（或创建）当前会话的 notebook。language 可选 python / node，默认 python。已存在时直接返回现有单元格。',
+    inputSchema: {
+      type: 'object',
+      properties: { language: { type: 'string', enum: ['python', 'node'] } },
+      additionalProperties: false,
+    },
+    run: async (args) => {
+      try {
+        const language = args.language === 'node' ? 'node' : 'python'
+        const notebook = notebooks.openNotebook(notebookSession(), language)
+        return {
+          output: { sessionId: notebook.sessionId, language: notebook.language, cells: notebook.cells },
+          content: `notebook 已打开（${notebook.language}，${notebook.cells.length} 个单元格）`,
+        }
+      } catch (error) {
+        return { content: String(error), isError: true, error: { code: 'NOTEBOOK_FAILED', message: String(error) } }
+      }
+    },
+  })
+  registry.register({
+    name: 'notebook_edit',
+    description:
+      '新增或修改单元格。传 cell_id 则修改该格；不传则新增（after 指定插到哪一格之后，缺省追加到末尾）。' +
+      'source 是代码文本。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cell_id: { type: 'string' },
+        source: { type: 'string' },
+        after: { type: 'string', description: '新增时：插到哪个单元格之后' },
+      },
+      required: ['source'],
+      additionalProperties: false,
+    },
+    run: async (args) => {
+      try {
+        const sessionId = notebookSession()
+        const source = str(args.source)
+        const cellId = str(args.cell_id)
+        const cell = cellId.length > 0
+          ? notebooks.updateCell(sessionId, cellId, source)
+          : notebooks.addCell(sessionId, source, str(args.after) || undefined)
+        return { output: { cell }, content: `单元格 ${cell.id} 已更新` }
+      } catch (error) {
+        return { content: String(error), isError: true, error: { code: 'NOTEBOOK_FAILED', message: String(error) } }
+      }
+    },
+  })
+  registry.register({
+    name: 'notebook_run',
+    description:
+      '执行一个单元格。会把它及之前所有格按顺序拼成一个脚本跑，所以前面格定义的变量在本格可用。' +
+      '返回本格的 stdout / stderr / 退出码。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cell_id: { type: 'string' },
+        timeout_ms: { type: 'number' },
+      },
+      required: ['cell_id'],
+      additionalProperties: false,
+    },
+    run: async (args) => {
+      try {
+        const sessionId = notebookSession()
+        const cellId = str(args.cell_id)
+        const cwd = sessions.cwdOf(sessionId)
+        const { cell, result } = await notebooks.runCell(sessionId, cellId, {
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(typeof args.timeout_ms === 'number' ? { timeoutMs: args.timeout_ms } : {}),
+        })
+        const output = [cell.stdout, cell.stderr].filter((part) => part.length > 0).join('\n')
+        return {
+          output: { cell, timedOut: result.timedOut },
+          content: output.length === 0 ? `（单元格 ${cell.id} 执行完成，无输出）` : output,
+          ...(cell.status === 'ok' ? {} : { isError: true, error: { code: 'CELL_FAILED', message: `退出码 ${cell.exitCode}` } }),
+        }
+      } catch (error) {
+        return { content: String(error), isError: true, error: { code: 'NOTEBOOK_FAILED', message: String(error) } }
+      }
+    },
+  })
+  registry.register({
+    name: 'notebook_list',
+    description: '列出当前会话 notebook 的单元格（含每格的源码、状态、输出）。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    run: async () => {
+      try {
+        const notebook = notebooks.getNotebook(notebookSession())
+        if (notebook === undefined) return { output: { cells: [] }, content: '（还没有 notebook，先 notebook_open）' }
+        const body = notebook.cells
+          .map((cell, index) => `[${index}] ${cell.id} (${cell.status})\n${cell.source}`)
+          .join('\n\n')
+        return {
+          output: { language: notebook.language, cells: notebook.cells },
+          content: body.length === 0 ? '（空 notebook）' : body,
+        }
+      } catch (error) {
+        return { content: String(error), isError: true, error: { code: 'NOTEBOOK_FAILED', message: String(error) } }
+      }
+    },
+  })
+  registry.register({
+    name: 'notebook_reset',
+    description: '清空 notebook 所有单元格的执行结果（保留源码），用于重跑。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    run: async () => {
+      try {
+        const notebook = notebooks.resetNotebook(notebookSession())
+        return { output: { cells: notebook.cells }, content: `已重置 ${notebook.cells.length} 个单元格` }
+      } catch (error) {
+        return { content: String(error), isError: true, error: { code: 'NOTEBOOK_FAILED', message: String(error) } }
+      }
+    },
+  })
+
+  // ---------------------------------------------------------- 语义代码检索（P2-5）
+  // `search_text` 是正则匹配，找「实现登录的函数」这类语义查询只能靠模型猜路径。
+  // 这里补一个轻量索引：按块算特征哈希向量，检索时余弦排序。
+  registry.register({
+    name: 'index_workspace',
+    description:
+      '为当前工作区建立语义索引（按文件 mtime 增量更新）。之后可以用 semantic_search 做「找实现某功能的代码」这类查询。' +
+      '索引存在 <dataDir>/index/ 下，不修改工作区。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    run: async () => {
+      try {
+        const root = registry.workspaceRoot()
+        const result = codeIndex.indexWorkspace(root)
+        return {
+          output: result,
+          content: `已索引 ${result.files} 个文件 / ${result.chunks} 个代码块（${result.durationMs}ms）${result.truncated ? '（达到块数上限，已截断）' : ''}`,
+        }
+      } catch (error) {
+        return { content: String(error), isError: true, error: { code: 'INDEX_FAILED', message: String(error) } }
+      }
+    },
+  })
+  registry.register({
+    name: 'semantic_search',
+    description:
+      '按语义搜索工作区代码（需要先 index_workspace）。query 用自然语言描述你要找什么，' +
+      '例如「处理用户登录鉴权的中间件」。返回最相关的代码块（文件 / 行号 / 片段 / 分数）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        limit: { type: 'number', description: '返回条数，默认 10，上限 50' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+    run: async (args) => {
+      try {
+        const query = str(args.query).trim()
+        if (query.length === 0) throw new Error('query 不能为空')
+        const limit = typeof args.limit === 'number' ? args.limit : 10
+        const { hits, indexed } = codeIndex.searchWorkspace(registry.workspaceRoot(), query, limit)
+        if (!indexed) {
+          return {
+            content: '还没有索引，先调用 index_workspace。',
+            isError: true,
+            error: { code: 'INDEX_MISSING', message: 'workspace not indexed' },
+          }
+        }
+        const body = hits
+          .map((hit) => `${hit.path}:${hit.startLine}-${hit.endLine} (score ${hit.score})\n${hit.text}`)
+          .join('\n\n')
+        return {
+          output: { query, count: hits.length, hits },
+          content: hits.length === 0 ? `（没有匹配「${query}」的代码块）` : body,
+        }
+      } catch (error) {
+        return { content: String(error), isError: true, error: { code: 'SEARCH_FAILED', message: String(error) } }
+      }
+    },
+  })
+
   /** 回退链：`agent-fallback-models` 的 `provider/model` 列表 + 默认模型。 */
   const fallbackModels = (): Array<{ provider: string; model: string }> => {
     const value = settings.value<{ models?: string }>('agent-fallback-models')
@@ -1716,6 +2599,30 @@ async function main(): Promise<void> {
 
   const executor: LlmExecutor = {
     chatStream: async function* (request) {
+      // E2E 专用：不连真实模型，第一步返回一个 read_file 工具调用，
+      // 第二步看到 tool 结果后返回最终文本。让 E2E 能覆盖完整工具循环。
+      if (process.env.WEXORA_E2E_MOCK === '1') {
+        const hasToolResult = request.messages.some((message) => message.role === 'tool')
+        if (!hasToolResult) {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: '我先读一下文件。' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: '我先读一下文件。' } }
+          yield { type: 'tool-call-delta', index: 1, id: 'call-e2e', name: 'read_file', argumentsDelta: '{"path":"e2e.txt"}' }
+          yield {
+            type: 'block-end',
+            index: 1,
+            block: { type: 'tool-call', id: 'call-e2e', name: 'read_file', arguments: '{"path":"e2e.txt"}' },
+          }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: '读到了。' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: '读到了。' } }
+        yield { type: 'usage', usage: { output_tokens: 5 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
       const run = (provider: string, model: string) => {
         const route = llm.resolveRoute(provider)
         return chatStream({
@@ -1746,9 +2653,11 @@ async function main(): Promise<void> {
 
       let lastFinish: LlmChunk | undefined
       let lastError: unknown
+      const primary = unique[0]
       for (const selection of unique) {
         let yielded = false
         let failed = false
+        let announced = false
         try {
           for await (const chunk of run(selection.provider, selection.model)) {
             // 首包前失败才允许切备用模型；已经吐过正文就不再重试，避免重复副作用。
@@ -1757,7 +2666,34 @@ async function main(): Promise<void> {
               lastFinish = chunk
               break
             }
-            if (chunk.type !== 'usage' && chunk.type !== 'finish') yielded = true
+            if (chunk.type !== 'usage' && chunk.type !== 'finish') {
+              if (!announced) {
+                announced = true
+                const isFallback =
+                  primary !== undefined &&
+                  (primary.provider !== selection.provider || primary.model !== selection.model)
+                const reasonText =
+                  lastError !== undefined
+                    ? lastError instanceof Error
+                      ? lastError.message
+                      : String(lastError)
+                    : lastFinish?.type === 'finish'
+                      ? lastFinish.reason.message
+                      : undefined
+                yield {
+                  type: 'model',
+                  provider: selection.provider,
+                  model: selection.model,
+                  ...(isFallback && primary !== undefined
+                    ? { fallbackFrom: `${primary.provider}/${primary.model}` }
+                    : {}),
+                  ...(isFallback && reasonText !== undefined && reasonText.length > 0
+                    ? { reason: reasonText }
+                    : {}),
+                }
+              }
+              yielded = true
+            }
             yield chunk
           }
         } catch (error) {
@@ -1797,7 +2733,26 @@ async function main(): Promise<void> {
           if (gate.code === 'TOOL_APPROVAL_REQUIRED' && plans !== undefined) {
             const reason = typeof gate.details?.reason === 'string' ? gate.details.reason : undefined
             sessionsRef?.setState(sessionId, 'waiting-approval')
-            const approval = plans.requestApproval({ sessionId, toolName: name, reason, arguments: args })
+            // P0-2：把影响面带进审批。用户点「允许」时看到的应该是
+            // 「哪一行变成了什么」，而不是只有工具名。dryRun 只做只读分析
+            // （读目标文件、算 diff、判风险），不会执行工具。
+            const preview = (() => {
+              try {
+                return registry.dryRun(name, args ?? {})
+              } catch {
+                return undefined
+              }
+            })()
+            const approval = plans.requestApproval({
+              sessionId,
+              toolName: name,
+              reason,
+              arguments: args,
+              ...(preview?.diff === undefined ? {} : { diff: preview.diff }),
+              ...(preview === undefined ? {} : { effects: preview.effects }),
+              ...(preview?.target === undefined ? {} : { target: preview.target }),
+              ...(preview?.risk === undefined ? {} : { risk: preview.risk }),
+            })
             const outcome = await plans.waitForApproval(approval.approvalId)
             sessionsRef?.setState(sessionId, 'running')
             if (outcome === 'timeout') {
@@ -1837,15 +2792,26 @@ async function main(): Promise<void> {
         // 同时把本会话的工作区根放进 ALS：文件类工具（read/write/edit/list/
         // glob/search/run_command）按会话工作区解析相对路径，而不是服务端 cwd。
         const toolRoot = sessionsRef?.cwdOf(sessionId)
+        // P1-8：子智能体的写范围（非空时写类工具只能落在这些目录内）。
+        const writeScope = sessionsRef?.writeScopeOf(sessionId)
         return runWithAccessModeSession(sessionId, () =>
           runWithQuestionSession(sessionId, () =>
-            runWithTodoSession(sessionId, () => runWithToolRoot(toolRoot, () => registry.run(name, args))),
+            runWithTodoSession(sessionId, () =>
+              runWithWriteScope(writeScope, () => runWithToolRoot(toolRoot, () => registry.run(name, args))),
+            ),
           ),
         )
       },
     },
     // 技能自带的 allowed-tools 收缩本轮工具面（全部命中技能都写了才约束）。
-    toolList: (text: string, workspacePath?: string) => filterTools(registry.list(), skills.allowedToolsFor(text, workspacePath)),
+    // bot 专属工具（bot_memory / bot_soul）只在 bot 会话出现。
+    toolList: (text: string, workspacePath?: string, sessionId?: string) => {
+      const isBotSession = sessionId !== undefined && sessionsRef?.botIdOf(sessionId) !== undefined
+      const tools = registry
+        .list()
+        .filter((tool) => (BOT_TOOL_NAMES.has(tool.name) ? isBotSession : true))
+      return filterTools(tools, skills.allowedToolsFor(text, workspacePath))
+    },
     // 新一轮开始：清掉上一轮的 todos 投影（框架的生命周期）。
     onTurnStart: (sessionId) => todoService.clearOnTurnStart(sessionId),
     // 取消回合：撤销挂起的问答 / 审批，避免工具循环等到超时。
@@ -1921,12 +2887,21 @@ async function main(): Promise<void> {
             '你是任务审查员。请检查下面的执行记录，判断任务是否真正完成。',
             '只输出不超过 200 字的中文结论：已完成什么、还缺什么、下一步建议。',
             '不要复述过程，不要输出 Markdown 标题。',
+            '以工具返回为准：如果工具结果显示文件已生成（例如 saved: xxx.pptx、已写入 …、退出码 0），就算完成，不要因为正文没提到就判为未完成。',
             '',
             transcript,
           ].join('\n'),
         },
       ])
       return reply.text
+    },
+    // P1-6：回合结束但计划未完成 → stopped 终态；继续执行只跑未完成步骤。
+    planStopped: (sessionId) => plans?.markStopped(sessionId),
+    planNextStep: (sessionId) => {
+      const stopped = plans?.markStopped(sessionId)
+      if (stopped === undefined || stopped.openSteps === 0) return undefined
+      const focus = stopped.items.find((item: { status: string; content: string }) => item.status !== 'completed')
+      return focus === undefined ? undefined : `继续执行计划中的下一步：${focus.content}`
     },
     // 自动记忆抽取：启发式，不调用 LLM；只挑带信号的短句。
     memoryExtract: (_sessionId, messages) => {
@@ -1954,6 +2929,11 @@ async function main(): Promise<void> {
       return [addressPrompt, memoryPrompt].filter((part) => part.length > 0).join('\n\n')
     }
   }
+
+  // bot 身份 / 记忆 / 规则注入（P0）：sessions.ts 在 memoryPrompt 之后调用；
+  // 不是 bot 会话时 BotService 返回空串。回合收尾负责 first-run 与记忆写保护。
+  enhancements.botPrompt = (sessionId) => botsRef?.promptForSession(sessionId) ?? ''
+  enhancements.onTurnEnd = (sessionId) => botsRef?.onTurnEnd(sessionId)
 
   // 计划 / 审批事件同步落进会话事件流（session.history 才看得到审计对）。
   setPlanSessionEventSink((sessionId, type, data) => sessionsRef?.appendExternal(sessionId, type, data))
@@ -1984,9 +2964,451 @@ async function main(): Promise<void> {
     generateSessionTitle,
   )
   sessionsRef = sessions
+  startupProfiler.mark('sessions:loaded')
+  // P2-7：任务中心（跨类型统一视图）。会话回合在 prompt 里登记。
+  const taskCenter = new TaskCenter()
+  sessions.setTaskCenter(taskCenter)
+  // P2-7：工作流 / 作业 / 定时任务 / 子智能体都登记到任务中心。
+  workflows.setTaskCenter(taskCenter)
+  jobs.setTaskCenter(taskCenter)
+  scheduler.setTaskCenter(taskCenter)
+  // P2-2：提示词库（版本 / 发布 / 回滚 / diff）。
+  const promptLibrary = new PromptLibrary()
+  // P2-2：会话绑定提示词包。只有 published 包的 currentVersion 生效。
+  sessions.setPromptPackProvider((id) => {
+    try {
+      const pack = promptLibrary.get(id)
+      if (pack.status !== 'published') return undefined
+      const version = pack.versions.find((item) => item.version === pack.currentVersion)
+      return version?.layers
+    } catch {
+      return undefined
+    }
+  })
+  // P3-1：自动更新（检查 / 下载 / 校验 / 暂存 / 回滚）。
+  const updater = new Updater({
+    version: HOST_VERSION,
+    ...(process.env.WEXORA_UPDATE_URL === undefined ? {} : { manifestUrl: process.env.WEXORA_UPDATE_URL }),
+    ...(process.env.WEXORA_UPDATE_CHANNEL === undefined ? {} : { channel: process.env.WEXORA_UPDATE_CHANNEL }),
+  })
+  // P3-2：资源回执台账（技能 / MCP / 插件 / 模板 / 工具）。
+  const resources = new ResourceRegistry()
+  skills.setResourceRegistry(resources)
+  pluginMarket?.setResourceRegistry(resources)
+  // P1-7：项目提示词通道。默认 user（项目文件是输入，不是授权）；只有
+  // 管理员在设置里显式信任（developer）才进 system。
+  sessions.setProjectChannelProvider(() => {
+    const value = settings.value<{ projectChannel?: string }>('prompt-trust')
+    return value.projectChannel === 'developer' ? 'developer' : undefined
+  })
+  // P1-3：推理链回灌开关。默认关闭（省 token）；开启后 Anthropic 会带签名
+  // 回传 thinking 块，OpenAI 兼容协议回传 `reasoning_content`。
+  settings.register({
+    ns: 'agent-context',
+    schema: compileSchema(
+      objectNode({
+        keepReasoning: { type: 'boolean', meta: {} },
+        thinkingBudget: { type: 'number', meta: {} },
+      }),
+    ),
+    base: { keepReasoning: false, thinkingBudget: 0 },
+    applies: 'live',
+  })
+  sessions.setReasoningContextProvider(() => {
+    const value = settings.value<{ keepReasoning?: boolean }>('agent-context')
+    return value.keepReasoning === true
+  })
+  sessions.setThinkingBudgetProvider(() => {
+    const value = settings.value<{ thinkingBudget?: number }>('agent-context')
+    return typeof value.thinkingBudget === 'number' ? value.thinkingBudget : undefined
+  })
+  // bot 域（P0）：身份 / home 文件夹 / SOUL / MEMORY / Home Chat。
+  // 会话能力通过 hooks 注入，避免 BotService 反向依赖 SessionService。
+  const bots = new BotService({
+    createSession: (input) =>
+      sessions.create({
+        cwd: input.cwd,
+        ...(input.title === undefined ? {} : { title: input.title }),
+        botId: input.botId,
+        botChatKind: input.botChatKind,
+        ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
+      }),
+    listSessions: () =>
+      sessions.list().items.map((item) => ({
+        sessionId: item.sessionId,
+        title: typeof item.projections?.values?.title === 'string' ? item.projections.values.title : '',
+        updatedAt: item.updatedAt,
+        ...(item.botId === undefined ? {} : { botId: item.botId }),
+        ...(item.botChatKind === undefined ? {} : { botChatKind: item.botChatKind }),
+      })),
+    hasSession: (sessionId) => sessions.hasSession(sessionId),
+    botIdOf: (sessionId) => sessions.botIdOf(sessionId),
+    setBotKind: (sessionId, kind) => sessions.setBotKind(sessionId, kind),
+    workspacePath: (workspaceId) => workspace.get(workspaceId ?? 'default')?.path,
+    // bot 权限档位 → 会话访问模式（default 跟随全局默认）。
+    setAccessMode: (sessionId, mode) =>
+      setSessionAccessMode(sessionId, mode === 'default' ? DEFAULT_SESSION_ACCESS_MODE : mode),
+    // bot.duplicate：复制身份 / 记忆 / 自动化（复制后默认暂停）。
+    duplicateAutomations: (sourceBotId, targetBotId) => {
+      for (const automation of automations.list(sourceBotId).automations) {
+        try {
+          automations.create({
+            botId: targetBotId,
+            name: automation.name,
+            kind: automation.kind,
+            ...(automation.schedule === undefined ? {} : { schedule: automation.schedule }),
+            ...(automation.event === undefined ? {} : { event: automation.event }),
+            ...(automation.webhook === undefined
+              ? {}
+              : { webhook: { signingSecretRef: automation.webhook.signingSecretRef } }),
+            prompt: automation.prompt,
+            ...(automation.reportTo === undefined ? {} : { reportTo: automation.reportTo }),
+            ...(automation.lookAround === undefined ? {} : { lookAround: automation.lookAround }),
+            ...(automation.memoryUpkeep === undefined ? {} : { memoryUpkeep: automation.memoryUpkeep }),
+            enabled: false,
+          })
+        } catch (error) {
+          console.warn(`[wexora-server] 复制自动化失败（${automation.id}）：`, error)
+        }
+      }
+    },
+  })
+  botsRef = bots
+  // bot 工作项（P1）：跨会话、事件溯源；回答 / handoff 通过 wake 回到会话。
+  const botItems = new BotItemService({
+    wake: (sessionId, text) => {
+      void sessions
+        .prompt(sessionId, { mode: 'queue', content: [{ type: 'text', text }] })
+        .catch((error: unknown) => {
+          console.warn(`[wexora-server] bot item 唤醒会话失败（${sessionId}）：`, error)
+        })
+    },
+    homeChat: (botId) => {
+      try {
+        return bots.homeChat(botId).sessionId
+      } catch {
+        return undefined
+      }
+    },
+    onAnswer: (item, answer) => {
+      if (!/允许|approve|yes|可以/i.test(answer)) return
+      try {
+        const meta = JSON.parse(item.description ?? '{}') as {
+          kind?: string
+          senderId?: string
+          senderName?: string
+          source?: string
+          workspaceId?: string
+        }
+        if (meta.kind !== 'connector-access' || meta.senderId === undefined || meta.source === undefined) return
+        bots.addMember(item.ownerBotId, {
+          id: meta.senderId,
+          name: meta.senderName ?? meta.senderId,
+          source: meta.source as never,
+          ...(meta.workspaceId === undefined ? {} : { workspaceId: meta.workspaceId }),
+        })
+      } catch (error) {
+        console.warn('[wexora-server] connector 授权自动加成员失败：', error)
+      }
+    },
+  })
+  // bot 专属工具在 automations / connectors 构造后注册（见下方）。
+  // P4-10：bot 的 MEMORY.md 同步进全局记忆索引，普通会话也能召回。
+  // 按行写入（MEMORY.md 是「一行一条事实」的形态），带 bot 作用域与标签。
+  if (memory !== undefined) {
+    bots.setMemoryHook((botId, text) => {
+      const lines = text
+        .split('\n')
+        .map((line) => line.replace(/^[-*]\s+/, '').trim())
+        .filter((line) => line.length > 0 && !line.startsWith('#'))
+      for (const line of lines.slice(0, 200)) {
+        try {
+          memory.remember({
+            text: line,
+            scope: 'workspace',
+            scopeId: `bot:${botId}`,
+            tags: ['bot', `bot:${botId}`],
+            source: `bot:${botId}`,
+          })
+        } catch {
+          /* 单条失败不影响其余 */
+        }
+      }
+    })
+  }
+  // bot 自动化（P2）：定时 / 事件 / webhook 的 prompt run。
+  const automations = new BotAutomationService({
+    createSession: (input) =>
+      sessions.create({
+        botId: input.botId,
+        botChatKind: 'automation',
+        title: input.title,
+        ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+        ...(input.botItemId === undefined ? {} : { botItemId: input.botItemId }),
+      }),
+    prompt: async (sessionId, text) => {
+      await sessions.prompt(sessionId, { mode: 'queue', content: [{ type: 'text', text }] })
+    },
+    isRunning: (sessionId) =>
+      sessions.list().items.find((item) => item.sessionId === sessionId)?.running === true,
+    finalText: (sessionId) => sessions.finalText(sessionId),
+    homeChat: (botId) => {
+      try {
+        return bots.homeChat(botId).sessionId
+      } catch {
+        return undefined
+      }
+    },
+    // `automation.chatId` 指定会话时复用，而不是每次新建 automation 会话。
+    hasSession: (sessionId) => sessions.hasSession(sessionId),
+    workspacePath: (botId) => {
+      try {
+        const bot = bots.get(botId)
+        return workspace.get(bot.workspaceId ?? 'default')?.path ?? bots.homeDir(bot.folder)
+      } catch {
+        return undefined
+      }
+    },
+    secret: (ref) => credentials.resolve(ref),
+    isBotPaused: (botId) => {
+      try {
+        return bots.get(botId).paused
+      } catch {
+        return false
+      }
+    },
+    setToolAllowlist: (sessionId, tools) => sessions.setToolAllowlist(sessionId, tools),
+    memoryUpkeep: (botId, text) => {
+      bots.memoryUpkeep(botId, text)
+    },
+    report: (target, text, chatId) => {
+      if (target.kind === 'connector' && target.id !== undefined) {
+        void connectorsRef
+          ?.sendToConnector(target.id, chatId ?? 'automation', text)
+          .catch((error: unknown) => {
+            console.warn(`[wexora-server] automation 连接器回报失败（${target.id}）：`, error)
+          })
+      }
+    },
+  })
+  automations.start()
+  // bot 连接器（P2）：入站消息 → bot 会话 → 回复；未授权 sender 建审批 item。
+  const connectors = new BotConnectorService({
+    getBot: (botId) => bots.get(botId),
+    createSession: (input) =>
+      sessions.create({
+        ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+        botId: input.botId,
+        botChatKind: 'thread',
+        title: input.title,
+        ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+      }),
+    hasSession: (sessionId) => sessions.hasSession(sessionId),
+    prompt: async (sessionId, text) => {
+      await sessions.prompt(sessionId, { mode: 'queue', content: [{ type: 'text', text }] })
+    },
+    isRunning: (sessionId) =>
+      sessions.list().items.find((item) => item.sessionId === sessionId)?.running === true,
+    finalText: (sessionId) => sessions.finalText(sessionId),
+    homeChat: (botId) => {
+      try {
+        return bots.homeChat(botId).sessionId
+      } catch {
+        return undefined
+      }
+    },
+    workspacePath: (botId) => {
+      try {
+        const bot = bots.get(botId)
+        return workspace.get(bot.workspaceId ?? 'default')?.path ?? bots.homeDir(bot.folder)
+      } catch {
+        return undefined
+      }
+    },
+    canAsk: (bot, sender) => botCanAsk(bot, sender),
+    requestAccess: ({ botId, chatId, sender, connector }) => {
+      try {
+        const { item } = botItems.create({
+          botId,
+          chatId,
+          title: `授权 ${sender.name} via ${connector.service}`,
+          description: JSON.stringify({
+            kind: 'connector-access',
+            connectorId: connector.id,
+            senderId: sender.id,
+            senderName: sender.name,
+            source: sender.source,
+            ...(sender.workspaceId === undefined ? {} : { workspaceId: sender.workspaceId }),
+          }),
+          source: { kind: 'thread', title: connector.name },
+          madeBy: null,
+          actor: { kind: 'system', why: 'connector access request' },
+        })
+        botItems.status(item.uid, 'working', { actor: { kind: 'system', why: 'access request' } })
+        botItems.ask(
+          item.uid,
+          `是否允许 ${sender.name} 通过 ${connector.service} 向 ${bots.get(botId).name} 提问？`,
+          { options: ['允许', '拒绝'], actor: { kind: 'system', why: 'access request' } },
+        )
+      } catch (error) {
+        console.warn('[wexora-server] 创建 connector 授权 item 失败：', error)
+      }
+    },
+    triggerEvent: (source, payload) => {
+      void automations.triggerEvent(source, payload)
+    },
+    setCredential: (ref, value) => credentials.set(ref, value),
+    resolveCredential: (ref) => credentials.resolve(ref),
+    unsetCredential: (ref) => credentials.unset(ref),
+    isBotPaused: (botId) => {
+      try {
+        return bots.get(botId).paused
+      } catch {
+        return false
+      }
+    },
+  })
+  connectorsRef = connectors
+  void connectors.start()
+  // bot worker（P3）：独立 worktree / 分支 / 会话；报告回 bot Home Chat。
+  const workers = new BotWorkerService({
+    workspacePath: (botId) => {
+      try {
+        const bot = bots.get(botId)
+        return workspace.get(bot.workspaceId ?? 'default')?.path
+      } catch {
+        return undefined
+      }
+    },
+    homeDir: (botId) => {
+      try {
+        return bots.homeDir(bots.get(botId).folder)
+      } catch {
+        return undefined
+      }
+    },
+    createWorktree: (cwd, botId, ref) => {
+      try {
+        return createBotWorktree(cwd, bots.get(botId).folder, ref)
+      } catch {
+        return undefined
+      }
+    },
+    // `bot.worker.cleanup`：删 worktree 目录（git worktree remove，失败回退 rm）。
+    removeWorktree: (cwd, dir) => {
+      try {
+        removeWorktree(cwd, dir)
+      } catch (error) {
+        console.warn(`[wexora-server] 清理 worker worktree 失败（${dir}）：`, error)
+      }
+    },
+    createSession: (input) =>
+      sessions.create({
+        botId: input.botId,
+        botChatKind: 'worker',
+        ...(input.botItemId === undefined ? {} : { botItemId: input.botItemId }),
+        cwd: input.cwd,
+        title: input.title,
+      }),
+    prompt: async (sessionId, text) => {
+      await sessions.prompt(sessionId, { mode: 'queue', content: [{ type: 'text', text }] })
+    },
+    isRunning: (sessionId) =>
+      sessions.list().items.find((item) => item.sessionId === sessionId)?.running === true,
+    finalText: (sessionId) => sessions.finalText(sessionId),
+    cancel: (sessionId) => sessions.cancel(sessionId),
+    homeChat: (botId) => {
+      try {
+        return bots.homeChat(botId).sessionId
+      } catch {
+        return undefined
+      }
+    },
+    wake: (sessionId, text) => {
+      void sessions
+        .prompt(sessionId, { mode: 'queue', content: [{ type: 'text', text }] })
+        .catch((error: unknown) => {
+          console.warn(`[wexora-server] worker 报告失败（${sessionId}）：`, error)
+        })
+    },
+    linkItem: (itemUid, kind, ref) => {
+      botItems.link(itemUid, kind, ref, { actor: { kind: 'system', why: 'worker' } })
+    },
+  })
+  // bot 专属工具：只在 bot 会话的工具面里出现（见上面的 toolList 过滤）。
+  for (const definition of botToolDefinitions(bots, botItems, automations, connectors, workers)) {
+    registry.register(definition)
+  }
+  // bot 导入（P3）：只读 reader + plan + apply；automation 默认暂停。
+  const importer = new BotImportService({
+    createBot: (input) => bots.create({ name: input.name, ...(input.purpose === undefined ? {} : { purpose: input.purpose }) }),
+    updateSoul: (botId, text) => {
+      bots.updateSoul(botId, text)
+    },
+    updateMemory: (botId, text) => {
+      bots.updateMemory(botId, text)
+    },
+    createSkill: (input) => {
+      skills.create({
+        name: input.name,
+        description: input.description,
+        instruction: input.instruction,
+      })
+    },
+    createAutomation: (input) => {
+      automations.create({
+        botId: input.botId,
+        name: input.name,
+        kind: input.kind,
+        ...(input.schedule === undefined ? {} : { schedule: input.schedule }),
+        prompt: input.prompt,
+        enabled: false,
+      })
+    },
+    importConnector: (input) => {
+      connectors.importRecord({
+        botId: input.botId,
+        service: input.service as never,
+        name: input.name,
+        config: input.config,
+      })
+    },
+  })
+  const rooms = new BotRoomService({
+    homeChat: (botId) => {
+      try {
+        return bots.homeChat(botId).sessionId
+      } catch {
+        return undefined
+      }
+    },
+    prompt: async (sessionId, text) => {
+      await sessions.prompt(sessionId, { mode: 'queue', content: [{ type: 'text', text }] })
+    },
+    isRunning: (sessionId) =>
+      sessions.list().items.find((item) => item.sessionId === sessionId)?.running === true,
+    finalText: (sessionId) => sessions.finalText(sessionId),
+    botName: (botId) => {
+      try {
+        return bots.get(botId).name
+      } catch {
+        return undefined
+      }
+    },
+  })
+  // 备份恢复后重建 bot 域内存索引（文件已恢复，服务实例复用）。
+  const reloadBots = async (): Promise<void> => {
+    bots.reload()
+    botItems.reload()
+    automations.reload()
+    await connectors.reload()
+    rooms.reload()
+    workers.reload()
+  }
   // 子智能体服务：subagent RPC 与模型可调用的 task 工具共用同一份，
   // 避免两个实例各自订阅事件流 / 维护父子目录。
   const subagents = new SubagentService(sessions)
+  subagents.setTaskCenter(taskCenter)
   subagentsRef = subagents
   // 侧栏工作区分组按「最近活跃」倒序：workspace 输出前用会话 updatedAt 排序。
   workspace.setSessionOrderSource((sessionId) => sessions.updatedAtOf(sessionId))
@@ -2023,6 +3445,10 @@ async function main(): Promise<void> {
     mcp,
     jobs,
     workflows,
+    taskCenter,
+    promptLibrary,
+    updater,
+    resources,
     plans,
     tasks,
     memory,
@@ -2030,6 +3456,14 @@ async function main(): Promise<void> {
     scheduler,
     triggers,
     tools: registry,
+    bots,
+    botItems,
+    automations,
+    connectors,
+    workers,
+    rooms,
+    importer,
+    reloadBots,
   })
 
   // 审批回执落地：`/api/respond` 的 client-response 交回 PlanService
@@ -2052,6 +3486,17 @@ async function main(): Promise<void> {
     port,
     webServer: pluginWebServer,
     triggers: { fire: (id, inputs) => triggers.fire(id, inputs) },
+    webhooks: {
+      handle: async (token, body, headers) => {
+        const signature =
+          typeof headers['x-wexora-signature'] === 'string' ? headers['x-wexora-signature'] : undefined
+        const run = await automations.triggerWebhook(token, body, signature)
+        return { status: 200, body: { ok: true, runId: run.id, status: run.status } }
+      },
+    },
+    connectors: {
+      ingestHttp: (id, body, headers) => connectors.ingestHttp(id, body, headers),
+    },
     shares: { get: (token) => sessions.shared(token) },
     // 终端：右侧面板的 cmd 风格 shell。审批与 agent 执行命令同一套模型——
     // 会话访问模式为「完全权限」时直接开，否则要求先授权。
@@ -2092,12 +3537,25 @@ async function main(): Promise<void> {
           },
         }),
   })
+  startupProfiler.mark('tools:registered')
+  startupProfiler.mark('plugins:loaded')
   server.listen(port, host, () => {
+    startupProfiler.mark('server:listening')
+    // P5-7：启动归因。慢段（> WEXORA_STARTUP_SLOW_MS，默认 500ms）在日志里标出来，
+    // 便于回归时定位是哪一段变慢了。
+    const profile = startupProfiler.snapshot()
+    const slow = profile.slowStages.length === 0 ? '' : `（慢段：${profile.slowStages.join('、')}）`
+    console.log(
+      `[wexora-server] 启动完成 ${profile.totalMs}ms${slow}\n` +
+        profile.stages.map((stage) => `    ${stage.name.padEnd(20)} +${stage.durationMs}ms`).join('\n'),
+    )
     // 插件按 ctx.webServer.port / host 拼移动 API 地址，listen 后才能确定。
     pluginWebServer.port = (server.address() as { port: number }).port
     pluginWebServer.host = host
     console.log(`[wexora-server] 监听 http://${host}:${pluginWebServer.port}`)
     console.log(`[wexora-server] 工具：${registry.list().length} 个（含 MCP）`)
+    // 市场预热：启动后后台拉魔搭首屏，用户打开「MCP 与技能」时直接命中缓存。
+    setTimeout(() => warmMarketCache(), 800).unref()
   })
 
   const shutdown = (signal: string): void => {

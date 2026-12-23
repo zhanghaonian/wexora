@@ -22,6 +22,8 @@ import { AuditTab } from './tabs/AuditTab'
 import { BackupTab } from './tabs/BackupTab'
 import { WorkflowTab } from './tabs/WorkflowTab'
 import { UsageTab } from './tabs/UsageTab'
+import { CompareTab } from './tabs/CompareTab'
+import { GitTab } from './tabs/GitTab'
 import { TraceTab } from './tabs/TraceTab'
 import { GoalTab } from './tabs/GoalTab'
 import { SubagentsTab } from './tabs/SubagentsTab'
@@ -51,7 +53,7 @@ export interface AgentSectionInjected {
 
 export interface AgentSectionProps extends Partial<AgentSectionInjected> {}
 
-type TabId = 'plans' | 'tasks' | 'goals' | 'subagents' | 'tools' | 'permissions' | 'approvals' | 'audit' | 'backup' | 'workflow' | 'usage' | 'trace' | 'memory'
+type TabId = 'plans' | 'tasks' | 'goals' | 'subagents' | 'tools' | 'permissions' | 'approvals' | 'audit' | 'backup' | 'workflow' | 'usage' | 'trace' | 'memory' | 'compare' | 'git'
 
 const TABS: Array<{ id: TabId; key: AgentKey }> = [
   { id: 'plans', key: 'tabPlans' },
@@ -59,7 +61,9 @@ const TABS: Array<{ id: TabId; key: AgentKey }> = [
   { id: 'goals', key: 'tabGoals' },
   { id: 'subagents', key: 'tabSubagents' },
   { id: 'workflow', key: 'tabWorkflow' },
+  { id: 'git', key: 'tabGit' },
   { id: 'usage', key: 'tabUsage' },
+  { id: 'compare', key: 'tabCompare' },
   { id: 'trace', key: 'tabTrace' },
   { id: 'tools', key: 'tabTools' },
   { id: 'permissions', key: 'tabPermissions' },
@@ -124,8 +128,12 @@ export function AgentSection(props: AgentSectionProps): React.ReactNode {
         <SubagentsTab host={host} t={t} sessionId={sessionId} />
       ) : tab === 'workflow' ? (
         <WorkflowTab host={host} t={t} />
+      ) : tab === 'git' ? (
+        <GitTab host={host} t={t} sessionId={sessionId} />
       ) : tab === 'usage' ? (
         <UsageTab host={host} t={t} />
+      ) : tab === 'compare' ? (
+        <CompareTab host={host} t={t} sessionId={sessionId} />
       ) : tab === 'trace' ? (
         <TraceTab host={host} t={t} sessionId={sessionId} />
       ) : tab === 'tools' ? (

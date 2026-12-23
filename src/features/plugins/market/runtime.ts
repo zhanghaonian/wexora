@@ -28,7 +28,10 @@ export interface LoadedClientPlugin {
  * 「factory 已注册但 import 不到」/「重复注册」两类装载失败。
  */
 export function pluginBundleModuleId(code: string, fallback: string): string {
-  const match = /__ModuleLoader__\.load\(\s*\{\s*id:\s*['"]([^'"]+)['"]/.exec(code)
+  // `id` 不一定是对象字面量的第一个属性（压缩器可能重排），放宽到对象内部
+  // 前 200 个字符内找；仍找不到才退回包名。
+  const match =
+    /__ModuleLoader__\.load\(\s*\{[\s\S]{0,200}?\bid:\s*['"]([^'"]+)['"]/.exec(code)
   const id = match?.[1]
   return typeof id === 'string' && id.length > 0 ? id : fallback
 }
@@ -51,6 +54,9 @@ export function pluginBundleRequires(code: string): string[] {
 
 /** 执行 loader-format bundle：脚本加载后应调用 `__ModuleLoader__.load` 注册自身。 */
 export function evaluatePluginBundle(code: string): Promise<void> {
+  if (code.trim().length === 0) {
+    return Promise.reject(new Error('插件 bundle 为空'))
+  }
   return new Promise((resolve, reject) => {
     const blob = new Blob([code], { type: 'text/javascript' })
     const url = URL.createObjectURL(blob)

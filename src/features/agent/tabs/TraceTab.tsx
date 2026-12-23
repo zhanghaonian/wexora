@@ -4,6 +4,7 @@
 import React from 'react'
 import type { AgentHost } from '../host'
 import { AgentButton, EmptyState, ErrorText, Hint, StatusChip, messageOf, type Translate } from './shared'
+import { formatDateTime } from './format'
 
 export interface TraceTabProps {
   host: AgentHost
@@ -13,7 +14,7 @@ export interface TraceTabProps {
 
 function formatTime(timestamp: number): string {
   try {
-    return new Date(timestamp).toLocaleTimeString()
+    return formatDateTime(timestamp)
   } catch {
     return ''
   }

@@ -24,6 +24,7 @@ import type { SessionService } from './sessions.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 import { setAgentDepth } from './toolPermissions.js'
 import { createWorktree } from './worktree.js'
+import type { TaskCenter } from './taskCenter.js'
 
 export type SubagentMode = 'one-shot' | 'continuable'
 export type SubagentActivity = 'running' | 'inactive'
@@ -98,6 +99,33 @@ export class SubagentService {
   >()
   /** 并发上限：同时运行的子智能体数量。 */
   private readonly semaphore = new Semaphore(4)
+  /** P2-7：任务中心（可选；由 index.ts 注入）。 */
+  private taskCenter: TaskCenter | undefined
+
+  setTaskCenter(center: TaskCenter): void {
+    this.taskCenter = center
+  }
+
+  /** P2-7：把子智能体状态同步到任务中心。 */
+  private syncTask(entry: SubagentEntry): void {
+    this.taskCenter?.upsert({
+      id: `subagent:${entry.childSessionId}`,
+      kind: 'subagent',
+      refId: entry.childSessionId,
+      sessionId: entry.parentSessionId,
+      title: entry.label,
+      status:
+        entry.status === 'running'
+          ? 'running'
+          : entry.status === 'done'
+            ? 'completed'
+            : entry.status === 'error'
+              ? 'failed'
+              : entry.status === 'aborted'
+                ? 'cancelled'
+                : 'completed',
+    })
+  }
 
   constructor(private readonly sessions: SessionService) {
     this.load()
@@ -146,6 +174,7 @@ export class SubagentService {
       entry.status = 'running'
       entry.updatedAt = Date.now()
       this.persist()
+      this.syncTask(entry)
       return
     }
     if (type !== 'turn/end') return
@@ -160,6 +189,7 @@ export class SubagentService {
     entry.finalText = this.finalTextOf(entry.childSessionId)
     entry.updatedAt = Date.now()
     this.persist()
+    this.syncTask(entry)
     const waiter = this.waiters.get(entry.childSessionId)
     if (waiter !== undefined) {
       clearTimeout(waiter.timer)
@@ -344,6 +374,7 @@ export class SubagentService {
     entry.status = 'running'
     entry.updatedAt = Date.now()
     this.persist()
+    this.syncTask(entry)
     return { messageId }
   }
 
@@ -362,6 +393,10 @@ export class SubagentService {
       depth?: number
       /** 子智能体工具面裁剪；undefined = 不限制。 */
       toolAllowlist?: string[]
+      /** P1-8：最大工具循环轮次。 */
+      maxTurns?: number
+      /** P1-8：允许写入的目录。 */
+      writeScope?: string[]
       /** 额外上下文（父任务摘要 / 约束），拼在任务前。 */
       context?: string
       /** 角色名，用于子会话标题 / 标签。 */
@@ -398,6 +433,10 @@ export class SubagentService {
       timeoutMs?: number
       depth?: number
       toolAllowlist?: string[]
+      /** P1-8：最大工具循环轮次。 */
+      maxTurns?: number
+      /** P1-8：允许写入的目录。 */
+      writeScope?: string[]
       context?: string
       role?: string
       maxTokens?: number
@@ -446,9 +485,12 @@ export class SubagentService {
         options.selection,
       )
       // 子会话已由 prompt 同步创建，这里再设置工具面 / cwd。
-      if (options.toolAllowlist !== undefined) {
-        this.sessions.setToolAllowlist(childSessionId, options.toolAllowlist)
-      }
+      // P1-8：能力交集结果一次性写进子会话（工具面 / 轮次预算 / 写范围）。
+      this.sessions.setSubagentCaps(childSessionId, {
+        ...(options.toolAllowlist === undefined ? {} : { tools: options.toolAllowlist }),
+        ...(options.maxTurns === undefined ? {} : { maxTurns: options.maxTurns }),
+        ...(options.writeScope === undefined ? {} : { writeScope: options.writeScope }),
+      })
       if (worktree !== undefined) this.sessions.setCwd(childSessionId, worktree)
       const result = await waited
       if (options.role !== undefined && options.role.trim().length > 0) {
@@ -506,6 +548,7 @@ export class SubagentService {
     this.entries.push(entry)
     this.byChild.set(entry.childSessionId, entry)
     this.persist()
+    this.syncTask(entry)
 
     // 框架语义：子会话建立广播带 origin / parentSessionId 的 host 帧。
     eventBus.publishHost('host/session-added', {

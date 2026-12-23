@@ -46,6 +46,22 @@ export interface ServerOptions {
   }
   /** 事件触发器 webhook（P5-09）：POST /api/trigger/<id>。 */
   triggers?: { fire(id: string, inputs: Record<string, unknown>): Promise<unknown> }
+  /** bot webhook（P2）：POST /api/bot-hook/<token>。 */
+  webhooks?: {
+    handle(
+      token: string,
+      body: string,
+      headers: http.IncomingHttpHeaders,
+    ): Promise<{ status?: number; body?: unknown }>
+  }
+  /** bot connector 入站（P2）：POST /api/bot-connector/<id>。 */
+  connectors?: {
+    ingestHttp(
+      id: string,
+      body: string,
+      headers: http.IncomingHttpHeaders,
+    ): Promise<{ status?: number; body?: unknown }>
+  }
   /** 会话分享（P8-04）：GET /api/share/<token>。 */
   shares?: { get(token: string): { title: string; markdown: string } | undefined }
   /**
@@ -236,6 +252,8 @@ export function createServer(options: ServerOptions): http.Server {
       token.length > 0 &&
       (pathname === '/api' || pathname.startsWith('/api/')) &&
       pathname !== '/api/health' &&
+      !pathname.startsWith('/api/bot-hook/') &&
+      !pathname.startsWith('/api/bot-connector/') &&
       req.headers.authorization !== `Bearer ${token}`
     ) {
       sendJson(res, 401, { error: 'unauthorized', message: 'missing or invalid bearer token' })
@@ -245,6 +263,51 @@ export function createServer(options: ServerOptions): http.Server {
     // 健康检查：壳用它确认后端身份（要求 200）。
     if (pathname === '/api/health' && req.method === 'GET') {
       sendJson(res, 200, { ok: true, service: 'wexora-server', time: Date.now() })
+      return
+    }
+
+    // bot webhook（P2）：POST /api/bot-hook/<token>。token 本身是入口凭证，
+    // 不走本机 RPC bearer；可选 HMAC 签名由 BotAutomationService 校验。
+    if (pathname.startsWith('/api/bot-hook/') && req.method === 'POST') {
+      if (options.webhooks === undefined) {
+        sendJson(res, 404, { ok: false, error: 'webhook-not-configured' })
+        return
+      }
+      const token = decodeURIComponent(pathname.slice('/api/bot-hook/'.length))
+      try {
+        const body = await readBody(req, 1024 * 1024)
+        const result = await options.webhooks.handle(token, body, req.headers)
+        sendJson(res, result.status ?? 200, result.body ?? { ok: true })
+      } catch (error) {
+        const code = (error as { code?: string } | undefined)?.code
+        const status = code === 'webhook-not-found' || code === 'webhook-signature' ? 401 : 400
+        sendJson(res, status, {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+      return
+    }
+
+    // bot connector 入站（P2）：POST /api/bot-connector/<id>。
+    if (pathname.startsWith('/api/bot-connector/') && req.method === 'POST') {
+      if (options.connectors === undefined) {
+        sendJson(res, 404, { ok: false, error: 'connector-not-configured' })
+        return
+      }
+      const id = decodeURIComponent(pathname.slice('/api/bot-connector/'.length))
+      try {
+        const body = await readBody(req, 1024 * 1024)
+        const result = await options.connectors.ingestHttp(id, body, req.headers)
+        sendJson(res, result.status ?? 200, result.body ?? { ok: true })
+      } catch (error) {
+        const code = (error as { code?: string } | undefined)?.code
+        const status = code === 'connector-not-found' ? 404 : 400
+        sendJson(res, status, {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
       return
     }
 

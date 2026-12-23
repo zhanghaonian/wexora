@@ -253,8 +253,12 @@ export function PermissionsTab(props: PermissionsTabProps): React.ReactNode {
           >
             <option value="">{t('ruleFieldAuto')}</option>
             <option value="command">command</option>
+            <option value="commandName">commandName</option>
+            <option value="flag">flag</option>
             <option value="path">path</option>
+            <option value="pathPrefix">pathPrefix</option>
             <option value="url">url</option>
+            <option value="urlHost">urlHost</option>
             <option value="query">query</option>
             <option value="any">any</option>
           </select>

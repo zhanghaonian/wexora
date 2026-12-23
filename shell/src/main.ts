@@ -19,13 +19,14 @@
  *
  * 后端解析顺序见 `resolveBackend()`。
  */
-import { app, BrowserWindow, Menu, Tray, dialog, nativeImage, screen, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, Menu, Tray, dialog, nativeImage, screen, ipcMain, shell, globalShortcut, Notification } from 'electron'
 import { spawn, type ChildProcess } from 'child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { startBrowserProxy, type BrowserProxy } from './browserProxy'
 
 // 注：Chromium 沙箱在受限 Windows 环境下的启动兼容由打包后的 Rust 启动器
 // （shell/launcher/main.rs）在进程启动前设置 ELECTRON_DISABLE_SANDBOX 处理；
@@ -38,6 +39,7 @@ if (process.env.WEXORA_DISABLE_HW_ACCEL === '1') {
 }
 import { buildBrandScript, TITLE_BAR_HEIGHT } from './brand'
 import { popupMenu, setCommandBroadcaster } from './menu'
+import { checkForUpdates, initUpdater } from './updater'
 
 /** 源码态在 shell 的上一级；打包态是 app.asar 里的 shell/dist/main.js，同样上跳两级。 */
 const WEB_ROOT = path.join(__dirname, '..', '..', 'web')
@@ -55,8 +57,22 @@ const HOST_PROFILE_ARGS = ['--profile', 'web', '--no-open', '--host', '127.0.0.1
  */
 const HOST_PORTS = [
   ...(process.env.WEXORA_HOST_PORT ? [Number(process.env.WEXORA_HOST_PORT)] : []),
-  8123, 3000, 8080, 5173,
+  8123, 3000, 8080, 5273,
 ]
+
+/**
+ * 开发态直接加载 Vite dev server（5273），这样 `npm run dev` 改 src/ 才真的热更新。
+ * 以前 WEXORA_DEV=1 只开 DevTools，窗口仍读磁盘上的 web/index.html（构建产物），
+ * 既没有热更新，也没构建过时直接白屏。可用 WEXORA_DEV_URL 覆盖。
+ */
+let devUrl = process.env.WEXORA_DEV === '1'
+  ? (process.env.WEXORA_DEV_URL || 'http://127.0.0.1:5273/')
+  : ''
+
+// 开发态 / 显式 WEXORA_DEBUG_PORT 时暴露 CDP 端口，方便用脚本检查 DOM / 流式渲染。
+if (process.env.WEXORA_DEV === '1' || process.env.WEXORA_DEBUG_PORT !== undefined) {
+  app.commandLine.appendSwitch('remote-debugging-port', process.env.WEXORA_DEBUG_PORT || '9222')
+}
 
 /** 复用 alpha 的候选端口。 */
 const ALPHA_PORTS = [
@@ -151,6 +167,8 @@ let serverPort = 0
 /** 内置静态服务的端口。 */
 let localPort = 0
 let localServer: http.Server | null = null
+/** 内置浏览器反向代理（独立端口，绕开 XFO / frame-ancestors）。 */
+let browserProxy: BrowserProxy | null = null
 let cleaningUp = false
 /** before-quit 里已安排退出、等待异步回收完成。 */
 let quitScheduled = false
@@ -519,7 +537,14 @@ async function spawnWexoraServer(): Promise<string> {
     warn(`找不到自研后端入口：${entry}`)
     return ''
   }
-  const port = await pickFreePort()
+  // 显式设置 WEXORA_SERVER_PORT 时优先用它（自检 / 固定端口部署）；
+  // 没设置才随机选空闲端口。复用逻辑（findRunningWexoraServer）会先探测
+  // 该端口，所以走到这里时它通常还没被占用。
+  const requestedPort = Number(process.env.WEXORA_SERVER_PORT)
+  const port =
+    Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort < 65536
+      ? requestedPort
+      : await pickFreePort()
   const base = `http://127.0.0.1:${port}`
   // 每次拉起生成一个新的本机 token；服务端要求 /api/* 带 Bearer。
   // 复用外部后端时由 readServerToken() 读取（见 resolveBackend）。
@@ -954,7 +979,32 @@ function watchTitleBarOverlay(win: BrowserWindow): void {
   win.on('unmaximize', apply)
 }
 
-function createWindow(): void {
+/** 聚焦主窗口（全局快捷键 / 通知点击 / 二次启动）。 */
+function focusMainWindow(): void {
+  if (mainWindow === null || mainWindow.isDestroyed()) return
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+/**
+ * P3-7：全局快捷键。
+ *
+ * 默认 `Super+Shift+W`（Windows）/ `Command+Shift+W`（macOS）：应用不在前台
+ * 时也能唤出。注册失败（被别的程序占用）不阻断启动，只记一条 warn。
+ */
+function registerGlobalShortcuts(): void {
+  const accelerator = process.platform === 'darwin' ? 'Command+Shift+W' : 'Super+Shift+W'
+  try {
+    const ok = globalShortcut.register(accelerator, () => focusMainWindow())
+    if (!ok) warn(`全局快捷键注册失败（可能被占用）：${accelerator}`)
+    else log(`全局快捷键已注册：${accelerator}`)
+  } catch (error) {
+    warn(`全局快捷键注册异常：${String(error)}`)
+  }
+}
+
+function createWindow(sessionId?: string): void {
   const { width, height } = screen.getPrimaryDisplay().workAreaSize
   const winWidth = Math.min(1440, Math.max(1024, Math.round(width * 0.82)))
   const winHeight = Math.min(900, Math.max(640, Math.round(height * 0.84)))
@@ -980,6 +1030,13 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      // 不要在这里关闭 webSecurity：面板页面的 origin 是
+      // `http://127.0.0.1:<localPort>/`（见下方 loadURL），http iframe 与它同
+      // 为 http，不属于 mixed content，默认策略即可正常加载。关闭 webSecurity
+      // 会让任意页面读取本地文件 / 跨源数据，风险远大于收益。
+      // 若将来改成 https 加载前端，http 内嵌才会被拦截，此时应走
+      // `browser.fetch` 的本地代理，而不是关掉 webSecurity。
+      webSecurity: true,
     },
   })
 
@@ -1145,10 +1202,16 @@ function createWindow(): void {
   // 前端的客户端经同源 `/api` 连后端（HTTP unary + WebSocket 都由本地
   // 静态服务代理过去）。WEXORA_USE_DSH_WEB=1 可回退到直连外部宿主的页面。
   const target =
-    backendKind === 'dsh-web' && backendUrl !== '' && process.env.WEXORA_USE_DSH_WEB === '1'
+    devUrl ||
+    (backendKind === 'dsh-web' && backendUrl !== '' && process.env.WEXORA_USE_DSH_WEB === '1'
       ? backendUrl
-      : `http://127.0.0.1:${localPort}/`
-  void mainWindow.loadURL(target)
+      : `http://127.0.0.1:${localPort}/`)
+  // P3-11：多窗口。新窗口带 `?session=<id>`，前端据此打开指定会话。
+  const targetWithSession =
+    sessionId === undefined || sessionId.length === 0
+      ? target
+      : `${target}${target.includes('?') ? '&' : '?'}session=${encodeURIComponent(sessionId)}`
+  void mainWindow.loadURL(targetWithSession)
 
   // 诊断：把渲染进程的 console / 加载失败转发到主进程日志。
   if (process.env.WEXORA_DEBUG_CONSOLE === '1') {
@@ -1171,6 +1234,7 @@ function createWindow(): void {
     return { action: 'deny' }
   })
   mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (devUrl && url.startsWith(devUrl)) return
     if (url.startsWith(`http://127.0.0.1:${localPort}/`)) return
     event.preventDefault()
     void shell.openExternal(url)
@@ -1309,6 +1373,7 @@ function bindIpc(): void {
     port: backendUrl ? Number(new URL(backendUrl).port) || 0 : 0,
     localPort,
     managed: serverProc !== null,
+    browserProxyPort: browserProxy?.port ?? 0,
   }))
   // 启动失败时用户点「重试」：重跑一次后端解析并再次广播。
   ipcMain.on('wexora:retry-backend', () => {
@@ -1369,10 +1434,59 @@ function bindIpc(): void {
     if (typeof target !== 'string' || target.trim().length === 0) return false
     return (await shell.openPath(target)) === ''
   })
+
+  // P3-8：系统通知。前端在「回合完成 / 审批待处理 / 子任务失败」时调用。
+  ipcMain.handle('wexora:notify', (_event, payload?: unknown) => {
+    const record = (payload ?? {}) as { title?: unknown; body?: unknown }
+    const title = typeof record.title === 'string' && record.title.length > 0 ? record.title : 'Wexora'
+    const body = typeof record.body === 'string' ? record.body : ''
+    if (body.length === 0) return false
+    try {
+      const notification = new Notification({ title, body, silent: false })
+      notification.on('click', () => focusMainWindow())
+      notification.show()
+      return true
+    } catch (error) {
+      warn(`通知失败：${String(error)}`)
+      return false
+    }
+  })
+
+  // P3-10：开机自启。
+  ipcMain.handle('wexora:login-item', () => app.getLoginItemSettings().openAtLogin === true)
+  ipcMain.handle('wexora:login-item-set', (_event, enabled: unknown) => {
+    const next = enabled === true
+    app.setLoginItemSettings({ openAtLogin: next, openAsHidden: next })
+    return next
+  })
+
+  // P3-9：版本更新。实现见 ./updater.ts（electron-updater + GitHub Releases），
+  // IPC 在 initUpdater 里注册。
+
+  // P3-11：多窗口。新窗口加载同一份前端；`?session=<id>` 让前端打开指定会话。
+  ipcMain.handle('wexora:open-window', (_event, sessionId: unknown) => {
+    const id = typeof sessionId === 'string' ? sessionId : ''
+    createWindow(id)
+    return { ok: true }
+  })
+
+  // P3-12：日志面板。读主进程日志的尾部（默认 400 行）。
+  ipcMain.handle('wexora:logs', (_event, limit: unknown) => {
+    const max = typeof limit === 'number' && Number.isFinite(limit) ? Math.max(1, Math.min(5_000, limit)) : 400
+    const file = path.join(app.getPath('userData'), 'logs', 'main.log')
+    try {
+      const text = fs.readFileSync(file, 'utf8')
+      const lines = text.split('\n')
+      return { ok: true, path: file, lines: lines.slice(-max), total: lines.length }
+    } catch (error) {
+      return { ok: false, path: file, lines: [], total: 0, error: String(error) }
+    }
+  })
 }
 
 /** 执行顶部应用栏发来的命令。 */
-function runShellCommand(command: string): void {  if (command === 'reload') {
+function runShellCommand(command: string): void {
+  if (command === 'reload') {
     if (mainWindow && !mainWindow.isDestroyed()) void mainWindow.webContents.reload()
     return
   }
@@ -1381,8 +1495,16 @@ function runShellCommand(command: string): void {  if (command === 'reload') {
     app.quit()
     return
   }
+  if (command === 'check-update') {
+    // 打开「系统」分区（更新 UI 在那里），并立即触发一次检查；
+    // 结果经 wexora:update-state 推给前端。
+    mainWindow?.webContents.send('wexora:open-settings', '系统')
+    void checkForUpdates()
+    return
+  }
   if (command === 'settings') {
     mainWindow?.webContents.send('wexora:open-settings')
+    return
   }
 }
 
@@ -1449,9 +1571,28 @@ app.whenReady().then(async () => {
   // 先起本地服务并建窗：点击 exe 后立刻看到启动页，后端解析放后台并行。
   await startLocalServer()
   log(`本地界面：http://127.0.0.1:${localPort}/`)
+  // 内置浏览器反向代理：独立端口，绕开 XFO / frame-ancestors，同时与
+  // 应用源隔离（代理页不能读写应用的 DOM / /api）。
+  try {
+    browserProxy = await startBrowserProxy()
+    log(`浏览器代理：http://127.0.0.1:${browserProxy.port}/`)
+  } catch (error) {
+    warn(`浏览器代理启动失败：${String(error)}`)
+  }
+  // 开发态等 Vite 就绪再建窗：concurrently 是并行启动，Electron 往往比 Vite 快，
+  // 直接 loadURL 会拿到 ERR_CONNECTION_REFUSED，窗口停在空白页。
+  if (devUrl && !(await waitReachable(devUrl, 20_000))) {
+    warn(`Vite 开发服务器 20s 内未就绪（${devUrl}），回退到本地 web/ 构建产物`)
+    devUrl = ''
+  }
+  if (devUrl) log(`开发界面：${devUrl}`)
   createWindow()
+  if (mainWindow !== null) initUpdater(mainWindow, { log, warn })
   buildTray()
+  registerGlobalShortcuts()
   void resolveBackendWithNotify()
+  // 启动后静默检查一次（不弹窗）；有更新时「系统」分区会显示，用户自行决定。
+  if (app.isPackaged) setTimeout(() => { void checkForUpdates() }, 60_000)
 })
 
 app.on('window-all-closed', () => {
@@ -1461,6 +1602,11 @@ app.on('window-all-closed', () => {
 app.on('before-quit', (event) => {
   if (cleaningUp) return
   cleaningUp = true
+  try {
+    globalShortcut.unregisterAll()
+  } catch {
+    /* 退出路径上失败无所谓 */
+  }
   if (localServer) {
     try {
       localServer.close()
@@ -1468,6 +1614,14 @@ app.on('before-quit', (event) => {
       /* 退出路径上失败无所谓 */
     }
     localServer = null
+  }
+  if (browserProxy !== null) {
+    try {
+      browserProxy.close()
+    } catch {
+      /* 退出路径上失败无所谓 */
+    }
+    browserProxy = null
   }
   // 按端口的回收是异步 spawn：先挂起退出，等它落地后再真正退出。
   event.preventDefault()

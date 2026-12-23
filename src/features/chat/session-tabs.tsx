@@ -1,25 +1,23 @@
 /**
- * 会话多标签（P8-10）。
+ * 会话多标签（P3-4）。
  *
- * 维护一组打开的会话 id（localStorage），点标签切换当前会话；
- * 「+」新建会话并打开。分屏未做（dsh 0.1.1 渲染器是单会话）。
+ * 维护一组打开的会话 id（localStorage），点标签切换当前会话；「+」新建会话。
+ * 不依赖 cordis ctx：会话列表走 `session.list` RPC，切换走 `rpc-bridge`
+ * 注入的 `sessions.open`，因此可以直接挂在 `ChatDomain` 下。
+ *
+ * 分屏不在这一层做（框架的 conversation 渲染器是单会话）；右栏的分屏见
+ * `right-panel-store`。
  */
 import React from 'react'
-import type { Context } from '@deepseek-ai/cordis'
-
-interface SessionsLike {
-  list?: {
-    getSnapshot(): { items?: Array<{ sessionId?: string; title?: string }>; current?: string }
-    subscribe(listener: () => void): () => void
-  }
-  open?(id: string): void
-}
-
-interface ConnectionLike {
-  rpc?: { call(channel: string, endpoint: string, payload: unknown): Promise<unknown> }
-}
+import { callRpc, getOpenSessionBridge } from './rpc-bridge'
+import { getCurrentSession, subscribeRightPanel } from '@/features/preview/right-panel-store'
 
 const KEY = 'wexora-open-tabs'
+
+interface SessionSummary {
+  sessionId: string
+  title?: string
+}
 
 function readTabs(): string[] {
   try {
@@ -40,125 +38,120 @@ function writeTabs(tabs: string[]): void {
   }
 }
 
-export function SessionTabs(props: { ctx: Context }): React.ReactNode {
-  const { ctx } = props
-  const sessions = ctx.get('sessions') as unknown as SessionsLike | undefined
-  const connection = ctx.get('connection') as unknown as ConnectionLike | undefined
+export function SessionTabs(): React.ReactNode {
   const [tabs, setTabs] = React.useState<string[]>(() => readTabs())
-  const [current, setCurrent] = React.useState<string | undefined>(() => sessions?.list?.getSnapshot().current)
+  const [current, setCurrent] = React.useState<string | undefined>(() => getCurrentSession())
   const [titles, setTitles] = React.useState<Record<string, string>>({})
 
+  // 当前会话由框架驱动：右栏 store 的 currentSession 会跟着变。
+  React.useEffect(() => subscribeRightPanel(() => setCurrent(getCurrentSession())), [])
+
+  // 标题：打开的标签变化时拉一次会话列表。
   React.useEffect(() => {
-    if (sessions === undefined || sessions.list === undefined) return undefined
-    const list = sessions.list
-    const sync = (): void => {
-      const snapshot = list.getSnapshot()
-      setCurrent(snapshot?.current)
-      const next: Record<string, string> = {}
-      for (const item of snapshot?.items ?? []) {
-        if (item.sessionId !== undefined) next[item.sessionId] = item.title ?? item.sessionId
-      }
-      setTitles(next)
-    }
-    sync()
-    return list.subscribe(sync)
-  }, [sessions])
-
-  React.useEffect(() => {
-    writeTabs(tabs)
-  }, [tabs])
-
-  const open = (id: string): void => {
-    sessions?.open?.(id)
-    setTabs((currentTabs) => (currentTabs.includes(id) ? currentTabs : [...currentTabs, id]))
-  }
-
-  const create = (): void => {
-    if (connection?.rpc === undefined) return
-    void connection.rpc
-      .call('/api', 'session.create', {})
-      .then((response: unknown) => {
-        const value = response as { ok?: boolean; value?: { sessionId?: string } }
-        const id = value?.value?.sessionId
-        if (id !== undefined) open(id)
+    if (tabs.length === 0) return undefined
+    let alive = true
+    void callRpc('session.list', {})
+      .then((result) => {
+        if (!alive) return
+        const items = (result as { items?: SessionSummary[] } | undefined)?.items
+        if (!Array.isArray(items)) return
+        const next: Record<string, string> = {}
+        for (const item of items) {
+          if (typeof item.sessionId !== 'string') continue
+          next[item.sessionId] = item.title ?? item.sessionId
+        }
+        setTitles(next)
       })
-      .catch((error: unknown) => console.warn('[wexora] 新建会话失败：', error))
-  }
+      .catch(() => undefined)
+    return () => {
+      alive = false
+    }
+  }, [tabs.length])
+
+  // 当前会话不在标签里时自动加进来（用户从侧栏切了会话）。
+  React.useEffect(() => {
+    if (current === undefined || tabs.includes(current)) return
+    const next = [...tabs, current]
+    setTabs(next)
+    writeTabs(next)
+  }, [current, tabs])
 
   const close = (id: string): void => {
-    setTabs((currentTabs) => currentTabs.filter((item) => item !== id))
+    const next = tabs.filter((item) => item !== id)
+    setTabs(next)
+    writeTabs(next)
   }
 
-  if (tabs.length === 0 && current === undefined) return null
+  const open = (id: string): void => {
+    const openSession = getOpenSessionBridge()
+    if (openSession !== undefined) openSession(id)
+  }
+
+  if (tabs.length === 0) return null
 
   return (
     <div
+      role="tablist"
+      aria-label="打开的会话"
       style={{
         display: 'flex',
         alignItems: 'center',
-        gap: 4,
-        padding: '0 10px',
+        gap: 2,
+        padding: '0 8px',
         height: 32,
-        borderBottom: '1px solid var(--wx-border-l2)',
-        background: 'var(--wx-bg-layer-1)',
         overflowX: 'auto',
+        borderBottom: '1px solid var(--wx-border, rgba(127,127,127,0.2))',
+        background: 'var(--wx-bg-base)',
       }}
-      role="tablist"
-      aria-label="会话标签"
     >
-      {tabs.map((id) => (
-        <div
-          key={id}
-          role="tab"
-          aria-selected={id === current}
-          onClick={() => open(id)}
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 6,
-            height: 24,
-            padding: '0 8px',
-            borderRadius: 6,
-            cursor: 'pointer',
-            maxWidth: 180,
-            background: id === current ? 'var(--wx-bg-layer-3)' : 'transparent',
-            color: id === current ? 'var(--wx-label-primary)' : 'var(--wx-label-tertiary)',
-            fontSize: 12,
-            whiteSpace: 'nowrap',
-          }}
-        >
-          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{titles[id] ?? id}</span>
-          <button
-            type="button"
-            aria-label={`关闭 ${titles[id] ?? id}`}
-            onClick={(event) => {
-              event.stopPropagation()
-              close(id)
+      {tabs.map((id) => {
+        const active = id === current
+        return (
+          <div
+            key={id}
+            role="tab"
+            aria-selected={active}
+            title={titles[id] ?? id}
+            onClick={() => open(id)}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              maxWidth: 180,
+              padding: '0 8px',
+              height: 26,
+              borderRadius: 6,
+              background: active ? 'var(--wx-interactive-bg-hover, rgba(127,127,127,0.16))' : 'transparent',
+              color: active ? 'var(--wx-label-primary)' : 'var(--wx-label-secondary)',
+              cursor: 'pointer',
+              flex: 'none',
             }}
-            style={{ border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', padding: 0, fontSize: 12 }}
           >
-            ×
-          </button>
-        </div>
-      ))}
-      <button
-        type="button"
-        aria-label="新建会话"
-        onClick={create}
-        style={{
-          width: 24,
-          height: 24,
-          borderRadius: 6,
-          border: '1px solid var(--wx-border-l2)',
-          background: 'transparent',
-          color: 'var(--wx-label-secondary)',
-          cursor: 'pointer',
-          fontSize: 14,
-          lineHeight: '20px',
-        }}
-      >
-        +
-      </button>
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
+              {titles[id] ?? id}
+            </span>
+            <button
+              type="button"
+              aria-label={`关闭 ${titles[id] ?? id}`}
+              onClick={(event) => {
+                event.stopPropagation()
+                close(id)
+              }}
+              style={{
+                border: 'none',
+                background: 'transparent',
+                color: 'inherit',
+                cursor: 'pointer',
+                padding: 0,
+                fontSize: 12,
+                lineHeight: 1,
+              }}
+            >
+              ×
+            </button>
+          </div>
+        )
+      })}
     </div>
   )
 }

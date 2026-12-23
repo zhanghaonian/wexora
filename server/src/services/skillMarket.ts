@@ -11,6 +11,8 @@ export interface SkillMarketEntry {
   tags: string[]
   instruction: string
   allowed_tools: string[]
+  /** P2-6：上游版本（更新检查用）。 */
+  version: string
 }
 
 const ENTRIES: SkillMarketEntry[] = [
@@ -21,6 +23,7 @@ const ENTRIES: SkillMarketEntry[] = [
     category: '研发',
     tags: ['code', 'review'],
     allowed_tools: ['read_file', 'list_dir', 'glob', 'search_text'],
+    version: '1',
     instruction: [
       '你是代码审查员。',
       '1. 先读取相关文件，理解上下文；',
@@ -36,6 +39,7 @@ const ENTRIES: SkillMarketEntry[] = [
     category: '办公',
     tags: ['report', 'daily'],
     allowed_tools: ['read_file', 'list_dir', 'search_text'],
+    version: '1',
     instruction: [
       '你是日报助手。',
       '1. 读取今天的任务板 / 会话记录；',
@@ -50,6 +54,7 @@ const ENTRIES: SkillMarketEntry[] = [
     category: '数据',
     tags: ['data', 'csv'],
     allowed_tools: ['read_file', 'list_dir', 'glob', 'search_text', 'run_command'],
+    version: '1',
     instruction: [
       '你是数据分析助手。',
       '1. 先确认数据字段、类型和缺失值；',
@@ -65,6 +70,7 @@ const ENTRIES: SkillMarketEntry[] = [
     category: '办公',
     tags: ['doc', 'writing'],
     allowed_tools: ['read_file', 'list_dir', 'search_text', 'write_file', 'edit_file'],
+    version: '1',
     instruction: [
       '你是技术文档作者。',
       '1. 先确认读者和文档目标；',

@@ -1813,8 +1813,10 @@ src/features/bots/
 ### 11.2 Wexora 既有文档
 
 - `README.md`：能力全景与快速开始。
-- `AGENT_CAPABILITY_PLAN.md`：P0–P9 能力差距与优先级（本方案与其 P4/P5/P6 对齐）。
+- `docs/GAP-ANALYSIS-VS-CLAUDE-CODEX-WORKBUDDY-PI.md`：对标 Claude Code / Codex /
+  WorkBuddy / Pi 的能力缺口与 P0–P5 补齐方案（本方案与其 P4 对齐）。
 - `CONTRIBUTING.md`：构建、签名、验证方式。
+- `SECURITY.md`：威胁模型与漏洞报告渠道。
 - `server/README.md`：后端装配与 RPC。
 
 ### 11.3 版本说明

@@ -16,7 +16,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import http from 'node:http'
 import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SERVER_ROOT = path.resolve(HERE, '..')
@@ -42,12 +42,29 @@ function loadTsModules(entry, resolveDir) {
     external: ['node:*'],
     target: 'node20',
     logLevel: 'silent',
+    // 打包产物以 data: URL 载入，`import.meta.url` 会是 data: scheme，
+    // `fileURLToPath` 直接抛 ERR_INVALID_URL_SCHEME。指向一个真实文件，
+    // 让 store/paths.ts 之类的模块能正常求出仓库根。
+    define: { 'import.meta.url': JSON.stringify(pathToFileURL(path.join(SERVER_ROOT, 'src', 'index.ts')).href) },
   })
   const code = result.outputFiles[0].text
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`)
 }
 
-const { ToolRegistry, grantApproval, revokeApproval, clearApprovals, denyTool, undenyTool, allowTool, hasApproval } =
+const {
+  ToolRegistry,
+  grantApproval,
+  revokeApproval,
+  clearApprovals,
+  denyTool,
+  undenyTool,
+  allowTool,
+  hasApproval,
+  setPermissionRule,
+  removePermissionRule,
+  evaluatePermissionRules,
+  suggestPermissionRule,
+} =
   await loadTsModules(
     "import { ToolRegistry } from './registry.ts'; export { ToolRegistry };\n" +
       "export * from '../services/toolPermissions.ts';\n",
@@ -206,6 +223,89 @@ const timedOut = await expectError('run_command', {
 check('run_command 超时标记', timedOut.output?.timed_out === true)
 await expectError('run_command', { command: `${nodeBin} -e "process.exit(3)"` }, 'COMMAND_FAILED', 'run_command 非 0 退出码回错误')
 await expectError('run_command', { command: 'echo hi', cwd: '../' }, 'PATH_OUT_OF_BOUNDS', 'run_command 越界 cwd 拒绝')
+
+// ---- P0-5：工具子进程环境变量白名单 ----
+process.env.WEXORA_SECRET_TEST = 'leaked-secret'
+const envProbe = `${nodeBin} -e "process.stdout.write(process.env.WEXORA_SECRET_TEST || 'EMPTY')"`
+const leaked = await expectOk('run_command', { command: envProbe }, 'P0-5 内部 WEXORA_* 不透传', (r) => r.content === 'EMPTY')
+check('P0-5 WEXORA_* 被丢弃', leaked.content === 'EMPTY')
+const pathProbe = `${nodeBin} -e "process.stdout.write(process.env.PATH ? 'HAS_PATH' : 'NO_PATH')"`
+const hasPath = await expectOk('run_command', { command: pathProbe }, 'P0-5 PATH 保留', (r) => r.content === 'HAS_PATH')
+check('P0-5 PATH 在白名单内', hasPath.content === 'HAS_PATH')
+const injected = await expectOk('run_command', {
+  command: `${nodeBin} -e "process.stdout.write(process.env.WEXORA_SECRET_TEST || 'EMPTY')"`,
+  env: { WEXORA_SECRET_TEST: 'from-args' },
+}, 'P0-5 入参 env 不能注入被拒绝的变量', (r) => r.content === 'EMPTY')
+check('P0-5 入参 env 拒绝项被丢弃', injected.content === 'EMPTY')
+// 普通自定义变量：默认丢弃，显式放行后可见。
+process.env.MY_CUSTOM_VAR = 'custom-value'
+const customProbe = `${nodeBin} -e "process.stdout.write(process.env.MY_CUSTOM_VAR || 'EMPTY')"`
+const customHidden = await expectOk('run_command', { command: customProbe }, 'P0-5 未放行变量默认丢弃', (r) => r.content === 'EMPTY')
+check('P0-5 自定义变量默认丢弃', customHidden.content === 'EMPTY')
+process.env.WEXORA_TOOL_ENV_ALLOW = 'MY_CUSTOM_VAR'
+const allowedExtra = await expectOk('run_command', { command: customProbe }, 'P0-5 WEXORA_TOOL_ENV_ALLOW 可放行', (r) => r.content === 'custom-value')
+check('P0-5 显式放行生效', allowedExtra.content === 'custom-value')
+// 即使显式放行，带秘密语义的变量名仍然被拒。
+process.env.MY_API_KEY = 'should-not-leak'
+process.env.WEXORA_TOOL_ENV_ALLOW = 'MY_API_KEY'
+const secretProbe = `${nodeBin} -e "process.stdout.write(process.env.MY_API_KEY || 'EMPTY')"`
+const secretBlocked = await expectOk('run_command', { command: secretProbe }, 'P0-5 秘密变量名即使放行也拒绝', (r) => r.content === 'EMPTY')
+check('P0-5 秘密变量名强制拒绝', secretBlocked.content === 'EMPTY')
+delete process.env.WEXORA_TOOL_ENV_ALLOW
+delete process.env.WEXORA_SECRET_TEST
+delete process.env.MY_CUSTOM_VAR
+delete process.env.MY_API_KEY
+
+// ---- P0-4：参数级权限规则 ----
+const ruleIds = []
+function addRule(input) {
+  const rule = setPermissionRule(input)
+  ruleIds.push(rule.id)
+  return rule
+}
+function effectOf(tool, args) {
+  return evaluatePermissionRules(tool, args)?.effect
+}
+try {
+  // commandName：按命令名放行 / 拒绝，而不是整条命令文本。
+  addRule({ tool: 'run_command', effect: 'deny', field: 'commandName', pattern: 'rm' })
+  check('P0-4 commandName 命中带参数的命令', effectOf('run_command', { command: 'rm -rf /tmp/x' }) === 'deny')
+  check('P0-4 commandName 不误伤同前缀命令', effectOf('run_command', { command: 'rmdir /tmp/x' }) !== 'deny')
+  check('P0-4 commandName 支持路径形式', effectOf('run_command', { command: '/bin/rm -rf /tmp/x' }) === 'deny')
+
+  // flag：只拒绝带特定 flag 的调用。
+  addRule({ tool: 'run_command', effect: 'deny', field: 'flag', pattern: '--force' })
+  check('P0-4 flag 命中 --force', effectOf('run_command', { command: 'git push --force origin main' }) === 'deny')
+  check('P0-4 flag 不误伤普通调用', effectOf('run_command', { command: 'git push origin main' }) !== 'deny')
+
+  // pathPrefix：目录级放行 / 拒绝，且不误伤同前缀目录。
+  addRule({ tool: 'write_file', effect: 'deny', field: 'pathPrefix', pattern: '/repo/src' })
+  check('P0-4 pathPrefix 命中子文件', effectOf('write_file', { path: '/repo/src/a.ts' }) === 'deny')
+  check('P0-4 pathPrefix 命中目录本身', effectOf('write_file', { path: '/repo/src' }) === 'deny')
+  check('P0-4 pathPrefix 不误伤同前缀目录', effectOf('write_file', { path: '/repo/srcx/a.ts' }) !== 'deny')
+
+  // urlHost：按主机名放行 / 拒绝。
+  addRule({ tool: 'web_fetch', effect: 'deny', field: 'urlHost', pattern: 'evil.example' })
+  check('P0-4 urlHost 命中', effectOf('web_fetch', { url: 'https://evil.example/a?b=1' }) === 'deny')
+  check('P0-4 urlHost 不误伤', effectOf('web_fetch', { url: 'https://good.example/a' }) !== 'deny')
+
+  // deny > ask > allow 的优先级在参数级规则上同样成立。
+  addRule({ tool: 'run_command', effect: 'allow', field: 'commandName', pattern: 'git' })
+  addRule({ tool: 'run_command', effect: 'ask', field: 'flag', pattern: 'push' })
+  check('P0-4 deny 优先于 allow', effectOf('run_command', { command: 'git push --force' }) === 'deny')
+  check('P0-4 ask 优先于 allow', effectOf('run_command', { command: 'git push' }) === 'ask')
+  check('P0-4 allow 命中无冲突命令', effectOf('run_command', { command: 'git status' }) === 'allow')
+
+  // suggestPermissionRule：审批 UI 的「记住这次选择」。
+  const cmdSuggestion = suggestPermissionRule('run_command', { command: 'npm run build' }, 'allow')
+  check('P0-4 建议规则：命令取命令名', cmdSuggestion?.field === 'commandName' && cmdSuggestion.pattern === 'npm', JSON.stringify(cmdSuggestion))
+  const pathSuggestion = suggestPermissionRule('write_file', { path: '/repo/src/a.ts' }, 'allow')
+  check('P0-4 建议规则：文件取目录', pathSuggestion?.field === 'pathPrefix' && pathSuggestion.pattern === '/repo/src', JSON.stringify(pathSuggestion))
+  const urlSuggestion = suggestPermissionRule('web_fetch', { url: 'https://docs.example/x' }, 'allow')
+  check('P0-4 建议规则：URL 取主机名', urlSuggestion?.field === 'urlHost' && urlSuggestion.pattern === 'docs.example', JSON.stringify(urlSuggestion))
+} finally {
+  for (const id of ruleIds) removePermissionRule(id)
+}
 
 // ---- web_fetch ----
 await expectError('web_fetch', { url: localPage }, 'TOOL_APPROVAL_REQUIRED', 'web_fetch 未授权回 TOOL_APPROVAL_REQUIRED')

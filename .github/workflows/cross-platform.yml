@@ -1,0 +1,63 @@
+name: 跨平台
+
+# P5-4：跨平台第一阶段。
+#
+# 只跑「类型检查 + 单测 + 验证脚本」，**不打包**：
+#   - Rust 沙箱辅助进程（wexora-sandbox.exe）是 Windows-only（windows-sys）；
+#   - electron-builder 的 macOS 签名 / 公证需要证书，CI 上没有。
+#
+# 代码层的可移植性由这一层保证：所有 Windows 专属服务（剪贴板 / 截屏 /
+# 电脑操作 / DPAPI）都有 `process.platform !== 'win32'` 的降级路径。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: cross-platform-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 静态检查
+        run: npm run check
+
+      - name: 单元测试
+        run: npm run test
+
+      - name: 后端验证脚本
+        working-directory: server
+        run: |
+          node scripts/verify-tools.mjs
+          node scripts/verify-agent-extras.mjs
+          node scripts/verify-audit-chain.mjs
+          node scripts/verify-git.mjs
+          node scripts/verify-p1-protocols.mjs
+          node scripts/verify-p1-session.mjs
+          node scripts/verify-p2-tools.mjs
+          node scripts/verify-p2-mcp.mjs
+          node scripts/verify-p4.mjs
+
+      - name: 前端构建（冒烟）
+        run: npm run build:web

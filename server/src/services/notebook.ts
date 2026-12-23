@@ -26,6 +26,8 @@ export function runNotebook(input: {
   language: 'python' | 'node'
   code: string
   timeoutMs?: number
+  /** 可选：工作目录（工具层解析到工作区内）；默认用临时目录。 */
+  cwd?: string
 }): Promise<NotebookResult> {
   const language = input.language === 'node' ? 'node' : 'python'
   const code = String(input.code ?? '')
@@ -44,7 +46,7 @@ export function runNotebook(input: {
     let timedOut = false
     let settled = false
     const proc = spawn(command, args, {
-      cwd: dir,
+      cwd: input.cwd ?? dir,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     })

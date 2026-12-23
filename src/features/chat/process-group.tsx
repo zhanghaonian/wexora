@@ -176,13 +176,6 @@ function turnStatusOf(node: ChatNode): string | undefined {
   return undefined
 }
 
-function reasoningBlocks(blocks: unknown): { text: string }[] {
-  if (!Array.isArray(blocks)) return []
-  return blocks.filter(
-    (block: any) => block?.kind === 'reasoning' && typeof block?.text === 'string' && block.text.trim() !== '',
-  )
-}
-
 function firstLine(text: string): string {
   // 模型输出的 reasoning 常以 "\n\n" 开头；直接取第一行会得到空摘要
   // （截图里一排没有内容的「思考」行）。这里取第一个非空行。
@@ -191,6 +184,20 @@ function firstLine(text: string): string {
     if (trimmed !== '') return trimmed
   }
   return ''
+}
+
+/**
+ * 流式推理的「最新一行」。
+ *
+ * 0.2.3 的 ReasoningRow 在 `running` 时用 latestLine（摘要跟随文本末尾），
+ * 结束后才回到 firstLine。旧实现无条件用 firstLine，于是整段思考期间摘要
+ * 冻结在第一行 —— 看起来就像「思考内容没有渲染」。
+ */
+function latestLine(text: string): string {
+  // 末尾的换行 / 空白不算内容，否则摘要会停在空行上。
+  const visible = text.trimEnd()
+  const newline = visible.lastIndexOf('\n')
+  return newline === -1 ? visible : visible.slice(newline + 1)
 }
 
 function toolNameOf(node: ChatNode): string {
@@ -256,6 +263,20 @@ function GroupIcon({ name, running }: { name: string; running: boolean }): React
 
 function GroupReasoning({ text, running }: { text: string; running: boolean }): React.JSX.Element {
   const [expanded, setExpanded] = React.useState(false)
+  const summaryRef = React.useRef<HTMLSpanElement | null>(null)
+  // 运行中跟随最新一行，结束后回到首行（对齐 0.2.3 ReasoningRow）。
+  const summary = running ? latestLine(text) : firstLine(text)
+  // 摘要用 nowrap + ellipsis 截断；运行中把视口滚到行尾，让最新内容可见。
+  // 用 rAF 合并一帧内的多次 chunk，避免每个 delta 都强制同步布局。
+  React.useEffect(() => {
+    if (typeof requestAnimationFrame !== 'function') return undefined
+    const frame = requestAnimationFrame(() => {
+      const element = summaryRef.current
+      if (element === null) return
+      element.scrollLeft = running ? Math.max(0, element.scrollWidth - element.clientWidth) : 0
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [running, summary])
   return (
     <div className="wx-group-reasoning" data-state={running ? 'running' : 'ok'}>
       <P.DisclosureRow
@@ -266,8 +287,14 @@ function GroupReasoning({ text, running }: { text: string; running: boolean }): 
         expandOnRowClick
         onToggle={() => setExpanded((value) => !value)}
         collapsedContent={
-          firstLine(text) === '' ? undefined : (
-            <span className="wx-group-reasoning__summary">{firstLine(text)}</span>
+          summary === '' ? undefined : (
+            <span
+              ref={summaryRef}
+              className="wx-group-reasoning__summary"
+              data-follow-end={running || undefined}
+            >
+              {summary}
+            </span>
           )
         }
       >
@@ -313,45 +340,137 @@ function GroupToolRow(props: {
 }
 
 /* ------------------------------------------------------------------ *
- * 组条目：按 order（已按 anchorSeq 升序）收集同一轮的推理 / 工具
+ * 组条目：按事件时序（step → block）收集同一轮的推理 / 工具
  * ------------------------------------------------------------------ */
 
 type TurnItem =
   | { kind: 'reasoning'; text: string; anchorSeq: number; nodeKey: string; blockIndex: number }
+  | { kind: 'text'; text: string; anchorSeq: number; nodeKey: string; blockIndex: number }
   | { kind: 'tool'; key: string; name: string; anchorSeq: number }
 
+/**
+ * tool-call 座位的 key（runtime 的 `conversationContextKey`：
+ * `${kind.length}:${kind}${id}`）。
+ */
+function toolNodeKey(callId: string): string {
+  return `${'tool-call'.length}:tool-call${callId}`
+}
+
+/**
+ * 收集同一轮的组内条目，**按事件发生的先后**排序。
+ *
+ * 不能直接按 `chat.order`（anchorSeq 升序）遍历：assistant-step 的 anchorSeq
+ * 在流式期间是 `firstVisibleSeq`，一旦该步收到 `assistant/message` 就跳成
+ * `settled.seq`；而 tool-call 的 anchorSeq 是 `tool/call` 的 seq，服务端在
+ * 工具块 block-end 时就发 `tool/call`，早于 `assistant/message`。于是这一步
+ * 一结束，anchorSeq 就反超所有工具行，`order` 翻转成 [tool-call, step] ——
+ * 组内工具行被排到推理行**上面**，组本身也跳到工具座位之后（表现为「工具
+ * 调用 / 思考没有出现在它该出现的位置」）。
+ *
+ * 这里改为以 assistant-step 的 `data.blocks` 为准：blocks 本身就是模型输出
+ * 的时序（reasoning / text / tool-call 交替），tool-call 块按 callId 映射回
+ * 对应的 tool-call 座位。没有被任何块覆盖的工具行（例如该步没有可见助手
+ * 内容，座位因此不在 `order` 里）按它们自己的 step 归位，保证既不丢行、
+ * 也不会跑到后面步骤的条目之后。
+ */
 function collectTurnItems(
   order: readonly string[],
   nodeStore: any,
   turn: number,
 ): TurnItem[] {
   if (typeof nodeStore?.get !== 'function') return []
-  const items: TurnItem[] = []
+  const stepOf = (node: ChatNode): number => readCoordinates(node).step ?? 0
+
+  const steps: ChatNode[] = []
+  const tools: ChatNode[] = []
   for (const key of order) {
     const candidate = nodeStore.get(key) as ChatNode | undefined
     if (candidate === undefined) continue
     if (readCoordinates(candidate).turn !== turn) continue
-    if (candidate.kind === 'assistant-step') {
-      const blocks = reasoningBlocks(candidate.data?.blocks)
-      for (let index = 0; index < blocks.length; index += 1) {
+    if (candidate.kind === 'assistant-step') steps.push(candidate)
+    else if (candidate.kind === 'tool-call') tools.push(candidate)
+  }
+  // 同一轮的多步按 step 升序；step 缺失时退回 anchorSeq，保持稳定。
+  steps.sort((left, right) => stepOf(left) - stepOf(right) || left.anchorSeq - right.anchorSeq)
+
+  const seenTools = new Set<string>()
+  const byStep = new Map<number, TurnItem[]>()
+
+  for (const step of steps) {
+    const items: TurnItem[] = []
+    const blocks = Array.isArray(step.data?.blocks) ? step.data.blocks : []
+    for (let index = 0; index < blocks.length; index += 1) {
+      const block = blocks[index] as { kind?: string; text?: unknown; callId?: unknown } | undefined
+      if (block === undefined) continue
+      if (block.kind === 'reasoning') {
+        if (typeof block.text !== 'string' || block.text.trim() === '') continue
         items.push({
           kind: 'reasoning',
-          text: blocks[index].text,
-          anchorSeq: candidate.anchorSeq,
-          nodeKey: candidate.key,
+          text: block.text,
+          anchorSeq: step.anchorSeq,
+          nodeKey: step.key,
           blockIndex: index,
         })
+        continue
       }
-    } else if (candidate.kind === 'tool-call') {
-      items.push({
-        kind: 'tool',
-        key: candidate.key,
-        name: toolNameOf(candidate),
-        anchorSeq: candidate.anchorSeq,
-      })
+      if (block.kind === 'text') {
+        if (typeof block.text !== 'string' || block.text.trim() === '') continue
+        items.push({
+          kind: 'text',
+          text: block.text,
+          anchorSeq: step.anchorSeq,
+          nodeKey: step.key,
+          blockIndex: index,
+        })
+        continue
+      }
+      if (block.kind !== 'tool-call') continue
+      const callId = typeof block.callId === 'string' ? block.callId : ''
+      if (callId === '') continue
+      const key = toolNodeKey(callId)
+      // tool/call 事件到达前座位还不存在：跳过，等它出现后本函数会重算。
+      const node = nodeStore.get(key) as ChatNode | undefined
+      if (node === undefined || seenTools.has(key)) continue
+      seenTools.add(key)
+      items.push({ kind: 'tool', key, name: toolNameOf(node), anchorSeq: node.anchorSeq })
+    }
+    byStep.set(stepOf(step), items)
+  }
+
+  // 未被任何 assistant-step 块覆盖的工具行：按自己的 step 归位（该步没有
+  // 可见助手内容时，这一步在 byStep 里还没有条目）。
+  const tail: TurnItem[] = []
+  for (const tool of tools) {
+    if (seenTools.has(tool.key)) continue
+    seenTools.add(tool.key)
+    const item: TurnItem = { kind: 'tool', key: tool.key, name: toolNameOf(tool), anchorSeq: tool.anchorSeq }
+    const step = readCoordinates(tool).step
+    if (step === undefined) {
+      tail.push(item)
+      continue
+    }
+    const list = byStep.get(step)
+    if (list === undefined) byStep.set(step, [item])
+    else list.push(item)
+  }
+  tail.sort((left, right) => left.anchorSeq - right.anchorSeq)
+
+  const result: TurnItem[] = []
+  for (const step of [...byStep.keys()].sort((left, right) => left - right)) {
+    result.push(...(byStep.get(step) ?? []))
+  }
+  const all = result.concat(tail)
+  // 最后一段正文是「结论」，留给 AssistantGroupView 单独渲染；
+  // 其余正文（进度说明）收进折叠的过程组。
+  let lastTextIndex = -1
+  for (let index = all.length - 1; index >= 0; index -= 1) {
+    if (all[index]?.kind === 'text') {
+      lastTextIndex = index
+      break
     }
   }
-  return items
+  if (lastTextIndex >= 0) all.splice(lastTextIndex, 1)
+  return all
 }
 
 /** 该轮是否存在可见的 assistant-step（即过程组的挂载点）。 */
@@ -413,6 +532,19 @@ function AssistantGroupView(props: NodeRendererProps): React.JSX.Element | null 
     () => isTurnAnchor(order, nodeStore, node),
     [order, nodeStore, node],
   )
+  // 只有最后一个 step 的回复是「结论」；前面的正文都是过程，收进折叠组。
+  // 用 nodeStore 实时计算，避免 node.location 缓存导致中间步骤的回复不消失。
+  const lastStepNumber = React.useMemo(() => {
+    if (turn === undefined || typeof nodeStore?.values !== 'function') return undefined
+    let max = 0
+    for (const candidate of nodeStore.values() as Iterable<ChatNode>) {
+      if (readCoordinates(candidate).turn !== turn) continue
+      const step = readCoordinates(candidate).step
+      if (step !== undefined && step > max) max = step
+    }
+    return max > 0 ? max : undefined
+  }, [nodeStore, turn])
+  const isLastStep = lastStepNumber === undefined || lastStepNumber === coordinates.step
 
   const items = React.useMemo(
     () => (turn === undefined || !anchor ? [] : collectTurnItems(order, nodeStore, turn)),
@@ -443,19 +575,26 @@ function AssistantGroupView(props: NodeRendererProps): React.JSX.Element | null 
   const explicitOpen = useCollapse(groupKey)
   const open = groupKey === null ? true : explicitOpen ?? (running || interrupted)
 
+  // 流式期间用户可能展开过过程组；回合结束后回到默认折叠，避免中间正文
+  // （进度说明）一直占着结论区。结束后用户再点开则保持展开。
+  const wasRunning = React.useRef(running)
+  React.useEffect(() => {
+    if (wasRunning.current && !running && groupKey !== null) setCollapse(groupKey, false)
+    wasRunning.current = running
+  }, [running, groupKey])
+
   const replyNode = React.useMemo(() => {
-    // 过程组已接管 reasoning 与 tool-call，回复块只保留正文（及其它非工具块）。
-    // 过滤后为空就返回 null —— 否则空回复块会占高度，在组与正文之间留出空白。
-    const blocks = (Array.isArray(data.blocks) ? data.blocks : []).filter(
-      (block: any) =>
-        block?.kind !== 'reasoning' &&
-        block?.kind !== 'tool-call' &&
-        // 空文本块（模型偶尔输出 text:""）也要丢弃，否则会渲染成空白段落。
-        !(block?.kind === 'text' && typeof block?.text === 'string' && block.text.trim() === ''),
+    // 非最后一步的正文都是过程，不单独显示。
+    if (!isLastStep) return null
+    // 过程组已接管 reasoning / tool-call / 中间正文，回复块只保留最后一段正文
+    // （结论）。过滤后为空就返回 null，避免空回复块占高度。
+    const textBlocks = (Array.isArray(data.blocks) ? data.blocks : []).filter(
+      (block: any) => block?.kind === 'text' && typeof block?.text === 'string' && block.text.trim() !== '',
     )
-    if (blocks.length === 0) return null
-    return { ...node, data: { ...data, blocks } }
-  }, [node, data])
+    const lastText = textBlocks.at(-1)
+    if (lastText === undefined) return null
+    return { ...node, data: { ...data, blocks: [lastText] } }
+  }, [node, data, isLastStep])
 
   if (AssistantView === undefined) return HIDDEN
 
@@ -475,9 +614,9 @@ function AssistantGroupView(props: NodeRendererProps): React.JSX.Element | null 
   const count = renderableTools.length + reasoning.length
   const title = running
     ? renderableTools.length > 0
-      ? '正在处理…'
+      ? `正在处理 · ${renderableTools.length} 项`
       : '思考中…'
-    : '已完成'
+    : `已完成 · ${renderableTools.length + reasoning.length} 项`
 
   return (
     <div className="wx-process-group" data-open={open || undefined} data-running={running || undefined}>
@@ -509,6 +648,10 @@ function AssistantGroupView(props: NodeRendererProps): React.JSX.Element | null 
                 text={item.text}
                 running={running && index === visibleItems.length - 1}
               />
+            ) : item.kind === 'text' ? (
+              <div key={`x:${item.nodeKey}:${item.blockIndex}`} className="wx-process-group__text">
+                {item.text}
+              </div>
             ) : (
               <GroupToolRow
                 key={`t:${item.key}`}

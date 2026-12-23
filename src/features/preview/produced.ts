@@ -3,8 +3,17 @@
  *
  * 官方 `ui-deliverables` 依赖宿主在 Turn data 里发布 `deliverables`，
  * Wexora 自研后端没有这个字段，所以这里直接从 `session.history` 里扫
- * `write_file` / `edit_file` 的成功调用，按轮次汇总路径，供对话尾的
- * 产出文件行使用。产出文件点击后经 `openFile` → 预览器打开。
+ * 成功的写文件类工具调用，按轮次汇总路径，供对话尾的交付物卡片 /
+ * 右侧「交付物」页使用。产出文件点击后经 `openFile` → 预览器打开。
+ *
+ * 为什么不再从结论正文里正则抠路径：结论经常提到「之前工作区里那份
+ * xxx.pptx 跟本次无关，我没有动它」，按正文抠会把没生成的文件也算成
+ * 交付物，和工具实际写出的文件对不上。这里以工具结果为准。
+ *
+ * 覆盖的写文件工具：write_file / edit_file（含框架别名 write / edit）、
+ * office_write（docx/xlsx/pptx/csv）、chart / svg / image、calendar / mail、
+ * browser_screenshot；notebook_exec / run_command 的结果里若出现
+ * 「已生成 / 已写入 / 已保存」标记，也按结果文本里的绝对路径收集。
  *
  * 增量：每个会话记住已扫到的最远 seq，再次扫描只拉 `sinceSeq` 之后的事件
  * （后端 `session.history` 支持），避免长会话每次全量重扫。
@@ -20,18 +29,53 @@ interface ToolCallEvent {
   arguments?: unknown
 }
 
-function pathOf(args: unknown): string | undefined {
+/** 明确会写文件的工具（按工具名收集参数里的 path）。 */
+const WRITE_TOOLS = new Set([
+  'write_file',
+  'edit_file',
+  'write',
+  'edit',
+  'office_write',
+  'chart',
+  'calendar',
+  'mail',
+  'svg',
+  'image',
+  'browser_screenshot',
+])
+
+/** 结果文本里出现这些标记时，说明工具确实落盘了文件。 */
+const GENERATED_MARKER_RE = /(?:已生成|已写入|已保存|已导出|已创建|已输出|saved(?:\s+to)?|saved:)/i
+
+const FILE_EXTENSIONS =
+  'pptx|ppt|docx|doc|xlsx|xls|csv|tsv|pdf|png|jpe?g|gif|webp|bmp|svg|ico|avif|md|markdown|mdx|txt|json|ya?ml|toml|xml|html?|css|scss|less|js|mjs|cjs|ts|tsx|jsx|py|rb|go|rs|java|c|h|cpp|hpp|cs|php|sql|sh|bat|ps1|ics|eml|zip|rar|7z|tar|gz|mp3|mp4|wav|webm|mov|avi|mkv|m4a|ogg|flac'
+
+/** 结果文本里的 Windows 绝对路径（遇到空白 / 中英文标点就停）。 */
+const ABS_PATH_RE = new RegExp(
+  `[A-Za-z]:[\\\\/][^\\s"'<>|（）()【】，。；:]+?\\.(?:${FILE_EXTENSIONS})`,
+  'gi',
+)
+
+function parseArgs(args: unknown): Record<string, unknown> | undefined {
   if (typeof args === 'string') {
+    if (args.trim().length === 0) return undefined
     try {
-      const parsed = JSON.parse(args) as { path?: unknown }
-      return typeof parsed?.path === 'string' ? parsed.path : undefined
+      const parsed = JSON.parse(args) as unknown
+      return typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : undefined
     } catch {
       return undefined
     }
   }
-  if (typeof args === 'object' && args !== null) {
-    const path = (args as { path?: unknown }).path
-    return typeof path === 'string' ? path : undefined
+  return typeof args === 'object' && args !== null ? (args as Record<string, unknown>) : undefined
+}
+
+/** 工具参数里的输出路径（不同工具字段名不完全一致）。 */
+function pathOf(args: unknown): string | undefined {
+  const parsed = parseArgs(args)
+  if (parsed === undefined) return undefined
+  for (const key of ['path', 'file', 'output', 'target', 'save_path', 'savePath', 'filename']) {
+    const value = parsed[key]
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim()
   }
   return undefined
 }
@@ -80,10 +124,29 @@ export function producedTurns(sessionId: string): Array<{ turn: number; paths: s
     .map(([turn, paths]) => ({ turn, paths: [...paths] }))
 }
 
-/** 从工具结果文本里取「已写入 <path>」的绝对路径（服务端会回显解析后的路径）。 */
-function pathFromResultText(text: string): string | undefined {
-  const match = /(?:已写入|于)\s+([^\s（(]+)/.exec(text)
-  return match?.[1]
+/** 从工具结果文本里取所有绝对路径（服务端回显的解析后路径）。 */
+function pathsFromResultText(text: string): string[] {
+  const found: string[] = []
+  const seen = new Set<string>()
+  for (const match of text.matchAll(ABS_PATH_RE)) {
+    const value = match[0]
+    if (value.length === 0 || seen.has(value)) continue
+    seen.add(value)
+    found.push(value)
+  }
+  return found
+}
+
+/**
+ * 去掉「相对路径 + 同一文件的绝对路径」重复。
+ *
+ * 工具参数里常是相对路径（`智能体汇报.pptx`），结果文本里回显的是绝对路径
+ * （`C:\...\workspace\智能体汇报.pptx`）。两者是同一个文件，只留绝对路径。
+ */
+function dedupePaths(paths: string[]): string[] {
+  const absolute = paths.filter((path) => /^[A-Za-z]:[\\/]/u.test(path))
+  const relative = paths.filter((path) => !/^[A-Za-z]:[\\/]/u.test(path))
+  return [...absolute, ...relative.filter((path) => !absolute.some((item) => item.endsWith(path)))]
 }
 
 /** 取 tool/result 的正文文本（wire 形状：message.content[0].content[0].text）。 */
@@ -117,7 +180,8 @@ async function scanProduced(sessionId: string): Promise<void> {
     if (events.length === 0) return
 
     const bySession = cache.get(sessionId) ?? new Map<number, string[]>()
-    const calls = new Map<string, { turn: number; path: string }>()
+    /** callId → { turn, name, argPath } */
+    const calls = new Map<string, { turn: number; name: string; argPath?: string }>()
     const okCallIds = new Set<string>()
     // 游标只推进到已结束的回合：运行中的回合可能还没发 tool/result，提前推进
     // 会把它漏掉（下次增量扫描不会再拉这段）。
@@ -133,14 +197,22 @@ async function scanProduced(sessionId: string): Promise<void> {
       }
       if (event.type === 'tool/call') {
         const data = event.data as ToolCallEvent
-        if (data?.name !== 'write_file' && data?.name !== 'edit_file') continue
+        const name = typeof data?.name === 'string' ? data.name : ''
+        if (typeof data?.callId !== 'string') continue
         const turn = typeof data.turn === 'number' ? data.turn : 0
-        const path = pathOf(data.arguments)
-        if (typeof data.callId === 'string' && path !== undefined && path.length > 0) {
-          calls.set(data.callId, { turn, path })
-        }
+        const argPath = pathOf(data.arguments)
+        calls.set(data.callId, { turn, name, ...(argPath === undefined ? {} : { argPath }) })
       }
     }
+
+    const addPath = (turn: number, path: string): void => {
+      const trimmed = path.trim()
+      if (trimmed.length === 0) return
+      const list = bySession.get(turn) ?? []
+      if (!list.includes(trimmed)) list.push(trimmed)
+      bySession.set(turn, list)
+    }
+
     for (const entry of events) {
       const event = entry?.event
       if (event?.type !== 'tool/result') continue
@@ -151,20 +223,33 @@ async function scanProduced(sessionId: string): Promise<void> {
       const failed = data?.error !== undefined || message?.content?.[0]?.isError === true
       if (failed) continue
       okCallIds.add(callId)
-      // 工具结果里回显的是解析后的绝对路径，优先用它（参数里的相对路径
-      // 在换会话 / 换工作区后可能解析不到）。
-      const resultPath = pathFromResultText(resultTextOf(message))
-      if (resultPath !== undefined) {
-        const record = calls.get(callId)
-        if (record !== undefined) calls.set(callId, { ...record, path: resultPath })
+      const call = calls.get(callId)
+      if (call === undefined) continue
+      const text = resultTextOf(message)
+      const writeLike = WRITE_TOOLS.has(call.name)
+      const generated = GENERATED_MARKER_RE.test(text)
+      // 明确写文件的工具：参数里的 path + 结果里回显的绝对路径都要。
+      // 其他工具（notebook_exec / run_command）：只有结果文本带「已生成」
+      // 之类标记时才收，避免把 read_file / list_dir 的路径误算成产出。
+      if (writeLike) {
+        if (call.argPath !== undefined) addPath(call.turn, call.argPath)
+        for (const path of pathsFromResultText(text)) addPath(call.turn, path)
+      } else if (generated) {
+        for (const path of pathsFromResultText(text)) addPath(call.turn, path)
       }
     }
-    for (const [callId, { turn, path }] of calls.entries()) {
+
+    // 只保留成功调用对应的产出（失败的工具结果已经跳过，这里再兜底一次）。
+    for (const [callId, call] of calls.entries()) {
       if (!okCallIds.has(callId)) continue
-      const list = bySession.get(turn) ?? []
-      if (!list.includes(path)) list.push(path)
-      bySession.set(turn, list)
+      if (call.argPath !== undefined && WRITE_TOOLS.has(call.name)) addPath(call.turn, call.argPath)
     }
+
+    // 相对路径与同一文件的绝对路径去重。
+    for (const [turn, paths] of bySession.entries()) {
+      bySession.set(turn, dedupePaths(paths))
+    }
+
     cache.set(sessionId, bySession)
     // 只把游标推进到已结束回合的末尾；运行中的回合下次会重新拉。
     cursor.set(sessionId, endedSeq > (since ?? 0) ? endedSeq : maxSeq)

@@ -16,6 +16,7 @@ import { ensureDataDir } from '../store/paths.js'
 import { RpcFailure } from '../rpc/protocol.js'
 import { eventBus } from './events.js'
 import { auditLog } from './audit.js'
+import { loadOrCreateKey, storeKey } from './keyring.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 
 export interface CredentialView {
@@ -27,26 +28,6 @@ export interface CredentialView {
 const REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 /** 加密信封标记：老明文文件仍能读（兼容迁移），新写入一律加密。 */
 const ENVELOPE_KEY = '__encrypted__'
-
-/** 从进程级 key 文件派生 AES key；key 文件仅当前用户可读（Windows 上尽力）。 */
-function loadOrCreateKey(): Buffer {
-  const dir = ensureDataDir()
-  const keyFile = path.join(dir, '.credential-key')
-  try {
-    const existing = fs.readFileSync(keyFile, 'utf8').trim()
-    if (/^[0-9a-f]{64}$/i.test(existing)) return Buffer.from(existing, 'hex')
-  } catch {
-    /* 首次运行 */
-  }
-  const key = randomBytes(32)
-  fs.mkdirSync(dir, { recursive: true })
-  try {
-    fs.writeFileSync(keyFile, key.toString('hex'), { mode: 0o600 })
-  } catch {
-    /* 只读目录：退化为进程内 key（重启后无法解密，写时降级明文） */
-  }
-  return key
-}
 
 function encryptValue(value: string, key: Buffer): string {
   const iv = randomBytes(12)
@@ -187,9 +168,8 @@ export class CredentialsService {
    */
   rotateKey(): { rotated: true } {
     const next = randomBytes(32)
-    const dir = ensureDataDir()
-    fs.mkdirSync(dir, { recursive: true })
-    fs.writeFileSync(path.join(dir, '.credential-key'), next.toString('hex'), { mode: 0o600 })
+    // 走 keyring：优先 DPAPI 信封，不再把明文 key 写回 `.credential-key`。
+    storeKey(next)
     this.key = next
     this.persist()
     auditLog.record({ type: 'credential.key-rotated', actor: 'user', outcome: 'ok' })

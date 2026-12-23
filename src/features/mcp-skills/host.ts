@@ -27,6 +27,8 @@ export interface McpServerView {
   /** unknown / ready / error */
   status: string
   tools: McpToolInfo[]
+  /** 工具级 allowlist：空数组 = 允许全部（编辑表单回填用）。 */
+  allowedTools: string[]
   last_error: string
   note: string
   category: string
@@ -64,6 +66,132 @@ export interface McpTestResult {
 export interface McpRefreshResult {
   tools: McpToolInfo[]
   count: number
+}
+
+/** 与 `mcp.resources` 的条目同形。 */
+export interface McpResourceInfo {
+  uri: string
+  name: string
+  mimeType?: string
+}
+
+/** 与 `mcp.prompts` 的条目同形。 */
+export interface McpPromptInfo {
+  name: string
+  description?: string
+  arguments?: Array<{ name: string; required?: boolean }>
+}
+
+// ------------------------------------------------------------------ 市场目录
+export interface MarketSourceInfo {
+  id: string
+  name: string
+  description: string
+  homepage: string
+  kinds: string[]
+}
+
+export interface MarketMcpTool {
+  name: string
+  description: string
+  inputSchema?: Record<string, unknown>
+}
+
+export interface MarketParam {
+  name: string
+  description: string
+  required: boolean
+  location: string
+}
+
+export interface MarketMcpEntry {
+  id: string
+  source: string
+  name: string
+  displayName: string
+  description: string
+  category: string
+  tags: string[]
+  homepage: string
+  detailUrl: string
+  verified: boolean
+  official: boolean
+  stars: number
+  views: number
+  downloads: number
+  transport: 'stdio' | 'http' | 'sse' | 'unknown'
+  command: string
+  args: string[]
+  url: string
+  headers: Record<string, string>
+  env: Record<string, string>
+  requiredParams: MarketParam[]
+  tools: MarketMcpTool[]
+  readme: string
+  connectable: boolean
+}
+
+export interface MarketSkillEntry {
+  id: string
+  source: string
+  name: string
+  owner: string
+  description: string
+  category: string
+  tags: string[]
+  version: string
+  downloads: number
+  likes: number
+  detailUrl: string
+  fileUrl: string
+  installable: boolean
+  instruction?: string
+  allowed_tools?: string[]
+}
+
+export interface MarketPage<T> {
+  source: string
+  kind: 'mcp' | 'skill'
+  query: string
+  page: number
+  pageSize: number
+  total: number
+  hasMore: boolean
+  items: T[]
+  error?: string
+  /** 来自后端缓存（可能稍旧），客户端可先渲染再后台刷新。 */
+  cached?: boolean
+}
+
+export interface InstalledSkill {
+  id: string
+  name: string
+  description: string
+  source: string
+  category: string
+  tags: string[]
+  version: string
+  marketSource?: string
+  marketId?: string
+}
+
+export interface MarketListInput {
+  source?: string
+  query?: string
+  page?: number
+  pageSize?: number
+}
+
+export interface MarketConnectInput {
+  source: string
+  id: string
+  name?: string
+}
+
+export interface MarketInstallInput {
+  source?: string
+  id: string
+  name?: string
 }
 
 /** 一次 RPC 调用：`method` 是 `mcp.*` / `skillDir.*` 的 wire 名。 */
@@ -128,6 +256,23 @@ export interface McpSkillsHost {
   removeMcp(id: string): Promise<void>
   testMcp(id: string): Promise<McpTestResult>
   refreshMcp(id: string): Promise<McpRefreshResult>
+  /** 详情弹层：`resources/list`。 */
+  listMcpResources(id: string): Promise<{ resources: McpResourceInfo[] }>
+  /** 详情弹层：`prompts/list`。 */
+  listMcpPrompts(id: string): Promise<{ prompts: McpPromptInfo[] }>
+  // 市场目录（魔搭社区 / Hugging Face / 内置）。
+  listMcpMarket(input?: MarketListInput): Promise<MarketPage<MarketMcpEntry>>
+  /** 只读后端缓存（不触发网络）；没有缓存时返回 undefined。 */
+  peekMcpMarket(input?: MarketListInput): Promise<MarketPage<MarketMcpEntry> | undefined>
+  getMcpMarketDetail(source: string, id: string): Promise<MarketMcpEntry>
+  connectMcpMarket(input: MarketConnectInput): Promise<McpServerView>
+  listSkillMarket(input?: MarketListInput): Promise<MarketPage<MarketSkillEntry>>
+  /** 只读后端缓存（不触发网络）；没有缓存时返回 undefined。 */
+  peekSkillMarket(input?: MarketListInput): Promise<MarketPage<MarketSkillEntry> | undefined>
+  getSkillMarketDetail(source: string, id: string): Promise<{ entry: MarketSkillEntry; markdown?: string }>
+  installSkillMarket(input: MarketInstallInput): Promise<InstalledSkill>
+  /** 清掉服务端市场缓存并重新拉取。 */
+  refreshMarket(kind: 'mcp' | 'skill'): Promise<void>
   listSkills(): Promise<SkillDirectoryEntry[]>
   readSkill(path: string): Promise<{ path: string; content: string }>
   deleteSkill(path: string): Promise<void>
@@ -204,6 +349,68 @@ export function buildMcpSkillsHost(call: McpSkillsCall | null): McpSkillsHost {
     },
     async refreshMcp(id) {
       return (await guard()('mcp.refresh', { id })) as McpRefreshResult
+    },
+    async listMcpResources(id) {
+      const value = (await guard()('mcp.resources', { id })) as
+        | { resources?: McpResourceInfo[] }
+        | undefined
+      return { resources: Array.isArray(value?.resources) ? value.resources : [] }
+    },
+    async listMcpPrompts(id) {
+      const value = (await guard()('mcp.prompts', { id })) as
+        | { prompts?: McpPromptInfo[] }
+        | undefined
+      return { prompts: Array.isArray(value?.prompts) ? value.prompts : [] }
+    },
+    async listMcpMarket(input = {}) {
+      const value = (await guard()('mcpMarket.list', input)) as MarketPage<MarketMcpEntry> | undefined
+      return value ?? { source: 'all', kind: 'mcp', query: '', page: 1, pageSize: 20, total: 0, hasMore: false, items: [] }
+    },
+    async peekMcpMarket(input = {}) {
+      const value = (await guard()('mcpMarket.list', { ...input, cachedOnly: true })) as
+        | MarketPage<MarketMcpEntry>
+        | undefined
+      return value?.cached === true ? value : undefined
+    },
+    async getMcpMarketDetail(source, id) {
+      const value = (await guard()('mcpMarket.detail', { source, id })) as
+        | { entry?: MarketMcpEntry }
+        | undefined
+      if (value?.entry === undefined) throw new Error('mcpMarket.detail 未返回条目')
+      return value.entry
+    },
+    async connectMcpMarket(input) {
+      const value = (await guard()('mcpMarket.connect', input)) as
+        | { server?: McpServerView }
+        | undefined
+      if (value?.server === undefined) throw new Error('mcpMarket.connect 未返回服务器')
+      return value.server
+    },
+    async listSkillMarket(input = {}) {
+      const value = (await guard()('skillMarket.list', input)) as MarketPage<MarketSkillEntry> | undefined
+      return value ?? { source: 'all', kind: 'skill', query: '', page: 1, pageSize: 20, total: 0, hasMore: false, items: [] }
+    },
+    async peekSkillMarket(input = {}) {
+      const value = (await guard()('skillMarket.list', { ...input, cachedOnly: true })) as
+        | MarketPage<MarketSkillEntry>
+        | undefined
+      return value?.cached === true ? value : undefined
+    },
+    async getSkillMarketDetail(source, id) {
+      return (await guard()('skillMarket.detail', { source, id })) as {
+        entry: MarketSkillEntry
+        markdown?: string
+      }
+    },
+    async installSkillMarket(input) {
+      const value = (await guard()('skillMarket.install', input)) as
+        | { skill?: InstalledSkill }
+        | undefined
+      if (value?.skill === undefined) throw new Error('skillMarket.install 未返回技能')
+      return value.skill
+    },
+    async refreshMarket(kind) {
+      await guard()(kind === 'mcp' ? 'mcpMarket.refresh' : 'skillMarket.refresh', {})
     },
     async listSkills() {
       const value = (await guard()('skillDir.list', {})) as

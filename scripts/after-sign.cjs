@@ -35,7 +35,9 @@ function signatureStatus(file) {
 }
 
 module.exports = function afterSign(context) {
-  const outDir = context?.outDir ?? path.join(process.cwd(), 'dist')
+  // 只检查本次产物目录（appOutDir）。用 context.outDir 会把 dist 下上次构建的
+  // 安装包一起扫进来，签名状态误报；WEXORA_REQUIRE_SIGNED=1 时会误拦发布。
+  const outDir = context?.appOutDir ?? context?.outDir ?? path.join(process.cwd(), 'dist')
   const exes = listExes(outDir)
   if (exes.length === 0) {
     console.log('[afterSign] 没有 exe 需要检查。')

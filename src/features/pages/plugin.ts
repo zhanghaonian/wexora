@@ -16,6 +16,7 @@ import { PageHost } from './PageHost'
 import { pluginsInjected, marketInjected } from '@/features/plugins/injected'
 import { mcpSkillsInjected } from '@/features/mcp-skills/client'
 import { agentInjected } from '@/features/agent/client'
+import { botsInjected } from '@/features/bots/client'
 import { installWorkspaceHost } from '@/features/sidebar-nav/workspace'
 
 export const inject = ['slots', 'locale', 'connection', 'workspaces', 'sessions'] as const
@@ -38,6 +39,7 @@ export function apply(ctx: ClientContext): void {
         plugins: pluginsInjected(ctx),
         market: marketInjected(ctx),
         mcpSkills: mcpSkillsInjected(ctx),
+        bots: botsInjected(ctx),
       }),
     },
     PageHost as unknown as ComponentType,

@@ -112,30 +112,129 @@ function escapeXml(value: string): string {
     .replace(/"/g, '&quot;')
 }
 
-/** 写一个最小 DOCX（段落 + 标题）。 */
-export function writeDocx(filePath: string, paragraphs: Array<{ text: string; heading?: boolean }>): void {
-  const body = paragraphs
-    .map((paragraph) => {
-      const style = paragraph.heading === true ? '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>' : ''
-      return `<w:p>${style}<w:r><w:t xml:space="preserve">${escapeXml(paragraph.text)}</w:t></w:r></w:p>`
+/** DOCX 段落：支持标题 / 加粗 / 斜体 / 字号 / 颜色 / 对齐 / 列表。 */
+export interface DocxParagraph {
+  text: string
+  heading?: boolean
+  bold?: boolean
+  italic?: boolean
+  /** 字号（半磅，32 = 16pt）。 */
+  size?: number
+  /** 十六进制颜色（不含 #）。 */
+  color?: string
+  align?: 'left' | 'center' | 'right' | 'justify'
+  list?: 'bullet' | 'number'
+  /** 段前 / 段后间距（twips，20 = 1pt）。 */
+  spaceBefore?: number
+  spaceAfter?: number
+}
+
+export interface DocxTable {
+  type: 'table'
+  headers: string[]
+  rows: Array<Array<string | number>>
+  /** 列宽（twips），缺省均分。 */
+  widths?: number[]
+}
+
+export type DocxBlock = DocxParagraph | DocxTable | { type: 'pagebreak' }
+
+const DOCX_ALIGN: Record<string, string> = {
+  left: 'left',
+  center: 'center',
+  right: 'right',
+  justify: 'both',
+}
+
+function docxRun(text: string, paragraph: DocxParagraph): string {
+  const props: string[] = []
+  if (paragraph.bold === true || paragraph.heading === true) props.push('<w:b/>')
+  if (paragraph.italic === true) props.push('<w:i/>')
+  if (paragraph.color !== undefined) props.push(`<w:color w:val="${escapeXml(paragraph.color)}"/>`)
+  const size = paragraph.size ?? (paragraph.heading === true ? 32 : 22)
+  props.push(`<w:sz w:val="${size}"/><w:szCs w:val="${size}"/>`)
+  props.push('<w:rFonts w:ascii="Microsoft YaHei" w:eastAsia="Microsoft YaHei" w:hAnsi="Microsoft YaHei"/>')
+  return `<w:r><w:rPr>${props.join('')}</w:rPr><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`
+}
+
+function docxParagraphXml(paragraph: DocxParagraph, index: number): string {
+  const pPr: string[] = []
+  if (paragraph.heading === true) pPr.push('<w:pStyle w:val="Heading1"/>')
+  if (paragraph.align !== undefined) pPr.push(`<w:jc w:val="${DOCX_ALIGN[paragraph.align] ?? 'left'}"/>`)
+  if (paragraph.spaceBefore !== undefined || paragraph.spaceAfter !== undefined) {
+    pPr.push(`<w:spacing w:before="${paragraph.spaceBefore ?? 0}" w:after="${paragraph.spaceAfter ?? 0}"/>`)
+  }
+  const prefix = paragraph.list === 'bullet' ? '• ' : paragraph.list === 'number' ? `${index + 1}. ` : ''
+  return `<w:p><w:pPr>${pPr.join('')}</w:pPr>${docxRun(prefix + paragraph.text, paragraph)}</w:p>`
+}
+
+function docxTableXml(table: DocxTable): string {
+  const columns = Math.max(1, table.headers.length, ...table.rows.map((row) => row.length))
+  const widths = table.widths ?? Array.from({ length: columns }, () => Math.floor(9000 / columns))
+  const border = '<w:top w:val="single" w:sz="4" w:space="0" w:color="D0D7E5"/><w:left w:val="single" w:sz="4" w:space="0" w:color="D0D7E5"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="D0D7E5"/><w:right w:val="single" w:sz="4" w:space="0" w:color="D0D7E5"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="D0D7E5"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="D0D7E5"/>'
+  const cell = (value: string | number, width: number, header: boolean): string =>
+    `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/>${header ? '<w:shd w:val="clear" w:color="auto" w:fill="EEF2FF"/>' : ''}</w:tcPr>` +
+    `<w:p><w:pPr><w:spacing w:before="40" w:after="40"/></w:pPr>` +
+    docxRun(String(value ?? ''), { text: '', bold: header, size: 20 }) +
+    '</w:p></w:tc>'
+  const row = (values: Array<string | number>, header: boolean): string =>
+    `<w:tr>${Array.from({ length: columns }, (_, index) => cell(values[index] ?? '', widths[index] ?? 3000, header)).join('')}</w:tr>`
+  return (
+    '<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblBorders>' + border + '</w:tblBorders></w:tblPr>' +
+    `<w:tblGrid>${widths.map((width) => `<w:gridCol w:w="${width}"/>`).join('')}</w:tblGrid>` +
+    row(table.headers, true) +
+    table.rows.map((values) => row(values, false)).join('') +
+    '</w:tbl>'
+  )
+}
+
+/** 写 DOCX：段落 / 标题 / 表格 / 分页，支持加粗、斜体、字号、颜色、对齐、列表。 */
+export function writeDocx(filePath: string, blocks: Array<DocxBlock | { text: string; heading?: boolean }>): void {
+  let listIndex = 0
+  const body = blocks
+    .map((block) => {
+      if (block !== null && typeof block === 'object' && 'type' in block && block.type === 'pagebreak') {
+        return '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
+      }
+      if (block !== null && typeof block === 'object' && 'type' in block && block.type === 'table') {
+        return docxTableXml(block)
+      }
+      const paragraph = block as DocxParagraph
+      if (paragraph.list !== undefined) listIndex += 1
+      else listIndex = 0
+      return docxParagraphXml(paragraph, listIndex - 1)
     })
     .join('')
   const document = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}<w:sectPr/></w:body></w:document>`
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr></w:body></w:document>`
   const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
 <Default Extension="xml" ContentType="application/xml"/>
 <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
 </Types>`
   const rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
 </Relationships>`
+  const documentRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>`
+  const styles = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Microsoft YaHei" w:eastAsia="Microsoft YaHei" w:hAnsi="Microsoft YaHei"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="120" w:line="360" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>
+<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>
+<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="240" w:after="120"/><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr></w:style>
+<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/><w:pPr><w:keepNext/><w:spacing w:before="200" w:after="100"/><w:outlineLvl w:val="1"/></w:pPr><w:rPr><w:b/><w:sz w:val="26"/><w:szCs w:val="26"/></w:rPr></w:style>
+</w:styles>`
   const zip = writeZip([
     { name: '[Content_Types].xml', data: Buffer.from(contentTypes, 'utf8') },
     { name: '_rels/.rels', data: Buffer.from(rels, 'utf8') },
     { name: 'word/document.xml', data: Buffer.from(document, 'utf8') },
+    { name: 'word/_rels/document.xml.rels', data: Buffer.from(documentRels, 'utf8') },
+    { name: 'word/styles.xml', data: Buffer.from(styles, 'utf8') },
   ])
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   fs.writeFileSync(filePath, zip)
@@ -150,8 +249,14 @@ export function writeCsv(filePath: string, rows: Array<Array<string | number>>):
   }
   const text = rows.map((row) => row.map(escape).join(',')).join('\n')
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  fs.writeFileSync(filePath, `${text}\n`, 'utf8')
+  // UTF-8 BOM：Excel 在 Windows 上默认按 GBK 打开无 BOM 的 CSV，中文会乱码。
+  fs.writeFileSync(filePath, `﻿${text}\n`, 'utf8')
 }
+
+// ------------------------------------------------------------------ PPTX
+
+export { writePptx, PPTX_THEMES, type PptxSlide, type PptxTheme, type PptxThemeId, type PptxLayout, type PptxPreset } from './pptx.js'
+export { writeXlsx, type XlsxSheet } from './xlsx.js'
 
 // ------------------------------------------------------------------ SVG
 

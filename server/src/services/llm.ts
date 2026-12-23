@@ -318,6 +318,10 @@ function profileSchema(): SchemaNode {
       leaves.const('openai-responses'),
       leaves.const('anthropic-messages'),
       leaves.const('ollama'),
+      // P1-6：Gemini / Azure / Bedrock。
+      leaves.const('gemini-generateContent'),
+      leaves.const('azure-openai'),
+      leaves.const('bedrock-converse'),
     ]),
     baseURL: leaves.string(),
     models: arrayNode(modelEntry),

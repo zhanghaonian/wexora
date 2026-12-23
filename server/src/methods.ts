@@ -16,11 +16,13 @@ import type { SettingsService } from './services/settings.js'
 import type { CredentialsService } from './services/credentials.js'
 import type { LlmService } from './services/llm.js'
 import type { SessionService } from './services/sessions.js'
+import { isGitRepo, log as gitLog, restore as gitRestore, checkpoint as gitCheckpoint, status as gitStatus, diff as gitDiff } from './services/git.js'
+import { currentToolSession } from './services/toolPermissions.js'
 import type { WorkspaceService } from './services/workspace.js'
 import type { AgentPresetService } from './services/agent-presets.js'
 import type { GoalService } from './services/goals.js'
 import type { SkillService } from './services/skills.js'
-import { deleteSkill, importSkillDirectory, importSkillZip, readSkill, skillsDirectory } from './services/skillDir.js'
+import { deleteSkill, importSkillDirectory, importSkillZip, readSkill, skillsDirectory, writeSkillMarkdown } from './services/skillDir.js'
 import type { McpService } from './services/mcp.js'
 import type { JobService } from './services/jobs.js'
 import type { WorkflowService } from './services/workflows.js'
@@ -28,11 +30,28 @@ import { registerMethods } from './rpc/router.js'
 import { RpcFailure } from './rpc/protocol.js'
 import { questionService } from './services/questions.js'
 import { auditLog } from './services/audit.js'
+import { describeError, listErrorKinds } from './services/errorKinds.js'
+import type { TaskCenter } from './services/taskCenter.js'
+import type { PromptLibrary } from './services/promptLibrary.js'
+import type { Updater } from './services/updater.js'
+import type { ResourceRegistry, ResourceKind } from './services/resourceRegistry.js'
+import { startupProfiler } from './services/startupProfile.js'
 import { BackupService } from './services/backup.js'
 import type { SchedulerService } from './services/scheduler.js'
 import type { TriggerService, TriggerType } from './services/triggers.js'
 import { findWorkflowTemplate, listWorkflowTemplates } from './services/workflowTemplates.js'
-import { findSkillMarketEntry, listSkillMarket } from './services/skillMarket.js'
+import { findSkillMarketEntry } from './services/skillMarket.js'
+import {
+  clearMarketCache,
+  getMcpMarketEntry,
+  getSkillMarketEntry,
+  listMarketSources,
+  peekMcpMarket,
+  peekSkillMarket,
+  searchMcpMarket,
+  searchSkillMarket,
+} from './services/marketCatalog.js'
+import { parseSkillMarkdown } from './services/skills.js'
 import { unifiedDiff } from './utils/diff.js'
 import { listUsage, usageSummary } from './services/usage.js'
 import { metricsSnapshot } from './services/metrics.js'
@@ -42,7 +61,8 @@ import { runModelCompare } from './services/modelCompare.js'
 import { exportCrashes, listCrashes } from './services/crash.js'
 import { listTelemetry, recordTelemetry, setTelemetryEnabled, telemetryEnabled } from './services/telemetry.js'
 import { chat } from './llm/executor.js'
-import { openBrowser } from './services/browser.js'
+import { normalizeBrowserUrl, openBrowser } from './services/browser.js'
+import { fetchPage, inspectUrl } from './services/browserFetch.js'
 import { runWithAccessModeSession, grantApproval } from './services/toolPermissions.js'
 import { runWithToolRoot } from './tools/registry.js'
 import {
@@ -51,6 +71,13 @@ import {
   normalizeSessionAccessMode,
   setSessionAccessMode,
 } from './services/toolPermissions.js'
+import {
+  clampAccessMode,
+  getConfiguredTier,
+  resolvePolicy,
+  setConfiguredTier,
+  type TrustTier,
+} from './services/trustPolicy.js'
 import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -103,6 +130,22 @@ export interface AgentDomainServices {
   triggers?: unknown
   /** 工具注册中心（`tools` / `toolPermission` 两个 RPC 域的读 / 写面）。 */
   tools?: unknown
+  /** bot 域（P0）：BotService（身份 / home / Home Chat）。 */
+  bots?: unknown
+  /** bot 工作项（P1）：BotItemService（状态机 / 事件流 / Needs you）。 */
+  botItems?: unknown
+  /** bot 自动化（P2）：BotAutomationService（定时 / 事件 / webhook）。 */
+  automations?: unknown
+  /** bot 连接器（P2）：BotConnectorService（入站 / 出站 / who-can-ask）。 */
+  connectors?: unknown
+  /** bot worker（P3）：BotWorkerService（worktree / 子会话 / 报告）。 */
+  workers?: unknown
+  /** bot 群聊（P3）：BotRoomService（房间 / 消息 / @提及）。 */
+  rooms?: unknown
+  /** bot 导入（P3）：BotImportService（只读 reader / plan / apply）。 */
+  importer?: unknown
+  /** 备份恢复后重建 bot 域内存索引。 */
+  reloadBots?: () => Promise<void> | void
 }
 
 /**
@@ -130,6 +173,20 @@ const DOMAIN_METHOD_MODULES: ReadonlyArray<{
   },
   // tool / toolPermission：工具清单、启用停用与权限档位（读面 + 写面）。
   { key: 'tools', file: './methods/tools.js', exportName: 'registerToolMethods', requires: ['tools'] },
+  // bot 域（P0）：身份 / home 文件 / Home Chat / SOUL / MEMORY。
+  { key: 'bots', file: './methods/bots.js', exportName: 'registerBotMethods', requires: ['bots'] },
+  // bot 工作项（P1）：状态机 / 事件 / 评论 / 链接 / Needs you。
+  { key: 'botItems', file: './methods/botItems.js', exportName: 'registerBotItemMethods', requires: ['botItems'] },
+  // bot 自动化（P2）：定时 / 事件 / webhook。
+  { key: 'automations', file: './methods/botAutomations.js', exportName: 'registerBotAutomationMethods', requires: ['automations'] },
+  // bot 连接器（P2）：入站 / 出站 / who-can-ask。
+  { key: 'connectors', file: './methods/botConnectors.js', exportName: 'registerBotConnectorMethods', requires: ['connectors'] },
+  // bot worker（P3）：worktree / 子会话 / 报告。
+  { key: 'workers', file: './methods/botWorkers.js', exportName: 'registerBotWorkerMethods', requires: ['workers'] },
+  // bot 群聊（P3）：房间 / 消息 / @提及。
+  { key: 'rooms', file: './methods/botRooms.js', exportName: 'registerBotRoomMethods', requires: ['rooms'] },
+  // bot 导入（P3）：只读 reader / plan / apply。
+  { key: 'importer', file: './methods/botImport.js', exportName: 'registerBotImportMethods', requires: ['importer'] },
 ]
 
 export async function registerAllMethods(deps: {
@@ -144,6 +201,10 @@ export async function registerAllMethods(deps: {
   mcp: McpService
   jobs: JobService
   workflows: WorkflowService
+  taskCenter: TaskCenter
+  promptLibrary: PromptLibrary
+  updater: Updater
+  resources: ResourceRegistry
 } & AgentDomainServices): Promise<void> {
   const {
     settings,
@@ -157,12 +218,23 @@ export async function registerAllMethods(deps: {
     mcp,
     jobs,
     workflows,
+    taskCenter,
+    promptLibrary,
+    updater,
+    resources,
     plans,
     tasks,
     memory,
     scheduler,
     triggers,
   } = deps
+
+  /** git 读面用的会话 id：优先 payload.sessionId，否则用当前工具会话。 */
+  function gitSessionId(payload: unknown): string {
+    const value = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>).sessionId : undefined
+    if (typeof value === 'string' && value.length > 0) return value
+    return currentToolSession() ?? ''
+  }
 
   registerMethods({
     // ---------------------------------------------------------- host
@@ -172,7 +244,10 @@ export async function registerAllMethods(deps: {
       attachedSessions: 0,
       home: os.homedir(),
       canOpenPath: true,
+      trustTier: getConfiguredTier(),
     }),
+    // P3-6：启动性能归因（分段耗时 + 慢段）。
+    'host.startupProfile': async () => startupProfiler.snapshot(),
     'host.pickDirectory': async () => ({ path: null }),
     'host.listDirectory': async (payload) => listDirectory(payload?.path),
     'host.createDirectory': async (payload) => createDirectory(payload?.path, payload?.name),
@@ -186,7 +261,12 @@ export async function registerAllMethods(deps: {
       const type = typeof payload?.type === 'string' ? payload.type : undefined
       return { entries: auditLog.list(limit, type) }
     },
-    'audit.export': async () => ({ text: auditLog.export() }),
+    'audit.export': async () => auditLog.exportWithChain(),
+    // P0-6：哈希链校验。返回 ok / checked / brokenAt / reason。
+    'audit.verify': async () => auditLog.verify(),
+    // 错误显示单一真源（P2-8）：code → { title, owner, action }。
+    'error.describe': async (payload) => describeError(String(payload?.code ?? ''), payload?.message === undefined ? undefined : String(payload.message)),
+    'error.list': async () => ({ kinds: listErrorKinds() }),
     'audit.summary': async () => auditLog.summary(),
 
     // ---------------------------------------------------------- 可观测性 / 评估
@@ -239,12 +319,45 @@ export async function registerAllMethods(deps: {
       recordTelemetry(String(payload?.type ?? ''), payload?.props !== null && typeof payload?.props === 'object' ? payload.props as Record<string, unknown> : undefined)
       return { recorded: true }
     },
-    'host.updateInfo': async () => ({
-      version: HOST_VERSION,
-      channel: 'stable',
-      updateAvailable: null,
-      note: '更新通道与自动更新待接入；当前版本号来自 HOST_VERSION。',
+    'host.updateInfo': async () => {
+      const status = updater.status()
+      return {
+        version: HOST_VERSION,
+        channel: status.channel,
+        updateAvailable: status.available ?? null,
+        staged: status.staged ?? null,
+        restartRequired: status.restartRequired === true,
+        forced: updater.isForced(),
+        error: status.error ?? null,
+      }
+    },
+    // P3-1：自动更新（检查 / 下载校验 / 暂存 / 回滚）。
+    'update.check': async () => updater.check(),
+    'update.download': async () => {
+      const downloaded = await updater.download()
+      return { ...downloaded, staged: updater.stage(downloaded) }
+    },
+    'update.stage': async () => updater.status(),
+    'update.apply': async () => ({ applied: updater.status().restartRequired === true, restartRequired: true }),
+    'update.rollback': async () => updater.rollback(),
+    'update.status': async () => updater.status(),
+    // P3-2：资源回执台账（技能 / MCP / 插件 / 模板 / 工具）。
+    'resource.list': async (payload) => resources.list(
+      typeof payload?.kind === 'string' ? (payload.kind as ResourceKind) : undefined,
+    ),
+    'resource.get': async (payload) => ({ receipt: resources.get(String(payload?.id ?? '')) }),
+    'resource.record': async (payload) => resources.record({
+      id: String(payload?.id ?? ''),
+      kind: (typeof payload?.kind === 'string' ? payload.kind : 'plugin') as ResourceKind,
+      version: String(payload?.version ?? ''),
+      contentHash: String(payload?.contentHash ?? ''),
+      source: String(payload?.source ?? ''),
+      ...(typeof payload?.backupPath === 'string' ? { backupPath: payload.backupPath } : {}),
+      ...(typeof payload?.minClientVersion === 'string' ? { minClientVersion: payload.minClientVersion } : {}),
     }),
+    'resource.rollback': async (payload) => resources.rollback(String(payload?.id ?? '')),
+    'resource.remove': async (payload) => ({ removed: resources.remove(String(payload?.id ?? '')) }),
+    'resource.prune': async (payload) => resources.prune(typeof payload?.keep === 'number' ? payload.keep : 200),
 
     // ---------------------------------------------------------- backup
     // 备份 / 恢复数据目录（配置、凭据、会话、技能、MCP、工作流、记忆…）。
@@ -259,9 +372,16 @@ export async function registerAllMethods(deps: {
       if (id.trim().length === 0) {
         throw new RpcFailure('bad-request', 'id is required', { issues: ['id is required'] })
       }
-      return backupService().restore(id.trim(), {
+      const result = backupService().restore(id.trim(), {
         ...(payload?.includePlugins === true ? { includePlugins: true } : {}),
       })
+      // 恢复后重建 bot 域内存索引（bots / items / automations / connectors / rooms / workers）。
+      try {
+        await deps.reloadBots?.()
+      } catch (error) {
+        console.warn('[wexora-server] 恢复后重建 bot 索引失败：', error)
+      }
+      return result
     },
     'backup.remove': async (payload) => {
       const id = String(payload?.id ?? '')
@@ -413,18 +533,48 @@ export async function registerAllMethods(deps: {
     },
     'browser.open': async (payload) => {
       const url = typeof payload?.url === 'string' ? payload.url.trim() : ''
-      if (!/^https?:\/\//i.test(url)) {
+      // 先归一化：显式 http 保持 http，裸域名补协议（本机补 http）。
+      const target = normalizeBrowserUrl(url)
+      if (target.length === 0) {
         throw new RpcFailure('bad-request', 'url must start with http:// or https://', {
           issues: ['url must start with http:// or https://'],
         })
       }
-      const result = openBrowser(url)
+      const result = openBrowser(target)
       if (!result.ok) {
         throw new RpcFailure('browser-open-failed', result.error ?? '打开浏览器失败', {
           issues: [result.error ?? '打开浏览器失败'],
         })
       }
-      return { ok: true, url }
+      return { ok: true, url: result.url ?? target }
+    },
+    /**
+     * 探测一个 URL（内置浏览器用）：跟随重定向，返回最终地址、状态码，
+     * 以及是否被 `X-Frame-Options` / `CSP frame-ancestors` 禁止内嵌。
+     * 不下载正文，失败时返回结构化 error 而不是抛异常。
+     */
+    'browser.inspect': async (payload) => {
+      const url = typeof payload?.url === 'string' ? payload.url.trim() : ''
+      if (!/^https?:\/\//i.test(url)) {
+        throw new RpcFailure('bad-request', 'url must start with http:// or https://', {
+          issues: ['url must start with http:// or https://'],
+        })
+      }
+      return await inspectUrl(url)
+    },
+    /**
+     * 本地代理兜底：取回页面正文，前端用 `srcDoc` 渲染以绕开 frame-ancestors。
+     * 只允许 http(s)，限制 2MB / 8s；非文本内容返回空 html。
+     */
+    'browser.fetch': async (payload) => {
+      const url = typeof payload?.url === 'string' ? payload.url.trim() : ''
+      if (!/^https?:\/\//i.test(url)) {
+        throw new RpcFailure('bad-request', 'url must start with http:// or https://', {
+          issues: ['url must start with http:// or https://'],
+        })
+      }
+      const maxBytes = typeof payload?.maxBytes === 'number' ? payload.maxBytes : undefined
+      return await fetchPage(url, maxBytes !== undefined ? { maxBytes } : {})
     },
 
     // ---------------------------------------------------------- session
@@ -450,9 +600,22 @@ export async function registerAllMethods(deps: {
         cwd?: string
         sessionId?: string
         agentPreset?: string
+        title?: string
+        botId?: string
+        botChatKind?: 'home' | 'chat' | 'thread' | 'automation' | 'worker' | 'room'
+        botItemId?: string
       } = {}
       if (typeof input.cwd === 'string') createPayload.cwd = input.cwd
       if (typeof input.sessionId === 'string') createPayload.sessionId = input.sessionId
+      if (typeof input.title === 'string') createPayload.title = input.title
+      if (typeof input.botId === 'string') createPayload.botId = input.botId
+      if (
+        input.botChatKind === 'home' || input.botChatKind === 'chat' || input.botChatKind === 'thread' ||
+        input.botChatKind === 'automation' || input.botChatKind === 'worker' || input.botChatKind === 'room'
+      ) {
+        createPayload.botChatKind = input.botChatKind
+      }
+      if (typeof input.botItemId === 'string') createPayload.botItemId = input.botItemId
       if (typeof workspaceId === 'string' && workspaceId.length > 0) {
         createPayload.workspaceId = workspaceId
       }
@@ -488,6 +651,13 @@ export async function registerAllMethods(deps: {
         String(payload?.sessionId ?? ''),
         Array.isArray(payload?.tags) ? payload.tags.map((tag: unknown) => String(tag)) : [],
       ),
+    // P1-2：会话树。`session.children` 只列直接子会话，`session.tree` 递归。
+    'session.children': async (payload) => ({ children: sessions.children(String(payload?.sessionId ?? '')) }),
+    'session.tree': async (payload) => ({
+      tree: sessions.tree(
+        typeof payload?.sessionId === 'string' && payload.sessionId.length > 0 ? payload.sessionId : undefined,
+      ),
+    }),
     'session.export': async (payload) => {
       const format = payload?.format === 'json' ? 'json' : 'markdown'
       return sessions.export(String(payload?.sessionId ?? ''), format)
@@ -505,6 +675,11 @@ export async function registerAllMethods(deps: {
       sessions.forkAt(String(payload?.sessionId ?? ''), Number(payload?.seq ?? 0)),
     'session.trace': async (payload) =>
       sessions.trace(String(payload?.sessionId ?? ''), typeof payload?.limit === 'number' ? payload.limit : 500),
+    // P2-5：调用链火焰图（turn → step → tool 树 + 耗时）。
+    'session.traceTree': async (payload) =>
+      sessions.traceTree(String(payload?.sessionId ?? ''), typeof payload?.limit === 'number' ? payload.limit : 2_000),
+    // P2-9：最近一回合的分段耗时（模型 / 工具 / 总计）。
+    'session.turnTiming': async (payload) => ({ timing: sessions.turnTimingOf(String(payload?.sessionId ?? '')) }),
     'session.editMessage': async (payload) =>
       sessions.editMessage(String(payload?.sessionId ?? ''), String(payload?.content ?? '')),
     'session.rollbackToMessage': async (payload) =>
@@ -519,19 +694,21 @@ export async function registerAllMethods(deps: {
       if (sessionId.length === 0) {
         throw new RpcFailure('bad-request', 'sessionId is required', { issues: ['sessionId is required'] })
       }
-      return { mode: getSessionAccessMode(sessionId), defaultMode: DEFAULT_SESSION_ACCESS_MODE }
+      return { mode: getSessionAccessMode(sessionId), defaultMode: DEFAULT_SESSION_ACCESS_MODE, policy: resolvePolicy(getSessionAccessMode(sessionId)) }
     },
     'session.accessMode.set': async (payload) => {
       const sessionId = String(payload?.sessionId ?? '')
       if (sessionId.length === 0) {
         throw new RpcFailure('bad-request', 'sessionId is required', { issues: ['sessionId is required'] })
       }
-      const mode = normalizeSessionAccessMode(payload?.mode)
-      if (mode === undefined) {
+      const requested = normalizeSessionAccessMode(payload?.mode)
+      if (requested === undefined) {
         throw new RpcFailure('bad-request', 'mode must be one of read-only | workspace-write | danger-full-access', {
           issues: ['mode must be one of read-only | workspace-write | danger-full-access'],
         })
       }
+      // 信任层级夹取：server 模式下完全权限不可用，持久化也存夹取后的值。
+      const mode = clampAccessMode(requested)
       const ns = 'session-access-mode'
       const current = settings.value<unknown>(ns)
       const container =
@@ -559,12 +736,132 @@ export async function registerAllMethods(deps: {
       }
       return { mode }
     },
+    // ---------------------------------------------------------- 信任层级
+    // local / server / auto。server 是硬上限：完全权限不可用、shell 与
+    // 工具联网关闭、写 / 执行 / 联网逐次审批。详见 services/trustPolicy.ts。
+    'trust.get': async () => ({
+      tier: getConfiguredTier(),
+      resolved: resolvePolicy(DEFAULT_SESSION_ACCESS_MODE),
+    }),
+    'trust.set': async (payload) => {
+      const tier = String(payload?.tier ?? '') as TrustTier
+      if (tier !== 'local' && tier !== 'server' && tier !== 'auto') {
+        throw new RpcFailure('bad-request', 'tier must be one of local | server | auto', {
+          issues: ['tier must be one of local | server | auto'],
+        })
+      }
+      const previous = getConfiguredTier()
+      setConfiguredTier(tier)
+      settings.update('trust', { tier })
+      auditLog.record({
+        type: 'trust-tier.changed',
+        actor: 'user',
+        target: 'trust',
+        outcome: 'ok',
+        data: { from: previous, to: tier },
+      })
+      return { tier, resolved: resolvePolicy(DEFAULT_SESSION_ACCESS_MODE) }
+    },
     'session.prompt': async (payload) => sessions.prompt(String(payload?.sessionId ?? ''), payload ?? {}),
     'session.state': async (payload) => {
       const sessionId = String(payload?.sessionId ?? '')
       return { state: sessions.stateOf(sessionId), running: sessions.list().items.find((item) => item.sessionId === sessionId)?.running === true }
     },
     'session.resume': async (payload) => sessions.resume(String(payload?.sessionId ?? '')),
+    // P1-6：stopped 终态只续未完成步骤（已完成的不重跑）。
+    'session.continue': async (payload) => sessions.resume(String(payload?.sessionId ?? ''), 'continue'),
+    // 上下文预算（P1-1）：占用环 / 分项构成 / 压缩线。
+    'session.contextUsage': async (payload) => {
+      const sessionId = String(payload?.sessionId ?? '')
+      if (sessionId.length === 0) {
+        throw new RpcFailure('bad-request', 'sessionId is required', { issues: ['sessionId is required'] })
+      }
+      return { usage: sessions.contextUsage(sessionId) }
+    },
+    // 立即压缩（P1-2）：把当前历史概括成摘要，清空 llmMessages；压缩前打检查点。
+    'session.compact': async (payload) => {
+      const sessionId = String(payload?.sessionId ?? '')
+      if (sessionId.length === 0) {
+        throw new RpcFailure('bad-request', 'sessionId is required', { issues: ['sessionId is required'] })
+      }
+      return sessions.compact(sessionId)
+    },
+    // 上下文清理（P1-3）：按轮次移出 / 放回 / 清空 / 撤销。
+    'session.contextExclude': async (payload) => {
+      const sessionId = String(payload?.sessionId ?? '')
+      if (sessionId.length === 0) {
+        throw new RpcFailure('bad-request', 'sessionId is required', { issues: ['sessionId is required'] })
+      }
+      const turns = Array.isArray(payload?.turns) ? payload.turns.filter((item: unknown): item is number => typeof item === 'number') : []
+      return sessions.contextExclude(sessionId, turns)
+    },
+    'session.contextInclude': async (payload) => {
+      const sessionId = String(payload?.sessionId ?? '')
+      if (sessionId.length === 0) {
+        throw new RpcFailure('bad-request', 'sessionId is required', { issues: ['sessionId is required'] })
+      }
+      const turns = Array.isArray(payload?.turns) ? payload.turns.filter((item: unknown): item is number => typeof item === 'number') : []
+      return sessions.contextInclude(sessionId, turns)
+    },
+    'session.contextClear': async (payload) => sessions.contextClear(String(payload?.sessionId ?? '')),
+    'session.contextUndo': async (payload) => sessions.contextUndo(String(payload?.sessionId ?? '')),
+    // 消息排队（P1-5）：运行中提交走「下一轮排队」，当前回合结束后逐条执行。
+    'session.enqueue': async (payload) => {
+      const sessionId = String(payload?.sessionId ?? '')
+      if (sessionId.length === 0) {
+        throw new RpcFailure('bad-request', 'sessionId is required', { issues: ['sessionId is required'] })
+      }
+      const content = typeof payload?.content === 'string' ? payload.content : ''
+      if (content.trim().length === 0) {
+        throw new RpcFailure('bad-request', 'content is required', { issues: ['content is required'] })
+      }
+      return sessions.enqueue(sessionId, {
+        content,
+        ...(typeof payload?.requestId === 'string' ? { requestId: payload.requestId } : {}),
+        ...(typeof payload?.provider === 'string' && typeof payload?.model === 'string'
+          ? {
+              model: {
+                provider: payload.provider,
+                model: payload.model,
+                ...(typeof payload?.reasoningEffort === 'string' ? { reasoningEffort: payload.reasoningEffort } : {}),
+              },
+            }
+          : {}),
+      })
+    },
+    'session.queue.list': async (payload) => sessions.queueView(String(payload?.sessionId ?? '')),
+    'session.queue.update': async (payload) => sessions.queueUpdate(
+      String(payload?.sessionId ?? ''),
+      String(payload?.id ?? ''),
+      {
+        ...(typeof payload?.content === 'string' ? { content: payload.content } : {}),
+      },
+    ),
+    'session.queue.remove': async (payload) => sessions.queueRemove(
+      String(payload?.sessionId ?? ''),
+      String(payload?.id ?? ''),
+    ),
+    'session.queue.reorder': async (payload) => sessions.queueReorder(
+      String(payload?.sessionId ?? ''),
+      Array.isArray(payload?.ids) ? payload.ids.filter((item: unknown): item is string => typeof item === 'string') : [],
+    ),
+    'session.queue.resume': async (payload) => sessions.queueResume(String(payload?.sessionId ?? '')),
+    // P1-7：会话备注（user 通道）。
+    'session.setNote': async (payload) => sessions.setNote(
+      String(payload?.sessionId ?? ''),
+      String(payload?.note ?? ''),
+    ),
+    // P1-10：回合级预算护栏。0 / 缺省 = 不限。
+    'session.setBudget': async (payload) => sessions.setBudget(
+      String(payload?.sessionId ?? ''),
+      typeof payload?.budgetTokens === 'number' ? payload.budgetTokens : undefined,
+      typeof payload?.budgetCost === 'number' ? payload.budgetCost : undefined,
+    ),
+    // P2-2：绑定 / 解绑提示词包（只允许已发布版本）。
+    'session.bindPromptPack': async (payload) => sessions.bindPromptPack(
+      String(payload?.sessionId ?? ''),
+      typeof payload?.packId === 'string' && payload.packId.length > 0 ? payload.packId : undefined,
+    ),
     'session.checkpoint': async (payload) => sessions.checkpoint(String(payload?.sessionId ?? '')),
     'session.rollback': async (payload) =>
       sessions.rollback(String(payload?.sessionId ?? ''), String(payload?.checkpointId ?? '')),
@@ -608,23 +905,97 @@ export async function registerAllMethods(deps: {
       return skills.listForSession(workspace)
     },
     'skill.stats': async () => skills.stats(),
-    'skillMarket.list': async () => ({ entries: listSkillMarket() }),
+    // 市场目录：魔搭社区 / Hugging Face / 内置。`entries` 保留旧协议字段。
+    'skillMarket.sources': async () => ({ sources: listMarketSources('skill') }),
+    'skillMarket.list': async (payload) => {
+      const input = {
+        source: typeof payload?.source === 'string' ? payload.source : undefined,
+        query: typeof payload?.query === 'string' ? payload.query : undefined,
+        page: typeof payload?.page === 'number' ? payload.page : undefined,
+        pageSize: typeof payload?.pageSize === 'number' ? payload.pageSize : undefined,
+      }
+      if (payload?.cachedOnly === true) {
+        const cached = peekSkillMarket(input)
+        if (cached !== undefined) return { ...cached, entries: cached.items }
+      }
+      const page = await searchSkillMarket(input)
+      return { ...page, entries: page.items }
+    },
+    'skillMarket.detail': async (payload) => {
+      const source = String(payload?.source ?? '')
+      const id = String(payload?.id ?? '')
+      if (source.length === 0 || id.length === 0) {
+        throw new RpcFailure('bad-request', 'source and id are required', {})
+      }
+      return getSkillMarketEntry(source, id, { download: true })
+    },
     'skillMarket.install': async (payload) => {
-      const entry = findSkillMarketEntry(String(payload?.id ?? ''))
-      if (entry === undefined) {
-        throw new RpcFailure('bad-request', `skill not found: ${String(payload?.id ?? '')}`, {
-          issues: ['skill not found'],
+      const source = String(payload?.source ?? '')
+      const id = String(payload?.id ?? '')
+      // 旧协议：只传 id，按内置技能安装。
+      if (source.length === 0) {
+        const entry = findSkillMarketEntry(id)
+        if (entry === undefined) {
+          throw new RpcFailure('bad-request', `skill not found: ${id}`, {
+            issues: ['skill not found'],
+          })
+        }
+        const markdown = buildSkillMarkdown(entry.name, entry.description, entry.instruction, {
+          allowedTools: entry.allowed_tools,
+          category: entry.category,
+          tags: entry.tags,
+          version: entry.version,
+        })
+        const written = writeSkillMarkdown(entry.name, markdown)
+        return {
+          skill: {
+            id: written.path,
+            name: written.name,
+            description: written.description,
+            source: 'local',
+            category: entry.category,
+            tags: entry.tags,
+            version: entry.version,
+            marketSource: 'builtin',
+            marketId: `builtin:${entry.id}`,
+          },
+        }
+      }
+      const { entry, markdown } = await getSkillMarketEntry(source, id, { download: true })
+      if (markdown === undefined || markdown.trim().length === 0) {
+        throw new RpcFailure('bad-request', `技能正文为空：${id}`, { issues: ['empty skill markdown'] })
+      }
+      let parsed: ReturnType<typeof parseSkillMarkdown>
+      try {
+        parsed = parseSkillMarkdown(markdown)
+      } catch (error) {
+        throw new RpcFailure('bad-request', error instanceof Error ? error.message : String(error), {
+          issues: ['invalid skill markdown'],
         })
       }
-      const skill = skills.create({
-        name: entry.name,
-        description: entry.description,
-        instruction: entry.instruction,
-        allowed_tools: entry.allowed_tools,
-        category: entry.category,
-        tags: entry.tags,
-      })
-      return { skill }
+      const name = String(payload?.name ?? parsed.name ?? entry.name).trim()
+      if (name.length === 0) throw new RpcFailure('bad-request', 'skill name is required', {})
+      // 市场正文原样落盘；用户改了安装名时同步改 frontmatter，避免
+      // 「本地技能」页显示的名字和目录名对不上。
+      const content = name === parsed.name ? markdown : renameSkillMarkdown(markdown, name)
+      const written = writeSkillMarkdown(name, content)
+      return {
+        skill: {
+          id: written.path,
+          name: written.name,
+          description: written.description || entry.description,
+          source: 'local',
+          category: parsed.category || entry.category,
+          tags: parsed.tags.length > 0 ? parsed.tags : entry.tags,
+          version: parsed.version || entry.version,
+          marketSource: source,
+          marketId: entry.id,
+        },
+      }
+    },
+    'skillMarket.refresh': async () => {
+      clearMarketCache()
+      return { cleared: true }
     },
     'skill.rescan': async (payload) => {
       const workspace = payload?.workspace === undefined ? undefined : String(payload.workspace)
@@ -633,6 +1004,32 @@ export async function registerAllMethods(deps: {
     'skill.create': async (payload) => skills.create(payload ?? {}),
     'skill.update': async (payload) => skills.update(String(payload?.id ?? ''), payload?.patch ?? {}),
     'skill.remove': async (payload) => skills.remove(String(payload?.id ?? '')),
+    // P2-6：技能商店更新检查 / 三方合并 / 回滚。
+    'skill.checkUpdates': async () => skills.checkUpdates(),
+    'skill.merge': async (payload) => skills.merge(
+      String(payload?.id ?? ''),
+      payload?.strategy === 'ours' || payload?.strategy === 'manual' ? payload.strategy : 'theirs',
+      typeof payload?.manualText === 'string' ? payload.manualText : undefined,
+    ),
+    'skill.rollback': async (payload) => skills.rollback(String(payload?.id ?? '')),
+    // P6-09：搜索 / 启停 / 复制 / 导出 / 校验 / 依赖检查。
+    'skill.search': async (payload) => skills.search(
+      String(payload?.query ?? ''),
+      {
+        ...(typeof payload?.category === 'string' ? { category: payload.category } : {}),
+        ...(typeof payload?.tag === 'string' ? { tag: payload.tag } : {}),
+        ...(payload?.source === 'local' || payload?.source === 'user' ? { source: payload.source } : {}),
+        ...(typeof payload?.enabled === 'boolean' ? { enabled: payload.enabled } : {}),
+      },
+    ),
+    'skill.setEnabled': async (payload) => skills.setEnabled(String(payload?.id ?? ''), payload?.enabled === true),
+    'skill.duplicate': async (payload) => skills.duplicate(
+      String(payload?.id ?? ''),
+      typeof payload?.name === 'string' ? payload.name : undefined,
+    ),
+    'skill.export': async (payload) => skills.exportSkill(String(payload?.id ?? '')),
+    'skill.validate': async (payload) => skills.validate(String(payload?.text ?? '')),
+    'skill.validateDependencies': async () => skills.validateDependencies(),
 
     // ---------------------------------------------------------- 本地技能目录
     // 「MCP 与技能」页的本地技能：目录清单 / 读取 / 删除 / 导入（文件夹、ZIP）。
@@ -679,6 +1076,58 @@ export async function registerAllMethods(deps: {
     },
 
     // ---------------------------------------------------------- mcp（Wexora 扩展）
+    // 市场目录：魔搭社区 / Hugging Face 的 MCP 广场。连接 = 按条目配置建
+    // 本地 MCP 记录（随后可测试 / 编辑 / 删除）。
+    'mcpMarket.sources': async () => ({ sources: listMarketSources('mcp') }),
+    'mcpMarket.list': async (payload) => {
+    const input = {
+      source: typeof payload?.source === 'string' ? payload.source : undefined,
+      query: typeof payload?.query === 'string' ? payload.query : undefined,
+      page: typeof payload?.page === 'number' ? payload.page : undefined,
+      pageSize: typeof payload?.pageSize === 'number' ? payload.pageSize : undefined,
+    }
+    if (payload?.cachedOnly === true) {
+      const cached = peekMcpMarket(input)
+      if (cached !== undefined) return cached
+    }
+    return searchMcpMarket(input)
+  },
+    'mcpMarket.detail': async (payload) => ({
+      entry: await getMcpMarketEntry(String(payload?.source ?? ''), String(payload?.id ?? '')),
+    }),
+    'mcpMarket.connect': async (payload) => {
+      const entry = await getMcpMarketEntry(String(payload?.source ?? ''), String(payload?.id ?? ''))
+      if (!entry.connectable) {
+        throw new RpcFailure('bad-request', `该市场条目没有可用的连接配置：${entry.name}`, {
+          issues: ['missing mcp config'],
+        })
+      }
+      // 需要鉴权 / 必填参数的条目不能直接连：先引导用户去「配置」填好。
+      const required = entry.requiredParams.filter((param) => param.required)
+      if (required.length > 0) {
+        throw new RpcFailure(
+          'bad-request',
+          `该服务需要填写 ${required.map((param) => param.name).join('、')}，请点「配置」填写后再连接`,
+          { issues: ['missing required params'], params: required.map((param) => param.name) },
+        )
+      }
+      const transport = entry.transport === 'sse' ? 'http' : entry.transport
+      const name = uniqueMcpName(entry.name, payload?.name, mcp.list().map((item) => item.name))
+      const server = mcp.create({
+        name,
+        transport,
+        ...(transport === 'stdio'
+          ? { command: entry.command, args: entry.args, env: entry.env }
+          : { url: entry.url, headers: entry.headers }),
+        note: `来自${entry.source === 'modelscope' ? '魔搭社区' : 'Hugging Face'} · ${entry.id}`,
+        category: entry.category,
+      })
+      return { server }
+    },
+    'mcpMarket.refresh': async () => {
+      clearMarketCache()
+      return { cleared: true }
+    },
     'mcp.list': async () => ({ servers: mcp.list() }),
     'mcp.get': async (payload) => mcp.get(String(payload?.id ?? '')),
     'mcp.create': async (payload) => mcp.create(payload ?? {}),
@@ -690,6 +1139,8 @@ export async function registerAllMethods(deps: {
       tools: mcp.searchTools(String(payload?.query ?? '')),
     }),
     'mcp.resources': async (payload) => mcp.resources(String(payload?.id ?? '')),
+    // P6-09：resource templates（`resources/templates/list`）。
+    'mcp.resourceTemplates': async (payload) => mcp.resourceTemplates(String(payload?.id ?? '')),
     'mcp.readResource': async (payload) =>
       mcp.readResource(String(payload?.id ?? ''), String(payload?.uri ?? '')),
     'mcp.prompts': async (payload) => mcp.prompts(String(payload?.id ?? '')),
@@ -703,6 +1154,20 @@ export async function registerAllMethods(deps: {
 
     // ---------------------------------------------------------- jobs（Wexora 扩展）
     'job.list': async (payload) => jobs.list(Boolean(payload?.includeFinished ?? payload?.include_finished)),
+    // P2-7：任务中心（跨类型统一视图 + 游标分页 + CAS 取消）。
+    'taskCenter.list': async (payload) => taskCenter.list({
+      ...(Array.isArray(payload?.status) ? { status: payload.status.filter((item: unknown): item is 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' => typeof item === 'string') } : {}),
+      ...(Array.isArray(payload?.kind) ? { kind: payload.kind.filter((item: unknown): item is 'turn' | 'workflow' | 'subagent' | 'schedule' | 'job' => typeof item === 'string') } : {}),
+      ...(typeof payload?.sessionId === 'string' ? { sessionId: payload.sessionId } : {}),
+      ...(typeof payload?.cursor === 'number' ? { cursor: payload.cursor } : {}),
+      ...(typeof payload?.limit === 'number' ? { limit: payload.limit } : {}),
+    }),
+    'taskCenter.get': async (payload) => ({ task: taskCenter.get(String(payload?.id ?? '')) }),
+    'taskCenter.cancel': async (payload) => taskCenter.cancel(
+      String(payload?.id ?? ''),
+      typeof payload?.expectedRevision === 'number' ? payload.expectedRevision : undefined,
+    ),
+    'taskCenter.prune': async (payload) => taskCenter.prune(typeof payload?.keep === 'number' ? payload.keep : 200),
     'job.get': async (payload) => jobs.get(String(payload?.id ?? payload?.jobId ?? '')),
     'job.output': async (payload) => jobs.output(
       String(payload?.id ?? payload?.jobId ?? ''),
@@ -736,14 +1201,90 @@ export async function registerAllMethods(deps: {
       (scheduler as SchedulerService).create({
         name: String(payload?.name ?? ''),
         workflowId: String(payload?.workflowId ?? ''),
-        intervalMs: Number(payload?.intervalMs ?? 0),
+        ...(payload?.intervalMs === undefined ? {} : { intervalMs: Number(payload.intervalMs) }),
+        ...(typeof payload?.cron === 'string' && payload.cron.length > 0 ? { cron: payload.cron } : {}),
         ...(payload?.enabled === undefined ? {} : { enabled: payload.enabled === true }),
+        ...(typeof payload?.retryMax === 'number' ? { retryMax: payload.retryMax } : {}),
+        ...(Array.isArray(payload?.retryBackoffMs)
+          ? { retryBackoffMs: payload.retryBackoffMs.filter((item: unknown): item is number => typeof item === 'number') }
+          : {}),
+        ...(typeof payload?.disableAfterFailures === 'number'
+          ? { disableAfterFailures: payload.disableAfterFailures }
+          : {}),
       }),
     'schedule.remove': async (payload) => ({ removed: (scheduler as SchedulerService).remove(String(payload?.id ?? '')) }),
     'schedule.setEnabled': async (payload) => ({
       schedule: (scheduler as SchedulerService).setEnabled(String(payload?.id ?? ''), payload?.enabled === true),
     }),
     'schedule.runNow': async (payload) => (scheduler as SchedulerService).runNow(String(payload?.id ?? '')),
+
+    // ---------------------------------------------------------- 远程 A2A（P4-8）
+    // 远端 agent 的任务入口：建一次性会话 → 跑完 → 返回最终文本。
+    // 协议故意做小（一个方法 / 一个 JSON 体 / bearer token），不做流式与取消。
+    'agent.task': async (payload) => {
+      const prompt = String(payload?.prompt ?? '').trim()
+      if (prompt.length === 0) {
+        throw new RpcFailure('bad-request', 'prompt is required', { issues: ['prompt is required'] })
+      }
+      const context = typeof payload?.context === 'string' ? payload.context : ''
+      const created = sessions.create({ title: `远程任务：${prompt.slice(0, 40)}` })
+      const sessionId = created.sessionId
+      const selection = sessions.currentSelection(sessionId)
+      if (selection === undefined) {
+        throw new RpcFailure('no-model', '服务端没有选中模型，无法执行远程任务', { issues: ['no model'] })
+      }
+      await sessions.prompt(sessionId, {
+        content: [{ type: 'text', text: context.length === 0 ? prompt : `${context}\n\n---\n\n${prompt}` }],
+      })
+      // 轮询等回合结束（最多 10 分钟）。
+      const deadline = Date.now() + 10 * 60_000
+      for (;;) {
+        const running = sessions.list().items.find((item) => item.sessionId === sessionId)?.running === true
+        if (!running) break
+        if (Date.now() >= deadline) {
+          return { sessionId, status: 'timeout', text: sessions.finalText(sessionId) ?? '' }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500))
+      }
+      return { sessionId, status: 'completed', text: sessions.finalText(sessionId) ?? '' }
+    },
+
+    // ---------------------------------------------------------- git 安全网（P0-3）
+    // 工具面（git_status / git_diff / …）是给 agent 用的；这里给 UI 一份读面，
+    // 让用户能在「版本」标签页里看到状态、打快照、回滚。
+    'git.status': async (payload) => {
+      const cwd = sessions.cwdOf(gitSessionId(payload)) ?? ''
+      if (cwd.length === 0) return { available: false, reason: 'no-session' }
+      if (!(await isGitRepo(cwd))) return { available: false, reason: 'not-a-repo' }
+      return { available: true, ...(await gitStatus(cwd)) }
+    },
+    'git.diff': async (payload) => {
+      const cwd = sessions.cwdOf(gitSessionId(payload)) ?? ''
+      if (cwd.length === 0) return { available: false, reason: 'no-session' }
+      const path = typeof payload?.path === 'string' ? payload.path : undefined
+      const diff = await gitDiff({ cwd, ...(path === undefined ? {} : { paths: [path] }) })
+      return { available: true, diff }
+    },
+    'git.log': async (payload) => {
+      const cwd = sessions.cwdOf(gitSessionId(payload)) ?? ''
+      if (cwd.length === 0) return { available: false, reason: 'no-session' }
+      const limit = typeof payload?.limit === 'number' ? payload.limit : 20
+      return { available: true, entries: await gitLog(cwd, limit) }
+    },
+    'git.checkpoint': async (payload) => {
+      const cwd = sessions.cwdOf(gitSessionId(payload)) ?? ''
+      if (cwd.length === 0) throw new RpcFailure('bad-request', 'no session', { issues: ['no session'] })
+      const label = typeof payload?.label === 'string' && payload.label.trim().length > 0 ? payload.label.trim() : `checkpoint-${Date.now()}`
+      return { checkpoint: await gitCheckpoint(cwd, label) }
+    },
+    'git.restore': async (payload) => {
+      const cwd = sessions.cwdOf(gitSessionId(payload)) ?? ''
+      if (cwd.length === 0) throw new RpcFailure('bad-request', 'no session', { issues: ['no session'] })
+      const paths = Array.isArray(payload?.paths) ? payload.paths.filter((item: unknown): item is string => typeof item === 'string') : []
+      if (paths.length === 0) throw new RpcFailure('bad-request', 'paths is required', { issues: ['paths is required'] })
+      const ref = typeof payload?.ref === 'string' && payload.ref.trim().length > 0 ? payload.ref.trim() : 'HEAD'
+      return { restored: await gitRestore(cwd, paths, ref) }
+    },
 
     // ---------------------------------------------------------- 事件触发
     'trigger.list': async () => (triggers as TriggerService).list(),
@@ -800,6 +1341,49 @@ export async function registerAllMethods(deps: {
       payload?.name === undefined ? undefined : String(payload.name),
     ),
     'agentPreset.remove': async (payload) => agentPresets.remove(String(payload?.agentPreset ?? '')),
+    // P2-4 Agent Studio：发布 / 归档 / 回滚 / 导出 / 导入。
+    'agentPreset.publish': async (payload) => agentPresets.publish(String(payload?.agentPreset ?? ''), typeof payload?.by === 'string' ? payload.by : 'user'),
+    'agentPreset.archive': async (payload) => agentPresets.archive(String(payload?.agentPreset ?? ''), typeof payload?.by === 'string' ? payload.by : 'user'),
+    'agentPreset.rollback': async (payload) => agentPresets.rollback(
+      String(payload?.agentPreset ?? ''),
+      Number(payload?.version ?? 0),
+      typeof payload?.by === 'string' ? payload.by : 'user',
+    ),
+    'agentPreset.export': async (payload) => agentPresets.exportPreset(String(payload?.agentPreset ?? '')),
+    'agentPreset.import': async (payload) => agentPresets.importPreset(String(payload?.dsl ?? '')),
+    // P2-2：提示词库（版本 + 发布 + 回滚 + diff）。
+    'promptLibrary.list': async () => promptLibrary.list(),
+    'promptLibrary.get': async (payload) => ({ pack: promptLibrary.get(String(payload?.id ?? '')) }),
+    'promptLibrary.create': async (payload) => promptLibrary.create({
+      name: String(payload?.name ?? ''),
+      ...(typeof payload?.description === 'string' ? { description: payload.description } : {}),
+      ...(payload?.layers !== null && typeof payload?.layers === 'object' ? { layers: payload.layers as Record<string, string> } : {}),
+      ...(typeof payload?.by === 'string' ? { by: payload.by } : {}),
+    }),
+    'promptLibrary.update': async (payload) => promptLibrary.update(
+      String(payload?.id ?? ''),
+      (payload?.layers ?? {}) as Record<string, string>,
+      typeof payload?.note === 'string' ? payload.note : undefined,
+      typeof payload?.by === 'string' ? payload.by : 'user',
+    ),
+    'promptLibrary.publish': async (payload) => promptLibrary.publish(
+      String(payload?.id ?? ''),
+      typeof payload?.by === 'string' ? payload.by : 'user',
+    ),
+    'promptLibrary.archive': async (payload) => promptLibrary.archive(
+      String(payload?.id ?? ''),
+      typeof payload?.by === 'string' ? payload.by : 'user',
+    ),
+    'promptLibrary.rollback': async (payload) => promptLibrary.rollback(
+      String(payload?.id ?? ''),
+      Number(payload?.version ?? 0),
+      typeof payload?.by === 'string' ? payload.by : 'user',
+    ),
+    'promptLibrary.diff': async (payload) => promptLibrary.diff(
+      String(payload?.id ?? ''),
+      Number(payload?.fromVersion ?? 0),
+      Number(payload?.toVersion ?? 0),
+    ),
     'agentPreset.openDocument': async () => ({ opened: true }),
 
     // ---------------------------------------------------------- goals
@@ -817,6 +1401,17 @@ export async function registerAllMethods(deps: {
     'goal.pause': async (payload) => goals.pause(String(payload?.sessionId ?? ''), refOf(payload?.ref)),
     'goal.resume': async (payload) => goals.resume(String(payload?.sessionId ?? ''), refOf(payload?.ref)),
     'goal.complete': async (payload) => goals.complete(String(payload?.sessionId ?? ''), refOf(payload?.ref)),
+    // P1-4：任务 Token 预算。setBudget 提高预算后 budget-limited 自动回 active。
+    'goal.setBudget': async (payload) => goals.setBudget(
+      String(payload?.sessionId ?? ''),
+      refOf(payload?.ref),
+      Number(payload?.tokenBudget ?? 0),
+    ),
+    'goal.addTokens': async (payload) => goals.addTokens(
+      String(payload?.sessionId ?? ''),
+      refOf(payload?.ref),
+      Number(payload?.tokens ?? 0),
+    ),
     'goal.clear': async (payload) => goals.clear(String(payload?.sessionId ?? ''), refOf(payload?.ref)),
   })
 
@@ -840,6 +1435,14 @@ export async function registerAllMethods(deps: {
     scheduler: deps.scheduler,
     triggers: deps.triggers,
     tools: deps.tools,
+    bots: deps.bots,
+    botItems: deps.botItems,
+    automations: deps.automations,
+    connectors: deps.connectors,
+    workers: deps.workers,
+    rooms: deps.rooms,
+    importer: deps.importer,
+    reload: deps.reloadBots,
   }
 
   for (const module of DOMAIN_METHOD_MODULES) {
@@ -869,6 +1472,48 @@ export async function registerAllMethods(deps: {
       console.warn(`[wexora-server] 新域方法模块 ${module.key} 注册失败：`, error)
     }
   }
+}
+
+/** 市场连接时生成不重名的本地 MCP 名称（保留字母数字与 ._-）。 */
+function uniqueMcpName(base: string, requested: unknown, existing: string[]): string {
+  const raw = String(requested ?? base).trim()
+  const safe = raw.replace(/[^A-Za-z0-9_.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48)
+  const fallback = safe.length > 0 ? safe : `mcp-${Date.now().toString(36)}`
+  const used = new Set(existing.map((name) => name.toLowerCase()))
+  if (!used.has(fallback.toLowerCase())) return fallback
+  for (let index = 2; index < 100; index += 1) {
+    const candidate = `${fallback}-${index}`
+    if (!used.has(candidate.toLowerCase())) return candidate
+  }
+  return `${fallback}-${Date.now().toString(36)}`
+}
+
+/** 内置技能 → 可落盘的 SKILL.md（frontmatter + 正文）。 */
+function buildSkillMarkdown(
+  name: string,
+  description: string,
+  instruction: string,
+  options: { allowedTools?: string[]; category?: string; tags?: string[]; version?: string },
+): string {
+  const lines = ['---', `name: ${name}`]
+  if (description.length > 0) lines.push(`description: ${description}`)
+  if ((options.allowedTools ?? []).length > 0) lines.push(`allowed-tools: [${(options.allowedTools ?? []).join(', ')}]`)
+  if ((options.category ?? '').length > 0) lines.push(`category: ${options.category}`)
+  if ((options.tags ?? []).length > 0) lines.push(`tags: [${(options.tags ?? []).join(', ')}]`)
+  if ((options.version ?? '').length > 0) lines.push(`version: ${options.version}`)
+  lines.push('---', '', instruction)
+  return lines.join('\n')
+}
+
+/** 改写 SKILL.md frontmatter 的 name（市场安装时用户改了安装名）。 */
+function renameSkillMarkdown(markdown: string, name: string): string {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(markdown)
+  if (match === null) {
+    return `---\nname: ${name}\n---\n\n${markdown}`
+  }
+  const body = match[1] ?? ''
+  const next = /^name:/mu.test(body) ? body.replace(/^name:.*$/mu, `name: ${name}`) : `name: ${name}\n${body}`
+  return markdown.replace(/^---\r?\n[\s\S]*?\r?\n---/u, `---\n${next}\n---`)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -17,6 +17,7 @@ import {
   messageOf,
   type Translate,
 } from './shared'
+import { formatDateTime } from './format'
 
 export interface WorkflowTabProps {
   host: AgentHost
@@ -355,7 +356,7 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
                 <span className="wx-agent-row-title">{text(run.runId)}</span>
                 <span className="wx-agent-row-meta">
                   {text(run.workflowId)}
-                  {typeof run.created_at === 'number' ? ` · ${new Date(run.created_at * 1000).toLocaleString()}` : ''}
+                  {typeof run.created_at === 'number' ? ` · ${formatDateTime(run.created_at * 1000)}` : ''}
                 </span>
               </div>
               <StatusChip label={text(run.status)} color="var(--wx-label-tertiary)" />
@@ -389,7 +390,7 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
                     {`${t('workflowVersion')} ${entry.version}`}
                   </span>
                   <span className="wx-agent-row-meta">
-                    {`${t('workflowSavedAt')} ${new Date(entry.saved_at * 1000).toLocaleString()}`}
+                    {`${t('workflowSavedAt')} ${formatDateTime(entry.saved_at * 1000)}`}
                   </span>
                 </div>
                 <AgentButton

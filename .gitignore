@@ -4,6 +4,7 @@ node_modules/
 # 构建产物（根锚定：否则 `dist/` 会连 shell/dist 一起忽略，electron-builder 就打不进产物）
 /web/
 /dist/
+/dist-verify*/
 /server/dist/
 /shell/dist/
 *.tsbuildinfo
@@ -32,9 +33,15 @@ node_modules/
 /zx_top.txt
 /ns1234567.tmp
 /.exe-smoke.err
-# 诊断证据里只有 README 的结论值得留，产物（含整份 web 构建）不入库
+# 本地诊断目录（截图与临时说明）一律不入库
 /src/client/_diag/*
-!/src/client/_diag/README.md
 
 *.log
 .DS_Store
+
+# E2E 运行产物（数据目录 / gate 报告）
+/e2e/.data/
+/e2e/gate.json
+
+# Rust 沙箱辅助进程的构建目录
+/shell/sandbox-helper/target/

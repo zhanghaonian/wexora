@@ -7,9 +7,11 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { ensureDataDir } from '../store/paths.js'
 import { RpcFailure } from '../rpc/protocol.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
+import { auditLog } from './audit.js'
 
 export interface AgentPresetEntry {
   id: string
@@ -18,11 +20,28 @@ export interface AgentPresetEntry {
   name?: string
   description?: string
   broken?: string
+  /** P2-4：发布状态机。 */
+  status?: 'draft' | 'pending' | 'published' | 'archived'
+  /** P2-4：当前版本号。 */
+  version?: number
+  publishedAt?: number
+  publishedBy?: string
 }
 
 interface AgentPresetRecord extends AgentPresetEntry {
   content: string
+  /** P2-4：不可变版本历史（最近 20 个）。 */
+  versions?: Array<{ version: number; at: number; by: string; content: string; hash: string; note?: string }>
 }
+
+const OUTPUT_RULES = `# 输出与工具纪律
+
+- **正文只写最终答复**：不要把思考过程、工具规划、英文推理写进正文；思考在内部完成，正文直接给用户能用的内容。
+- **每次调用工具前先说一句**：用一句简短的中文说明「正在做什么」（例如「正在读取项目文件…」「正在生成 PPTX…」），不要只丢工具调用让用户看到一片空白。
+- **Windows 下不要发送多行 shell 命令**：多行命令只会执行第一行且不报错。需要多行脚本时，先用 \`write_file\` 写成 \`.py\` / \`.ps1\` 文件，再用 \`run_command\` 执行该文件；或直接传 \`shell:"bash"\`。
+- 工具参数必须按 schema 填写：\`todo_write\` 必须传 \`todos\` 数组，\`web_search\` 必须传 \`query\`；缺参数会被直接拒绝，不要重复同样的调用。
+- 工具结果为空或报错时，先判断原因再决定下一步；不要用「已完成」描述没有工具证据的结果。
+`
 
 const DEFAULT_CONTENT = `# 角色
 
@@ -42,7 +61,7 @@ const DEFAULT_CONTENT = `# 角色
 - 默认用中文回答，简洁、结构化（要点 / 小标题）。
 - 需要展示产物时，说明文件的完整路径与关键参数。
 - 不要在没有执行的情况下声称「已完成」；以工具返回为准。
-`
+` + OUTPUT_RULES
 
 const ROLE_PLANNER = `# 角色
 
@@ -60,7 +79,7 @@ const ROLE_PLANNER = `# 角色
 - 默认用中文回答，简洁、结构化（要点 / 小标题）。
 - 需要展示产物时，说明文件的完整路径与关键参数。
 - 不要在没有执行的情况下声称「已完成」；以工具返回为准。
-`
+` + OUTPUT_RULES
 
 const ROLE_RESEARCHER = `# 角色
 
@@ -78,7 +97,7 @@ const ROLE_RESEARCHER = `# 角色
 - 默认用中文回答，结构化为「结论 / 证据 / 来源 / 待确认」。
 - 引用资料时给出可核对的链接或文件路径。
 - 不要在没有执行的情况下声称「已完成」；以工具返回为准。
-`
+` + OUTPUT_RULES
 
 const ROLE_ENGINEER = `# 角色
 
@@ -97,7 +116,7 @@ const ROLE_ENGINEER = `# 角色
 - 默认用中文回答，简洁、结构化（要点 / 小标题）。
 - 代码给出可直接运行的最小示例；涉及路径时用工作区相对路径。
 - 不要在没有执行的情况下声称「已完成」；以工具返回为准。
-`
+` + OUTPUT_RULES
 
 const BUILTIN: AgentPresetRecord[] = [
   {
@@ -212,6 +231,127 @@ export class AgentPresetService {
     })
     this.persist()
     return { agentPreset }
+  }
+
+  // ------------------------------------------------------------------ P2-4 Agent Studio
+
+  /** 发布：生成不可变快照，线上只读已发布版本。 */
+  publish(agentPreset: string, by = 'user'): { agentPreset: string; version: number } {
+    const record = this.records.find((r) => r.id === agentPreset)
+    if (record === undefined) {
+      throw new RpcFailure('agent-preset-not-found', `agent preset "${agentPreset}" not found`, {
+        agentPreset,
+        available: this.records.map((row) => row.id),
+      })
+    }
+    const version = (record.version ?? 0) + 1
+    record.version = version
+    record.status = 'published'
+    record.publishedAt = Date.now()
+    record.publishedBy = by
+    record.versions = [
+      ...(record.versions ?? []),
+      {
+        version,
+        at: record.publishedAt,
+        by,
+        content: record.content,
+        hash: createHash('sha256').update(record.content).digest('hex').slice(0, 16),
+      },
+    ].slice(-20)
+    this.persist()
+    auditLog.record({ type: 'agent-preset.publish', actor: by, target: agentPreset, outcome: 'ok', data: { version } })
+    return { agentPreset, version }
+  }
+
+  archive(agentPreset: string, by = 'user'): { agentPreset: string } {
+    const record = this.records.find((r) => r.id === agentPreset)
+    if (record === undefined) {
+      throw new RpcFailure('agent-preset-not-found', `agent preset "${agentPreset}" not found`, {
+        agentPreset,
+        available: this.records.map((row) => row.id),
+      })
+    }
+    record.status = 'archived'
+    this.persist()
+    auditLog.record({ type: 'agent-preset.archive', actor: by, target: agentPreset, outcome: 'ok' })
+    return { agentPreset }
+  }
+
+  /** 回滚到某个已发布版本（内容写回，版本号递增）。 */
+  rollback(agentPreset: string, version: number, by = 'user'): { agentPreset: string; version: number } {
+    const record = this.records.find((r) => r.id === agentPreset)
+    if (record === undefined) {
+      throw new RpcFailure('agent-preset-not-found', `agent preset "${agentPreset}" not found`, {
+        agentPreset,
+        available: this.records.map((row) => row.id),
+      })
+    }
+    const target = (record.versions ?? []).find((item) => item.version === version)
+    if (target === undefined) {
+      throw new RpcFailure('agent-preset-version-not-found', `version ${version} not found`, { agentPreset, version })
+    }
+    record.content = target.content
+    record.status = 'published'
+    return this.publish(agentPreset, by)
+  }
+
+  /** 导出 DSL（JSON，可直接导入）。 */
+  exportPreset(agentPreset: string): { dsl: string } {
+    const record = this.records.find((r) => r.id === agentPreset)
+    if (record === undefined) {
+      throw new RpcFailure('agent-preset-not-found', `agent preset "${agentPreset}" not found`, {
+        agentPreset,
+        available: this.records.map((row) => row.id),
+      })
+    }
+    return {
+      dsl: JSON.stringify(
+        {
+          schema: 1,
+          id: record.id,
+          name: record.name,
+          description: record.description,
+          content: record.content,
+        },
+        null,
+        2,
+      ),
+    }
+  }
+
+  /** 导入 DSL；id 冲突时生成新 id。 */
+  importPreset(dsl: string): { agentPreset: string } {
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(dsl) as Record<string, unknown>
+    } catch {
+      throw new RpcFailure('bad-request', 'dsl must be valid JSON', { issues: ['dsl must be valid JSON'] })
+    }
+    const content = typeof parsed.content === 'string' ? parsed.content : ''
+    if (content.trim().length === 0) {
+      throw new RpcFailure('bad-request', 'dsl.content is required', { issues: ['dsl.content is required'] })
+    }
+    const base = typeof parsed.id === 'string' && parsed.id.length > 0 ? parsed.id : `preset-${Date.now().toString(36)}`
+    let id = base
+    let suffix = 1
+    while (this.records.some((record) => record.id === id)) {
+      suffix += 1
+      id = `${base}-${suffix}`
+    }
+    this.records.push({
+      id,
+      trust: 'user',
+      isDefault: false,
+      ...(typeof parsed.name === 'string' ? { name: parsed.name } : {}),
+      ...(typeof parsed.description === 'string' ? { description: parsed.description } : {}),
+      content,
+      status: 'draft',
+      version: 0,
+    })
+    this.persist()
+    auditLog.record({ type: 'agent-preset.import', actor: 'user', target: id, outcome: 'ok' })
+    return { agentPreset: id }
   }
 
   remove(agentPreset: string): Record<string, never> {

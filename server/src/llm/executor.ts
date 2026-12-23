@@ -16,6 +16,7 @@
  * 参照 alpha 的 `llm/openai_compat.py`：内联 `<think>` 拆分、工具参数跨片累积、
  * 被 max_tokens 截断的参数 JSON 尽力救回、瞬态错误重试。
  */
+import crypto from 'node:crypto'
 import { chatBaseURL } from './protocols.js'
 import type { ToolCall } from '../services/sessions.js'
 
@@ -31,6 +32,12 @@ export type LlmMessage = {
   images?: Array<{ data: string; mimeType: string }>
   tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>
   tool_call_id?: string
+  /**
+   * P1-3：上一轮的推理内容。回灌后模型不会重复推导同一结论。
+   * Anthropic 侧需要 `reasoningSignature` 一起回传（thinking 块必须带签名）。
+   */
+  reasoning?: string
+  reasoningSignature?: string
 }
 
 export interface ChatRequest {
@@ -48,10 +55,23 @@ export interface ChatRequest {
   tools?: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>
   /** 推理强度（上游支持时透传）。 */
   reasoningEffort?: string
+  /**
+   * P1-4：推理预算（token）。
+   *   - Anthropic：`thinking: { type: 'enabled', budget_tokens }`；
+   *   - OpenAI 兼容：换算成 `reasoning_effort`（未显式指定时）；
+   *   - Responses：`reasoning: { effort }`。
+   * 0 / 未设置 = 不启用扩展思考。
+   */
+  thinkingBudget?: number
   /** JSON 输出模式（OpenAI 兼容协议加 response_format=json_object）。 */
   jsonMode?: boolean
   /** Anthropic prompt caching：system 块带 cache_control=ephemeral。 */
   cacheControl?: boolean
+  /**
+   * P1-5：缓存键。Responses 协议用作 `prompt_cache_key`（同一会话复用
+   * 前缀缓存）；OpenAI 兼容协议的前缀缓存是自动的，不需要显式传。
+   */
+  cacheKey?: string
 }
 
 export interface ChatReply {
@@ -65,7 +85,7 @@ export interface ChatReply {
 /** 框架的 content block（tool-call 的 arguments 是原始 JSON 字符串）。 */
 export type ContentBlock =
   | { type: 'text'; text: string }
-  | { type: 'reasoning'; text: string }
+  | { type: 'reasoning'; text: string; signature?: string }
   | { type: 'tool-call'; id: string; name: string; arguments: string }
 
 /** 框架 BlockAssembler 的输入 chunk（与会话事件 `assistant/chunk` 同形）。 */
@@ -76,9 +96,31 @@ export type LlmChunk =
   | { type: 'tool-call-delta'; index: number; id?: string; name?: string; argumentsDelta: string }
   | { type: 'block-end'; index: number; block: ContentBlock }
   | { type: 'usage'; usage: Record<string, unknown> }
+  /**
+   * P1-11：实际服务本次请求的模型。回退链切到备用模型时，会话层需要知道
+   * 「这条回答到底是谁生成的」，否则用户会拿主模型的质量预期去判断备用
+   * 模型的输出。
+   */
+  | {
+      type: 'model'
+      provider: string
+      model: string
+      /** 回退来源（`provider/model`）；非回退时为空。 */
+      fallbackFrom?: string
+      /** 回退原因（上游错误 / 超时）。 */
+      reason?: string
+    }
   | { type: 'finish'; reason: { kind: 'stop' | 'max-tokens' | 'error' | 'aborted'; code?: string; message?: string } }
 
 const DEFAULT_TIMEOUT_MS = 180_000
+/** Anthropic 默认输出上限；开启扩展思考时会抬到 budget + 1024。 */
+const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096
+/** P1-4：推理预算 → OpenAI `reasoning_effort` 的换算阈值。 */
+function effortFromBudget(budget: number): 'low' | 'medium' | 'high' {
+  if (budget < 2_000) return 'low'
+  if (budget < 6_000) return 'medium'
+  return 'high'
+}
 /** 瞬态状态码：重试有意义。 */
 const RETRYABLE_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504])
 const RETRY_ATTEMPTS = 2
@@ -110,7 +152,16 @@ function requestSignal(signal: AbortSignal | undefined): AbortSignal {
 
 /** 流式调用：逐个产出 chunk。 */
 export async function* chatStream(request: ChatRequest): AsyncGenerator<LlmChunk> {
-  const known = ['openai-completions', 'openai-responses', 'anthropic-messages', 'ollama']
+  const known = [
+    'openai-completions',
+    'openai-responses',
+    'anthropic-messages',
+    'ollama',
+    // P1-6：Gemini / Azure / Bedrock。
+    'gemini-generateContent',
+    'azure-openai',
+    'bedrock-converse',
+  ]
   if (!known.includes(request.route.api)) throw new Error(`unsupported LLM protocol "${request.route.api}"`)
   try {
     switch (request.route.api) {
@@ -125,6 +176,15 @@ export async function* chatStream(request: ChatRequest): AsyncGenerator<LlmChunk
         return
       case 'ollama':
         yield* ollamaStream(request)
+        return
+      case 'gemini-generateContent':
+        yield* geminiStream(request)
+        return
+      case 'azure-openai':
+        yield* azureOpenAIStream(request)
+        return
+      case 'bedrock-converse':
+        yield* bedrockStream(request)
         return
     }
   } catch (error) {
@@ -218,16 +278,27 @@ export async function chat(request: ChatRequest): Promise<ChatReply> {
 
 // ------------------------------------------------------------------ OpenAI 兼容
 
-async function* openAICompletionsStream(request: ChatRequest): AsyncGenerator<LlmChunk> {
+async function* openAICompletionsStream(
+  request: ChatRequest,
+  transport?: { url: string; headers: Record<string, string> },
+): AsyncGenerator<LlmChunk> {
   const { baseURL, apiKey } = request.route
-  const url = `${chatBaseURL('openai-completions', baseURL)}/chat/completions`
+  const url = transport?.url ?? `${chatBaseURL('openai-completions', baseURL)}/chat/completions`
   const payload = {
     model: request.model,
     // 多模态（P7-01）：带图片的用户消息转成 OpenAI content 数组。
+    // P1-3：assistant 轮的推理内容以 `reasoning_content` 回灌（DeepSeek /
+    // Moonshot 等兼容协议支持），避免模型重复推导同一结论。
     messages: request.messages.map((message) => {
-      if (message.images === undefined || message.images.length === 0) return message
+      const base: Record<string, unknown> = { ...message }
+      delete base.reasoning
+      delete base.reasoningSignature
+      if (message.reasoning !== undefined && message.reasoning.length > 0) {
+        base.reasoning_content = message.reasoning
+      }
+      if (message.images === undefined || message.images.length === 0) return base
       return {
-        ...message,
+        ...base,
         content: [
           { type: 'text', text: message.content },
           ...message.images.map((image) => ({
@@ -240,7 +311,11 @@ async function* openAICompletionsStream(request: ChatRequest): AsyncGenerator<Ll
     stream: true,
     // 上游默认不在流式里回 usage；显式要，否则 token 统计全为 0。
     stream_options: { include_usage: true },
-    ...(request.reasoningEffort === undefined ? {} : { reasoning_effort: request.reasoningEffort }),
+    ...(request.reasoningEffort === undefined
+      ? request.thinkingBudget !== undefined && request.thinkingBudget > 0
+        ? { reasoning_effort: effortFromBudget(request.thinkingBudget) }
+        : {}
+      : { reasoning_effort: request.reasoningEffort }),
     ...(request.jsonMode === true ? { response_format: { type: 'json_object' } } : {}),
     ...(request.tools === undefined || request.tools.length === 0
       ? {}
@@ -252,11 +327,12 @@ async function* openAICompletionsStream(request: ChatRequest): AsyncGenerator<Ll
           tool_choice: 'auto',
         }),
   }
-  const headers: Record<string, string> = {
-    'content-type': 'application/json',
-    accept: 'text/event-stream',
-    ...(apiKey === undefined || apiKey.length === 0 ? {} : { authorization: `Bearer ${apiKey}` }),
-  }
+  const headers: Record<string, string> =
+    transport?.headers ?? {
+      'content-type': 'application/json',
+      accept: 'text/event-stream',
+      ...(apiKey === undefined || apiKey.length === 0 ? {} : { authorization: `Bearer ${apiKey}` }),
+    }
   const outcome = await runWithRetry(request, url, headers, payload)
   if (!outcome.ok) {
     yield { type: 'finish', reason: { kind: 'error', code: outcome.code, message: outcome.message } }
@@ -355,6 +431,14 @@ async function* openAIResponsesStream(request: ChatRequest): AsyncGenerator<LlmC
     model: request.model,
     input: toResponsesInput(request.messages),
     stream: true,
+    // P1-5：同一会话复用前缀缓存（Responses 协议）。
+    ...(request.cacheKey === undefined || request.cacheKey.length === 0 ? {} : { prompt_cache_key: request.cacheKey }),
+    // P1-4：Responses 用 `reasoning.effort`；显式 reasoningEffort 优先。
+    ...(request.reasoningEffort === undefined
+      ? request.thinkingBudget !== undefined && request.thinkingBudget > 0
+        ? { reasoning: { effort: effortFromBudget(request.thinkingBudget) } }
+        : {}
+      : { reasoning: { effort: request.reasoningEffort } }),
     ...(request.tools === undefined || request.tools.length === 0
       ? {}
       : {
@@ -455,12 +539,19 @@ async function* anthropicMessagesStream(request: ChatRequest): AsyncGenerator<Ll
   const { baseURL, apiKey } = request.route
   const url = `${chatBaseURL('anthropic-messages', baseURL)}/messages`
   const { system, messages } = toAnthropicMessages(request.messages, request.cacheControl === true)
+  // P1-4：扩展思考。开启后 `max_tokens` 必须大于 `budget_tokens`，否则上游 400。
+  const budget =
+    typeof request.thinkingBudget === 'number' && request.thinkingBudget > 0
+      ? Math.floor(request.thinkingBudget)
+      : undefined
+  const maxTokens = budget === undefined ? DEFAULT_ANTHROPIC_MAX_TOKENS : Math.max(DEFAULT_ANTHROPIC_MAX_TOKENS, budget + 1024)
   const payload = {
     model: request.model,
-    max_tokens: 4096,
+    max_tokens: maxTokens,
     ...(system.length > 0 ? { system } : {}),
     messages,
     stream: true,
+    ...(budget === undefined ? {} : { thinking: { type: 'enabled', budget_tokens: budget } }),
     ...(request.tools === undefined || request.tools.length === 0
       ? {}
       : {
@@ -531,6 +622,9 @@ async function* anthropicMessagesStream(request: ChatRequest): AsyncGenerator<Ll
           if (delta.type === 'text_delta' && typeof delta.text === 'string') assembler.textUpstream(index, delta.text)
           else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
             assembler.reasoningUpstream(index, delta.thinking)
+          } else if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
+            // P1-3：thinking 块的签名。回灌时必须原样带回，否则 Anthropic 报错。
+            assembler.signatureUpstream(index, delta.signature)
           } else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
             assembler.toolArgsUpstream(index, delta.partial_json)
           }
@@ -564,6 +658,8 @@ async function* ollamaStream(request: ChatRequest): AsyncGenerator<LlmChunk> {
       const message: Record<string, unknown> = { role: m.role, content: m.content }
       if (m.tool_calls !== undefined) message.tool_calls = m.tool_calls
       if (m.tool_call_id !== undefined) message.tool_call_id = m.tool_call_id
+      // Ollama 用 images: string[]（base64）承载图像块。
+      if (m.images !== undefined && m.images.length > 0) message.images = m.images.map((image) => image.data)
       return message
     }),
     stream: true,
@@ -723,6 +819,8 @@ class StreamAssembler {
   private readonly args = new Map<number, string>()
   private readonly ids = new Map<number, string>()
   private readonly names = new Map<number, string>()
+  /** P1-3：Anthropic thinking 块的签名（回灌时必需）。 */
+  private readonly signatures = new Map<number, string>()
   private pending: LlmChunk[] = []
   /** 工具块下标从 2 起：0/1 留给正文与推理，避免与固定块位撞车。 */
   private nextIndex = REASONING_INDEX + 1
@@ -813,6 +911,13 @@ class StreamAssembler {
     this.pending.push({ type: 'tool-call-delta', index, argumentsDelta: delta })
   }
 
+  /** 上游 thinking 块的签名增量（Anthropic signature_delta）。 */
+  signatureUpstream(upstreamIndex: number, signature: string): void {
+    if (signature.length === 0) return
+    const index = this.localBlockOf(upstreamIndex)
+    this.signatures.set(index, (this.signatures.get(index) ?? '') + signature)
+  }
+
   /** 上游块结束（Anthropic content_block_stop）。 */
   closeUpstream(upstreamIndex: number): void {
     this.close(this.localBlockOf(upstreamIndex))
@@ -850,7 +955,10 @@ class StreamAssembler {
       this.pending.push({ type: 'block-end', index, block })
       return
     }
-    const block: ContentBlock = { type: kind, text: this.texts.get(index) ?? '' }
+    const block: ContentBlock =
+      kind === 'reasoning'
+        ? { type: kind, text: this.texts.get(index) ?? '', ...(this.signatures.has(index) ? { signature: this.signatures.get(index) } : {}) }
+        : { type: kind, text: this.texts.get(index) ?? '' }
     this.pending.push({ type: 'block-end', index, block })
   }
 
@@ -869,6 +977,377 @@ class StreamAssembler {
     this.pending = []
     return out
   }
+}
+
+// ------------------------------------------------------------------ P1-6：Azure
+
+/**
+ * Azure OpenAI：URL 形态与鉴权头都与标准 OpenAI 不同，但 SSE 事件体一致，
+ * 所以直接复用 `openAICompletionsStream` 的解析逻辑，只换传输层。
+ *
+ *   POST {endpoint}/openai/deployments/{deployment}/chat/completions?api-version=…
+ *   api-key: {apiKey}
+ */
+async function* azureOpenAIStream(request: ChatRequest): AsyncGenerator<LlmChunk> {
+  const base = request.route.baseURL.replace(/\/+$/, '')
+  const deployment = encodeURIComponent(request.model)
+  const apiVersion = process.env.WEXORA_AZURE_API_VERSION ?? '2024-10-21'
+  const url = `${base}/openai/deployments/${deployment}/chat/completions?api-version=${encodeURIComponent(apiVersion)}`
+  const apiKey = request.route.apiKey ?? ''
+  yield* openAICompletionsStream(request, {
+    url,
+    headers: {
+      'content-type': 'application/json',
+      accept: 'text/event-stream',
+      ...(apiKey.length === 0 ? {} : { 'api-key': apiKey }),
+    },
+  })
+}
+
+// ------------------------------------------------------------------ P1-6：Gemini
+
+/**
+ * Gemini `generateContent` 流式（SSE）。
+ *
+ * 与 OpenAI 形状的差异：角色是 `user` / `model`；工具调用是 `functionCall`
+ * part；工具结果是 `functionResponse` part；系统提示走 `systemInstruction`。
+ */
+async function* geminiStream(request: ChatRequest): AsyncGenerator<LlmChunk> {
+  const base = request.route.baseURL.replace(/\/+$/, '')
+  const apiKey = request.route.apiKey ?? ''
+  const url = `${base}/v1beta/models/${encodeURIComponent(request.model)}:streamGenerateContent?alt=sse${
+    apiKey.length === 0 ? '' : `&key=${encodeURIComponent(apiKey)}`
+  }`
+  const systemText = request.messages
+    .filter((message) => message.role === 'system')
+    .map((message) => message.content)
+    .join('\n\n')
+  const contents: Array<Record<string, unknown>> = []
+  for (const message of request.messages) {
+    if (message.role === 'system') continue
+    if (message.role === 'assistant') {
+      const parts: Array<Record<string, unknown>> = []
+      if (message.content.length > 0) parts.push({ text: message.content })
+      for (const call of message.tool_calls ?? []) {
+        parts.push({
+          functionCall: { name: call.function.name, args: parseArguments(call.function.arguments) },
+        })
+      }
+      contents.push({ role: 'model', parts })
+      continue
+    }
+    if (message.tool_call_id !== undefined) {
+      contents.push({
+        role: 'user',
+        parts: [{ functionResponse: { name: message.tool_call_id, response: { content: message.content } } }],
+      })
+      continue
+    }
+    const parts: Array<Record<string, unknown>> = [{ text: message.content }]
+    for (const image of message.images ?? []) {
+      parts.push({
+        inlineData: { mimeType: image.mimeType, data: image.data },
+      })
+    }
+    contents.push({ role: 'user', parts })
+  }
+  const payload: Record<string, unknown> = {
+    contents,
+    ...(systemText.length === 0 ? {} : { systemInstruction: { parts: [{ text: systemText }] } }),
+    ...(request.tools === undefined || request.tools.length === 0
+      ? {}
+      : {
+          tools: [
+            {
+              functionDeclarations: request.tools.map((tool) => ({
+                name: tool.name,
+                description: tool.description,
+                parameters: tool.inputSchema,
+              })),
+            },
+          ],
+        }),
+    ...(request.thinkingBudget !== undefined && request.thinkingBudget > 0
+      ? { generationConfig: { thinkingConfig: { thinkingBudget: request.thinkingBudget } } }
+      : {}),
+  }
+  const outcome = await runWithRetry(request, url, { 'content-type': 'application/json', accept: 'text/event-stream' }, payload)
+  if (!outcome.ok) {
+    yield { type: 'finish', reason: { kind: 'error', code: outcome.code, message: outcome.message } }
+    return
+  }
+  const reader = outcome.body.getReader()
+  const decoder = new TextDecoder()
+  const assembler = new StreamAssembler()
+  let buffer = ''
+  let finishReason = 'stop'
+  let usage: Record<string, unknown> | undefined
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) {
+        if (buffer.trim().length === 0) break
+        buffer += '\n\n'
+      } else {
+        buffer += decoder.decode(value, { stream: true })
+      }
+      buffer = buffer.replace(/\r\n/g, '\n')
+      let boundary: number
+      while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+        const frame = buffer.slice(0, boundary).trim()
+        buffer = buffer.slice(boundary + 2)
+        if (frame.length === 0) continue
+        const text = frame.replace(/^event:.*\n?/, '').replace(/^data:\s*/i, '').trim()
+        if (text.length === 0 || text === '[DONE]') continue
+        let payload: Record<string, unknown>
+        try {
+          payload = JSON.parse(text) as Record<string, unknown>
+        } catch {
+          continue
+        }
+        const candidates = Array.isArray(payload.candidates) ? payload.candidates : []
+        for (const candidate of candidates as Array<Record<string, unknown>>) {
+          const content = (candidate.content ?? {}) as Record<string, unknown>
+          const parts = Array.isArray(content.parts) ? content.parts : []
+          for (const part of parts as Array<Record<string, unknown>>) {
+            if (typeof part.text === 'string' && part.text.length > 0) {
+              assembler.text(part.text)
+            } else if (part.functionCall !== undefined && typeof part.functionCall === 'object') {
+              const call = part.functionCall as Record<string, unknown>
+              const name = typeof call.name === 'string' ? call.name : ''
+              const args = JSON.stringify(call.args ?? {})
+              assembler.toolCallDelta(assembler.nextToolIndex(), undefined, name, args)
+            }
+          }
+          if (typeof candidate.finishReason === 'string') {
+            finishReason = candidate.finishReason === 'MAX_TOKENS' ? 'max-tokens' : 'stop'
+          }
+        }
+        const meta = payload.usageMetadata
+        if (meta !== undefined && typeof meta === 'object') {
+          const record = meta as Record<string, unknown>
+          usage = {
+            input_tokens: record.promptTokenCount,
+            output_tokens: record.candidatesTokenCount,
+            total_tokens: record.totalTokenCount,
+          }
+        }
+        for (const chunk of assembler.drain()) yield chunk
+      }
+      if (request.signal?.aborted) break
+    }
+    assembler.closeAll()
+    for (const chunk of assembler.drain()) yield chunk
+  } finally {
+    reader.releaseLock()
+  }
+  if (usage !== undefined) yield { type: 'usage', usage }
+  yield { type: 'finish', reason: { kind: finishReason === 'max-tokens' ? 'max-tokens' : 'stop' } }
+}
+
+// ------------------------------------------------------------------ P1-6：Bedrock
+
+/** AWS SigV4 签名（Bedrock Converse API 用）。 */
+function sigV4(input: {
+  method: string
+  url: string
+  body: string
+  region: string
+  service: string
+  accessKey: string
+  secretKey: string
+  sessionToken?: string
+  now?: Date
+}): Record<string, string> {
+  const now = input.now ?? new Date()
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '')
+  const dateStamp = amzDate.slice(0, 8)
+  const parsed = new URL(input.url)
+  const host = parsed.host
+  const canonicalUri = parsed.pathname || '/'
+  const canonicalQuery = parsed.search.replace(/^\?/, '')
+  const payloadHash = crypto.createHash('sha256').update(input.body).digest('hex')
+  const headers: Record<string, string> = {
+    host,
+    'content-type': 'application/json',
+    'x-amz-date': amzDate,
+    ...(input.sessionToken === undefined ? {} : { 'x-amz-security-token': input.sessionToken }),
+  }
+  const signedHeaderNames = Object.keys(headers).sort()
+  const canonicalHeaders = signedHeaderNames.map((name) => `${name}:${headers[name]}\n`).join('')
+  const signedHeaders = signedHeaderNames.join(';')
+  const canonicalRequest = [
+    input.method,
+    canonicalUri,
+    canonicalQuery,
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join('\n')
+  const credentialScope = `${dateStamp}/${input.region}/${input.service}/aws4_request`
+  const stringToSign = [
+    'AWS4-HMAC-SHA256',
+    amzDate,
+    credentialScope,
+    crypto.createHash('sha256').update(canonicalRequest).digest('hex'),
+  ].join('\n')
+  const hmac = (key: Buffer | string, data: string): Buffer =>
+    crypto.createHmac('sha256', key).update(data).digest()
+  const kDate = hmac(`AWS4${input.secretKey}`, dateStamp)
+  const kRegion = hmac(kDate, input.region)
+  const kService = hmac(kRegion, input.service)
+  const kSigning = hmac(kService, 'aws4_request')
+  const signature = crypto.createHmac('sha256', kSigning).update(stringToSign).digest('hex')
+  return {
+    ...headers,
+    authorization:
+      `AWS4-HMAC-SHA256 Credential=${input.accessKey}/${credentialScope}, ` +
+      `SignedHeaders=${signedHeaders}, Signature=${signature}`,
+  }
+}
+
+/** Bedrock Converse 流式。凭据来自标准 AWS 环境变量。 */
+async function* bedrockStream(request: ChatRequest): AsyncGenerator<LlmChunk> {
+  const accessKey = process.env.AWS_ACCESS_KEY_ID ?? ''
+  const secretKey = process.env.AWS_SECRET_ACCESS_KEY ?? ''
+  if (accessKey.length === 0 || secretKey.length === 0) {
+    yield {
+      type: 'finish',
+      reason: {
+        kind: 'error',
+        code: 'AWS_CREDENTIALS_MISSING',
+        message: 'Bedrock 需要 AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY',
+      },
+    }
+    return
+  }
+  const base = request.route.baseURL.replace(/\/+$/, '')
+  const region = process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-1'
+  const url = `${base}/model/${encodeURIComponent(request.model)}/converse-stream`
+  const systemText = request.messages
+    .filter((message) => message.role === 'system')
+    .map((message) => message.content)
+    .join('\n\n')
+  const messages: Array<Record<string, unknown>> = []
+  for (const message of request.messages) {
+    if (message.role === 'system') continue
+    if (message.role === 'assistant') {
+      const content: Array<Record<string, unknown>> = []
+      if (message.content.length > 0) content.push({ text: message.content })
+      for (const call of message.tool_calls ?? []) {
+        content.push({
+          toolUse: { toolUseId: call.id, name: call.function.name, input: parseArguments(call.function.arguments) },
+        })
+      }
+      messages.push({ role: 'assistant', content })
+      continue
+    }
+    if (message.tool_call_id !== undefined) {
+      messages.push({
+        role: 'user',
+        content: [{ toolResult: { toolUseId: message.tool_call_id, content: [{ text: message.content }] } }],
+      })
+      continue
+    }
+    messages.push({ role: 'user', content: [{ text: message.content }] })
+  }
+  const body = JSON.stringify({
+    messages,
+    ...(systemText.length === 0 ? {} : { system: [{ text: systemText }] }),
+    ...(request.tools === undefined || request.tools.length === 0
+      ? {}
+      : {
+          toolConfig: {
+            tools: request.tools.map((tool) => ({
+              toolSpec: {
+                name: tool.name,
+                description: tool.description,
+                inputSchema: { json: tool.inputSchema },
+              },
+            })),
+          },
+        }),
+    ...(request.thinkingBudget !== undefined && request.thinkingBudget > 0
+      ? { additionalModelRequestFields: { thinking: { type: 'enabled', budget_tokens: request.thinkingBudget } } }
+      : {}),
+  })
+  const headers = sigV4({
+    method: 'POST',
+    url,
+    body,
+    region,
+    service: 'bedrock',
+    accessKey,
+    secretKey,
+    ...(process.env.AWS_SESSION_TOKEN === undefined ? {} : { sessionToken: process.env.AWS_SESSION_TOKEN }),
+  })
+  headers.accept = 'text/event-stream'
+  const outcome = await runWithRetry(request, url, headers, JSON.parse(body) as Record<string, unknown>)
+  if (!outcome.ok) {
+    yield { type: 'finish', reason: { kind: 'error', code: outcome.code, message: outcome.message } }
+    return
+  }
+  const reader = outcome.body.getReader()
+  const decoder = new TextDecoder()
+  const assembler = new StreamAssembler()
+  let buffer = ''
+  let finishReason = 'stop'
+  let usage: Record<string, unknown> | undefined
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) {
+        if (buffer.trim().length === 0) break
+        buffer += '\n\n'
+      } else {
+        buffer += decoder.decode(value, { stream: true })
+      }
+      buffer = buffer.replace(/\r\n/g, '\n')
+      let boundary: number
+      while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+        const frame = buffer.slice(0, boundary).trim()
+        buffer = buffer.slice(boundary + 2)
+        if (frame.length === 0) continue
+        const text = frame.replace(/^event:.*\n?/, '').replace(/^data:\s*/i, '').trim()
+        if (text.length === 0) continue
+        let payload: Record<string, unknown>
+        try {
+          payload = JSON.parse(text) as Record<string, unknown>
+        } catch {
+          continue
+        }
+        if (payload.contentBlockDelta !== undefined) {
+          const delta = (payload.contentBlockDelta as Record<string, unknown>).delta as Record<string, unknown> | undefined
+          if (delta?.text !== undefined && typeof delta.text === 'string') assembler.text(delta.text)
+          else if (delta?.toolUse !== undefined) {
+            const toolUse = delta.toolUse as Record<string, unknown>
+            assembler.toolCallDelta(
+              assembler.nextToolIndex(),
+              typeof toolUse.toolUseId === 'string' ? toolUse.toolUseId : undefined,
+              typeof toolUse.name === 'string' ? toolUse.name : undefined,
+              typeof toolUse.input === 'string' ? toolUse.input : JSON.stringify(toolUse.input ?? {}),
+            )
+          }
+        } else if (payload.messageStop !== undefined) {
+          const stop = (payload.messageStop as Record<string, unknown>).stopReason
+          if (typeof stop === 'string') finishReason = stop === 'max_tokens' ? 'max-tokens' : 'stop'
+        } else if (payload.metadata !== undefined) {
+          const meta = (payload.metadata as Record<string, unknown>).usage as Record<string, unknown> | undefined
+          if (meta !== undefined) {
+            usage = { input_tokens: meta.inputTokens, output_tokens: meta.outputTokens, total_tokens: meta.totalTokens }
+          }
+        }
+        for (const chunk of assembler.drain()) yield chunk
+      }
+      if (request.signal?.aborted) break
+    }
+    assembler.closeAll()
+    for (const chunk of assembler.drain()) yield chunk
+  } finally {
+    reader.releaseLock()
+  }
+  if (usage !== undefined) yield { type: 'usage', usage }
+  yield { type: 'finish', reason: { kind: finishReason === 'max-tokens' ? 'max-tokens' : 'stop' } }
 }
 
 // ------------------------------------------------------------------ 内联思考
@@ -961,6 +1440,14 @@ function toAnthropicMessages(
     if (message.role === 'system') continue
     if (message.tool_calls !== undefined && message.tool_calls.length > 0) {
       const content: Array<Record<string, unknown>> = []
+      // P1-3：thinking 块必须带签名，否则 Anthropic 直接 400。
+      if (message.reasoning !== undefined && message.reasoning.length > 0 && message.reasoningSignature !== undefined) {
+        content.push({
+          type: 'thinking',
+          thinking: message.reasoning,
+          signature: message.reasoningSignature,
+        })
+      }
       if (message.content.length > 0) content.push({ type: 'text', text: message.content })
       for (const call of message.tool_calls) {
         content.push({
@@ -993,7 +1480,36 @@ function toAnthropicMessages(
       })
       continue
     }
+    if (
+      message.role === 'assistant' &&
+      message.reasoning !== undefined &&
+      message.reasoning.length > 0 &&
+      message.reasoningSignature !== undefined
+    ) {
+      out.push({
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: message.reasoning, signature: message.reasoningSignature },
+          ...(message.content.length === 0 ? [] : [{ type: 'text', text: message.content }]),
+        ],
+      })
+      continue
+    }
     out.push({ role: message.role === 'assistant' ? 'assistant' : 'user', content: message.content })
+  }
+  // P1-5：第二个缓存断点放在最后一条 user 消息上。Anthropic 最多 4 个断点，
+  // 只缓存 system 时，每轮的用户消息都要重新计费；把断点下移到最新的
+  // user 消息，历史轮次就能整段命中。
+  if (cacheControl && out.length > 0) {
+    const last = out[out.length - 1]
+    if (last !== undefined && last.role === 'user') {
+      if (typeof last.content === 'string') {
+        last.content = [{ type: 'text', text: last.content, cache_control: { type: 'ephemeral' } }]
+      } else if (Array.isArray(last.content) && last.content.length > 0) {
+        const first = last.content[0] as Record<string, unknown> | undefined
+        if (first !== undefined && first.type === 'text') first.cache_control = { type: 'ephemeral' }
+      }
+    }
   }
   return { system, messages: out }
 }

@@ -17,16 +17,19 @@ import { PluginsSection } from '@/features/plugins/PluginsSection'
 import { MarketSection } from '@/features/plugins/MarketSection'
 import { McpSkillsSection } from '@/features/mcp-skills/McpSkillsSection'
 import { AgentSection } from '@/features/agent/AgentSection'
+import { BotsPage } from '@/features/bots/BotsPage'
 import type { PluginsSectionInjected } from '@/features/plugins/PluginsSection'
 import type { MarketSectionInjected } from '@/features/plugins/MarketSection'
 import type { McpSkillsSectionInjected } from '@/features/mcp-skills/McpSkillsSection'
 import type { AgentSectionInjected } from '@/features/agent/AgentSection'
+import type { BotsSectionInjected } from '@/features/bots/client'
 
 interface PageHostProps {
   agent: AgentSectionInjected
   plugins: PluginsSectionInjected
   market: MarketSectionInjected
   mcpSkills: McpSkillsSectionInjected
+  bots: BotsSectionInjected
 }
 
 interface Box {
@@ -103,6 +106,9 @@ export function PageHost(props: PageHostProps): React.JSX.Element | null {
   if (page === null) return null
 
   const measurable = box.width > 0 && box.height > 0
+  // MCP 与技能页自己管滚动：页头 / 标签 / 工具栏固定，只有卡片网格滚动。
+  // 其余页面仍是整页滚动（保持原有行为）。
+  const fill = page === 'mcp-skills'
 
   return (
     <div
@@ -119,12 +125,15 @@ export function PageHost(props: PageHostProps): React.JSX.Element | null {
         font: '14px/22px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Helvetica, Arial, sans-serif',
       }}
     >
-      <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
+      <div style={{ flex: 1, minHeight: 0, overflow: fill ? 'hidden' : 'auto' }}>
         <div
           style={{
             width: '100%',
             boxSizing: 'border-box',
-            padding: '20px 36px 40px',
+            padding: fill ? '20px 36px 0' : '20px 36px 40px',
+            ...(fill
+              ? { height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 }
+              : null),
           }}
         >
           {page === 'agent' ? (
@@ -133,6 +142,8 @@ export function PageHost(props: PageHostProps): React.JSX.Element | null {
             <PluginsSection {...props.plugins} />
           ) : page === 'plugins-market' ? (
             <MarketSection {...props.market} />
+          ) : page === 'bots' ? (
+            <BotsPage {...props.bots} />
           ) : (
             <McpSkillsSection {...props.mcpSkills} />
           )}

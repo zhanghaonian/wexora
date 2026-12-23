@@ -296,6 +296,26 @@ if (requestedFrame !== undefined) {
 
 check('未决审批可查', plans.pendingApprovals(sessionId).some((row) => row.approvalId === approval.approvalId))
 
+// P0-2：影响面随审批登记（diff / effects / target / risk），
+// 且**不进** approval/requested 帧（框架帧 schema 是严格的）。
+const previewApproval = plans.requestApproval({
+  sessionId,
+  toolName: 'edit_file',
+  reason: '改一行',
+  arguments: { path: 'a.ts', old_string: 'x', new_string: 'y' },
+  diff: '--- before\n+++ after\n@@ -1 +1 @@\n-x\n+y',
+  effects: ['edit-file'],
+  target: 'a.ts',
+  risk: { risk: 'low', reason: '' },
+})
+const previewPending = plans.pendingApprovals(sessionId).find((row) => row.approvalId === previewApproval.approvalId)
+check('P0-2 审批携带 diff', previewPending?.diff === '--- before\n+++ after\n@@ -1 +1 @@\n-x\n+y', JSON.stringify(previewPending?.diff))
+check('P0-2 审批携带 effects / target / risk', previewPending?.effects?.[0] === 'edit-file' && previewPending?.target === 'a.ts' && previewPending?.risk?.risk === 'low')
+const previewFrame = muxFrames.slice(before).find((frame) => frame.method === 'approval/requested' && frame.payload?.approvalId === previewApproval.approvalId)
+check('P0-2 影响面不进框架审批帧', previewFrame?.payload?.diff === undefined && previewFrame?.payload?.effects === undefined)
+// 这条只用于验证影响面登记，撤销掉，避免影响后面「未决列表清空」的断言。
+plans.cancelApproval(sessionId, previewApproval.approvalId)
+
 const badReceipt = plans.respond({ rpcId: approval.rpcId, result: { ok: true, value: { sessionId } } })
 check('缺 outcome 的回执被拒（bad-response）', badReceipt.accepted === false && badReceipt.reason === 'bad-response')
 
@@ -327,7 +347,14 @@ const replay = plans.respond({
 check('重复回执被拒（not-pending）', replay.accepted === false && replay.reason === 'not-pending')
 
 // 审计事件（框架 approval/asked + approval/decided）。
-const audit = plans.events(sessionId).filter((event) => event.type === 'approval/asked' || event.type === 'approval/decided')
+// 按 approvalId 过滤：P0-2 的影响面验证会额外发起一条审批，不能混进来。
+const audit = plans
+  .events(sessionId)
+  .filter(
+    (event) =>
+      (event.type === 'approval/asked' || event.type === 'approval/decided') &&
+      event.data?.approvalId === approval.approvalId,
+  )
 check('approval/asked + approval/decided 审计事件成对', audit.length === 2 && audit[0].type === 'approval/asked' && audit[1].type === 'approval/decided')
 
 // 计划状态机：approve → plan/end(approved)。

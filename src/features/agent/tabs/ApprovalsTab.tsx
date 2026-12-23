@@ -8,6 +8,7 @@
 
 import React from 'react'
 import type { AgentHost, PendingApproval } from '../host'
+import { notifyIfBackground } from '@/features/chat/notify'
 import {
   AgentButton,
   EmptyState,
@@ -17,6 +18,7 @@ import {
   messageOf,
   type Translate,
 } from './shared'
+import { formatDateTime } from './format'
 
 export interface ApprovalsTabProps {
   host: AgentHost
@@ -26,7 +28,7 @@ export interface ApprovalsTabProps {
 
 function formatTime(timestamp: number): string {
   try {
-    return new Date(timestamp).toLocaleTimeString()
+    return formatDateTime(timestamp)
   } catch {
     return ''
   }
@@ -39,6 +41,8 @@ export function ApprovalsTab(props: ApprovalsTabProps): React.ReactNode {
   const [error, setError] = React.useState('')
   const [notice, setNotice] = React.useState('')
   const [busy, setBusy] = React.useState(false)
+  /** 已通知过的审批 id：避免每次轮询都弹一次。 */
+  const notified = React.useRef<Set<string>>(new Set())
 
   const load = React.useCallback(async (): Promise<void> => {
     if (sessionId === undefined) {
@@ -48,7 +52,17 @@ export function ApprovalsTab(props: ApprovalsTabProps): React.ReactNode {
     }
     setLoading(true)
     try {
-      setRows(await host.approvalPending(sessionId))
+      const pending = await host.approvalPending(sessionId)
+      setRows(pending)
+      // P3-8：新出现的审批在窗口不在前台时发系统通知。
+      for (const row of pending) {
+        if (notified.current.has(row.approvalId)) continue
+        notified.current.add(row.approvalId)
+        void notifyIfBackground({
+          title: '等待审批',
+          body: `${row.toolName}${row.reason === undefined ? '' : `：${row.reason}`}`,
+        })
+      }
       setError('')
     } catch (cause) {
       setError(messageOf(cause, t))
@@ -111,6 +125,26 @@ export function ApprovalsTab(props: ApprovalsTabProps): React.ReactNode {
                   <details className="wx-agent-approval-args">
                     <summary>{t('approvalArguments')}</summary>
                     <pre>{JSON.stringify(row.arguments, null, 2)}</pre>
+                  </details>
+                )}
+                {/* P0-2：影响面。用户点「允许」前应该看到改了什么，而不是只有工具名。 */}
+                {row.target !== undefined && row.target.length > 0 && (
+                  <span className="wx-agent-row-meta">{t('approvalTarget')}: {row.target}</span>
+                )}
+                {row.effects !== undefined && row.effects.length > 0 && (
+                  <span className="wx-agent-row-meta">
+                    {t('approvalEffects')}: {row.effects.join(', ')}
+                  </span>
+                )}
+                {row.risk !== undefined && (
+                  <span className="wx-agent-row-meta">
+                    {t('approvalRisk')}: {row.risk.risk} — {row.risk.reason}
+                  </span>
+                )}
+                {row.diff !== undefined && row.diff.length > 0 && (
+                  <details className="wx-agent-approval-diff" open>
+                    <summary>{t('approvalDiff')}</summary>
+                    <pre>{row.diff}</pre>
                   </details>
                 )}
               </div>

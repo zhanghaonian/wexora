@@ -16,6 +16,16 @@ export {
   mcpSkillsCallFromConnectionOrOrigin,
 } from './host'
 export type {
+  InstalledSkill,
+  MarketConnectInput,
+  MarketInstallInput,
+  MarketListInput,
+  MarketMcpEntry,
+  MarketMcpTool,
+  MarketPage,
+  MarketParam,
+  MarketSkillEntry,
+  MarketSourceInfo,
   McpCreateInput,
   McpRefreshResult,
   McpServerView,

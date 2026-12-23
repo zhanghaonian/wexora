@@ -173,10 +173,13 @@ export function validate(spec: WorkflowSpec): void {
       if (!NODE_TYPES.includes(node.type as (typeof NODE_TYPES)[number])) {
         throw new WorkflowError(`节点 ${node.id} 的类型未知：${node.type}`)
       }
-      // 引擎里 subagent/subworkflow 仍是占位（执行时返回 skipped）。在校验
-      // 阶段就拒绝，避免用户跑了半天才发现节点根本没执行。
-      if (node.type === 'subagent' || node.type === 'subworkflow') {
-        throw new WorkflowError(`节点 ${node.id} 的类型 ${node.type} 尚未实现，暂不可保存/运行`)
+      // P4-1：subagent / subworkflow 节点已接线（index.ts 的 runSubagent /
+      // runSubworkflow），不再在校验阶段拒绝。
+      if (node.type === 'subagent' && node.config.prompt === undefined) {
+        throw new WorkflowError(`subagent 节点 ${node.id} 缺少 prompt`)
+      }
+      if (node.type === 'subworkflow' && (typeof node.config.id !== 'string' || node.config.id.length === 0)) {
+        throw new WorkflowError(`subworkflow 节点 ${node.id} 缺少 id`)
       }
       if (node.type === 'tool' && node.tool.length === 0) {
         throw new WorkflowError(`tool 节点 ${node.id} 缺少 tool 名`)

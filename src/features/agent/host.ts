@@ -186,6 +186,14 @@ export interface PendingApproval {
   reason?: string
   /** 触发审批的工具入参快照（审批页展示用，不在框架审批帧里）。 */
   arguments?: Record<string, unknown>
+  /** 变更预览（P0-2）：write_file / edit_file 的 unified diff。 */
+  diff?: string
+  /** 副作用标签（overwrite-file / edit-file / execute-command / network-request …）。 */
+  effects?: string[]
+  /** 影响对象：文件路径 / 命令 / URL。 */
+  target?: string
+  /** 命令风险分级（仅 run_command / job_start）。 */
+  risk?: { risk: string; reason: string }
   /** requested 帧的 rpcId：对话里的审批卡回执要原样带回。 */
   rpcId: string
   outcome?: ApprovalOutcome
@@ -384,6 +392,33 @@ export interface AgentHost {
     reason?: string
   }): Promise<PermissionRule>
   permissionRemoveRule(id: string): Promise<boolean>
+  // 网络出站策略（P0-8）
+  networkPolicyGet(): Promise<string[]>
+  networkPolicySet(allowlist: string[]): Promise<string[]>
+  // git 安全网（P0-3）
+  gitStatus(): Promise<{
+    available?: boolean
+    reason?: string
+    branch?: string
+    ahead?: number
+    behind?: number
+    dirty?: boolean
+    entries?: Array<{ code: string; path: string; staged: boolean }>
+  }>
+  gitDiff(path?: string): Promise<{ available?: boolean; diff?: string; reason?: string }>
+  gitLog(limit?: number): Promise<{
+    available?: boolean
+    entries?: Array<{ hash: string; shortHash: string; author: string; time: number; subject: string }>
+  }>
+  gitCheckpoint(label: string): Promise<{ ref: string; hash: string } | undefined>
+  gitRestore(paths: string[], ref?: string): Promise<string[]>
+  // 上下文设置（P1-3 / P1-4）
+  contextSettings(): Promise<{ keepReasoning: boolean; thinkingBudget: number; revision?: number }>
+  setContextSettings(patch: {
+    keepReasoning?: boolean
+    thinkingBudget?: number
+    revision?: number
+  }): Promise<{ keepReasoning: boolean; thinkingBudget: number; revision?: number }>
   // 审计
   auditList(limit?: number, type?: string): Promise<AuditEntry[]>
   auditExport(): Promise<string>
@@ -640,6 +675,76 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
     async permissionRemoveRule(id) {
       const value = (await guard()('toolPermission.removeRule', { id })) as { removed?: boolean } | undefined
       return value?.removed === true
+    },
+    // ---------------------------------------------------------- 网络出站策略
+    async networkPolicyGet() {
+      const value = (await guard()('networkPolicy.get', {})) as { allowlist?: string[] } | undefined
+      return Array.isArray(value?.allowlist) ? value.allowlist : []
+    },
+    async networkPolicySet(allowlist) {
+      const value = (await guard()('networkPolicy.set', { allowlist })) as { allowlist?: string[] } | undefined
+      return Array.isArray(value?.allowlist) ? value.allowlist : []
+    },
+    // ---------------------------------------------------------- git 安全网（P0-3）
+    async gitStatus() {
+      const value = (await guard()('git.status', {})) as
+        | {
+            available?: boolean
+            reason?: string
+            branch?: string
+            ahead?: number
+            behind?: number
+            dirty?: boolean
+            entries?: Array<{ code: string; path: string; staged: boolean }>
+          }
+        | undefined
+      return value ?? { available: false, reason: 'unknown' }
+    },
+    async gitDiff(path) {
+      const value = (await guard()('git.diff', path === undefined ? {} : { path })) as
+        | { available?: boolean; diff?: string; reason?: string }
+        | undefined
+      return value ?? { available: false }
+    },
+    async gitLog(limit = 20) {
+      const value = (await guard()('git.log', { limit })) as
+        | { available?: boolean; entries?: Array<{ hash: string; shortHash: string; author: string; time: number; subject: string }> }
+        | undefined
+      return value ?? { available: false }
+    },
+    async gitCheckpoint(label) {
+      const value = (await guard()('git.checkpoint', { label })) as { checkpoint?: { ref: string; hash: string } } | undefined
+      return value?.checkpoint
+    },
+    async gitRestore(paths, ref) {
+      const value = (await guard()('git.restore', { paths, ...(ref === undefined ? {} : { ref }) })) as
+        | { restored?: string[] }
+        | undefined
+      return value?.restored ?? []
+    },
+    async contextSettings() {
+      const value = (await guard()('settings.describe', {})) as
+        | { namespaces?: Array<{ ns?: string; value?: unknown; revision?: number }> }
+        | undefined
+      const entry = value?.namespaces?.find((item) => item.ns === 'agent-context')
+      const raw = (entry?.value ?? {}) as { keepReasoning?: unknown; thinkingBudget?: unknown }
+      return {
+        keepReasoning: raw.keepReasoning === true,
+        thinkingBudget: typeof raw.thinkingBudget === 'number' ? raw.thinkingBudget : 0,
+        revision: entry?.revision,
+      }
+    },
+    async setContextSettings(patch) {
+      const ops: Array<{ op: 'set'; path: string[]; value: unknown }> = []
+      if (patch.keepReasoning !== undefined) ops.push({ op: 'set', path: ['keepReasoning'], value: patch.keepReasoning })
+      if (patch.thinkingBudget !== undefined) ops.push({ op: 'set', path: ['thinkingBudget'], value: patch.thinkingBudget })
+      if (ops.length === 0) return this.contextSettings()
+      await guard()('settings.mutate', {
+        ns: 'agent-context',
+        ops,
+        ...(patch.revision === undefined ? {} : { expectedRevision: patch.revision }),
+      })
+      return this.contextSettings()
     },
     // -------------------------------------------------------------- 审计
     async auditList(limit = 200, type) {

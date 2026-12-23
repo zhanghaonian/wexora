@@ -10,8 +10,13 @@
  * 这里按同一契约实现：每个会话一张目标表（每次 mutation 一条全量快照），
  * 事件 + 投影都从同一份投影推出，保证 `goal.*` 写接口与投影一致。
  */
+import fs from 'node:fs'
+import path from 'node:path'
 import { RpcFailure } from '../rpc/protocol.js'
 import { eventBus } from './events.js'
+import { ensureDataDir } from '../store/paths.js'
+import { migrateFile, withSchemaVersion } from '../store/schema.js'
+import { startStateSync } from './state-persist.js'
 
 export interface GoalRef {
   id: string
@@ -19,7 +24,7 @@ export interface GoalRef {
 }
 
 /** 框架的 GoalPhase：`complete` 是框架用的终态词，与本服务历史实现的 `completed` 对齐。 */
-export type GoalPhase = 'active' | 'paused' | 'blocked' | 'complete'
+export type GoalPhase = 'active' | 'paused' | 'blocked' | 'budget-limited' | 'complete'
 
 export interface GoalBlockReason {
   code: string
@@ -33,6 +38,10 @@ export interface GoalSnapshot extends GoalRef {
   /** 仅 phase === 'blocked' 时出现。 */
   blockedReason?: GoalBlockReason
   maxGoalRounds: number
+  /** P1-4：任务 Token 预算；未设置时为空。 */
+  tokenBudget?: number
+  /** P1-4：本目标累计已用 token。 */
+  tokensUsed: number
 }
 
 /** `goal` 投影的整值。 */
@@ -62,7 +71,7 @@ export type GoalChangeMeta =
       clearedAt: number
     }
 
-export type GoalOperation = 'create' | 'edit' | 'pause' | 'resume' | 'complete' | 'block' | 'clear'
+export type GoalOperation = 'create' | 'edit' | 'pause' | 'resume' | 'complete' | 'block' | 'budget' | 'tokens' | 'clear'
 
 interface GoalRecord {
   id: string
@@ -73,6 +82,10 @@ interface GoalRecord {
   phase: GoalPhase
   blockedReason?: GoalBlockReason
   revisionMaxGoalRounds: number
+  /** P1-4：任务 Token 预算。 */
+  tokenBudget?: number
+  /** P1-4：累计已用 token。 */
+  tokensUsed: number
   createdAt: number
   updatedAt: number
   roundsStarted: number
@@ -96,6 +109,17 @@ const eventLogs = new Map<string, GoalSessionEvent[]>()
 
 const stores = new Map<string, GoalRecord[]>()
 let seq = 0
+
+// P4-4：落盘。进程重启后目标状态（含预算、轮次）恢复，而不是归零。
+// P5-5：带 schema 版本，字段变更走迁移表而不是读时兼容。
+const GOALS_FILE = path.join(ensureDataDir(), 'goals.json')
+const goalsMigration = migrateFile(GOALS_FILE, [], () => ({ sessions: {} }))
+for (const [sessionId, records] of Object.entries(
+  (goalsMigration.data.sessions ?? {}) as Record<string, GoalRecord[]>,
+)) {
+  if (Array.isArray(records)) stores.set(sessionId, records)
+}
+startStateSync(GOALS_FILE, () => withSchemaVersion({ sessions: Object.fromEntries(stores) }))
 
 /**
  * 会话事件落库口：goal/change 除了发 mux 帧与投影，还要进会话自己的事件流，
@@ -162,6 +186,8 @@ function projectionOf(record: GoalRecord | undefined): GoalProjection | null {
     phase: record.phase,
     ...(record.phase === 'blocked' && record.blockedReason !== undefined ? { blockedReason: record.blockedReason } : {}),
     maxGoalRounds: record.revisionMaxGoalRounds,
+    ...(record.tokenBudget === undefined ? {} : { tokenBudget: record.tokenBudget }),
+    tokensUsed: record.tokensUsed,
   }
   return {
     goal: snapshot,
@@ -304,6 +330,7 @@ export class GoalService {
       objective: resolveObjective(objective),
       revisionMaxGoalRounds: cap,
       phase: 'active',
+      tokensUsed: 0,
       createdAt: now,
       updatedAt: now,
       roundsStarted: 0,
@@ -431,6 +458,74 @@ export class GoalService {
     return { ref: { id: record.id, revision: record.revision } }
   }
 
+  /**
+   * P1-4：设置 / 提高任务 Token 预算。
+   * 提高预算后，`budget-limited` 会自动回到 `active`（「提高预算并继续」）。
+   */
+  setBudget(sessionId: string, ref: GoalRef, tokenBudget: number): { ref: GoalRef; goal: GoalSnapshot } {
+    const record = this.find(sessionId, ref.id)
+    this.requireRevision(record, ref)
+    if (!Number.isFinite(tokenBudget) || tokenBudget <= 0) {
+      throw new RpcFailure('bad-request', 'tokenBudget must be a positive number', {
+        issues: ['tokenBudget must be a positive number'],
+      })
+    }
+    record.tokenBudget = Math.floor(tokenBudget)
+    if (record.phase === 'budget-limited' && record.tokensUsed < record.tokenBudget) {
+      record.phase = 'active'
+    }
+    record.revision += 1
+    record.updatedAt = Date.now()
+    const goal = projectionOf(record)!.goal
+    this.commit(
+      sessionId,
+      {
+        kind: 'goal/change',
+        version: 1,
+        operation: 'budget',
+        goal,
+        roundsStarted: record.roundsStarted,
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+      },
+      record,
+    )
+    return { ref: { id: record.id, revision: record.revision }, goal }
+  }
+
+  /**
+   * P1-4：累加已用 token；超过预算时把目标转成 `budget-limited`（暂停派发）。
+   * 内部调用（回合收尾），不校验 revision：调用方拿到的 ref 可能已经过期。
+   */
+  addTokens(sessionId: string, ref: GoalRef, tokens: number): { goal: GoalSnapshot } {
+    const record = this.records(sessionId).find((item) => item.id === ref.id && item.cleared !== true)
+    if (record === undefined) {
+      throw new RpcFailure('bad-request', `goal "${ref.id}" not found`, { issues: [`goal "${ref.id}" not found`] })
+    }
+    if (!Number.isFinite(tokens) || tokens <= 0) return { goal: projectionOf(record)!.goal }
+    record.tokensUsed += Math.floor(tokens)
+    if (record.tokenBudget !== undefined && record.tokensUsed >= record.tokenBudget && record.phase === 'active') {
+      record.phase = 'budget-limited'
+    }
+    record.revision += 1
+    record.updatedAt = Date.now()
+    const goal = projectionOf(record)!.goal
+    this.commit(
+      sessionId,
+      {
+        kind: 'goal/change',
+        version: 1,
+        operation: 'tokens',
+        goal,
+        roundsStarted: record.roundsStarted,
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+      },
+      record,
+    )
+    return { goal }
+  }
+
   private transition(sessionId: string, ref: GoalRef, operation: 'pause' | 'resume' | 'complete', phase: GoalPhase): { ref: GoalRef } {
     const record = this.find(sessionId, ref.id)
     this.requireRevision(record, ref)
@@ -441,8 +536,9 @@ export class GoalService {
     const allowed: Record<typeof operation, GoalPhase[]> = {
       pause: ['active'],
       // 框架的 resumable = active | paused | blocked（complete 是终态）。
-      resume: ['active', 'paused', 'blocked'],
-      complete: ['active', 'paused', 'blocked'],
+      // P1-4：budget-limited 也允许 resume（提高预算后继续）。
+      resume: ['active', 'paused', 'blocked', 'budget-limited'],
+      complete: ['active', 'paused', 'blocked', 'budget-limited'],
     }
     // 框架：active 且已 armed 时再 resume 是非法迁移（重复 resume 会挡住）。
     if (operation === 'resume' && record.phase === 'active') {

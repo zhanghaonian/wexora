@@ -48,6 +48,7 @@ import {
   setPermissionRule,
   setToolEnabled,
   setToolPermission,
+  suggestPermissionRule,
   toolPermissionView,
   type PermissionRuleEffect,
   type PermissionRuleField,
@@ -72,6 +73,12 @@ import {
 } from '../services/networkPolicy.js'
 import { cacheClear, cacheStats } from '../services/toolCache.js'
 import {
+  listRemoteAgents,
+  restoreRemoteAgents,
+  serializeRemoteAgents,
+  setRemoteAgents,
+} from '../services/remoteAgents.js'
+import {
   createMacro,
   listMacros,
   removeMacro,
@@ -93,6 +100,7 @@ export interface ToolMethodDeps {
 const STATE_FILE = 'tool-permissions.json'
 const RULES_FILE = 'tool-rules.json'
 const NETWORK_FILE = 'network-allowlist.json'
+const REMOTE_AGENTS_FILE = 'remote-agents.json'
 
 function nameOf(payload: unknown): string {
   const value = (payload as { name?: unknown } | null)?.name
@@ -125,6 +133,11 @@ function restore(): void {
   } catch {
     /* 无网络 allowlist 文件：不限制 */
   }
+  try {
+    restoreRemoteAgents(fs.readFileSync(dataFile(REMOTE_AGENTS_FILE), 'utf8'))
+  } catch {
+    /* 无远程 agent 配置：空列表 */
+  }
 }
 
 /** 原子写：先写临时文件再 rename，避免半截 JSON 被下次启动读坏。 */
@@ -138,6 +151,10 @@ function persistRules(): void {
 
 function persistNetworkPolicy(): void {
   safeAtomicWriteFileSync(dataFile(NETWORK_FILE), serializeNetworkPolicy(), 'network-allowlist')
+}
+
+function persistRemoteAgents(): void {
+  safeAtomicWriteFileSync(dataFile(REMOTE_AGENTS_FILE), serializeRemoteAgents(), 'remote-agents')
 }
 
 export function registerToolMethods(deps: ToolMethodDeps): string[] {
@@ -345,6 +362,35 @@ export function registerToolMethods(deps: ToolMethodDeps): string[] {
       return { allowlist }
     },
 
+    // ---------------------------------------------------------- 远程 agent（P4-8）
+    'remoteAgent.list': async () => ({ agents: listRemoteAgents() }),
+    'remoteAgent.set': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      if (!Array.isArray(record.agents)) {
+        throw new RpcFailure('bad-request', 'agents must be an array', { issues: ['agents must be an array'] })
+      }
+      const agents = setRemoteAgents(
+        record.agents
+          .filter((item): item is Record<string, unknown> => item !== null && typeof item === 'object')
+          .map((item) => ({
+            id: String(item.id ?? ''),
+            name: String(item.name ?? item.id ?? ''),
+            baseUrl: String(item.baseUrl ?? ''),
+            ...(typeof item.tokenRef === 'string' ? { tokenRef: item.tokenRef } : {}),
+            ...(typeof item.timeoutMs === 'number' ? { timeoutMs: item.timeoutMs } : {}),
+          })),
+      )
+      persistRemoteAgents()
+      auditLog.record({
+        type: 'remote-agent.set',
+        actor: 'user',
+        target: 'remote-agents',
+        outcome: 'ok',
+        data: { count: agents.length },
+      })
+      return { agents }
+    },
+
     // ---------------------------------------------------------- 读缓存
     'toolCache.stats': async () => cacheStats(),
     'toolCache.clear': async () => ({ cleared: cacheClear() }),
@@ -427,6 +473,24 @@ export function registerToolMethods(deps: ToolMethodDeps): string[] {
     // 命令 / 路径 / URL / 查询词做 allow / ask / deny，deny 永远优先。
     'toolPermission.listRules': async () => ({ rules: listPermissionRules() }),
 
+    // P0-4：从一次实际调用生成规则（审批 UI 的「记住这次选择」）。
+    // 返回建议的规则体，不落库；用户确认后由 `toolPermission.setRule` 写入。
+    'toolPermission.suggestRule': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      const tool = typeof record.tool === 'string' ? record.tool.trim() : ''
+      const effect = record.effect
+      if (tool.length === 0) {
+        throw new RpcFailure('bad-request', 'tool is required', { issues: ['tool is required'] })
+      }
+      if (effect !== 'allow' && effect !== 'ask' && effect !== 'deny') {
+        throw new RpcFailure('bad-request', 'effect must be one of allow | ask | deny', {
+          issues: ['effect must be one of allow | ask | deny'],
+        })
+      }
+      const args = typeof record.args === 'object' && record.args !== null ? (record.args as Record<string, unknown>) : undefined
+      return { suggestion: suggestPermissionRule(tool, args, effect) ?? null }
+    },
+
     'toolPermission.setRule': async (payload) => {
       const record = (payload ?? {}) as Record<string, unknown>
       const tool = typeof record.tool === 'string' ? record.tool.trim() : ''
@@ -446,7 +510,7 @@ export function registerToolMethods(deps: ToolMethodDeps): string[] {
       const fieldRaw = record.field
       const field =
         typeof fieldRaw === 'string' &&
-        ['command', 'path', 'url', 'query', 'any'].includes(fieldRaw)
+        ['command', 'commandName', 'flag', 'path', 'pathPrefix', 'url', 'urlHost', 'query', 'any'].includes(fieldRaw)
           ? (fieldRaw as PermissionRuleField)
           : undefined
       const rule = setPermissionRule({

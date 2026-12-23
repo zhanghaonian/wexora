@@ -3,25 +3,19 @@
  *
  * 官方 `ui-tool` 的 `tool.call.toolview` 是 keyed 插槽：按工具名分发，运行中
  * 与已结束都渲染。Wexora 的变更类工具（`write_file` / `edit_file`，框架别名
- * `write` / `edit`）写出的文件就是「交付物」——文档、图片、代码等。这里为它们
- * 自绘一张卡片：
+ * `write` / `edit`）写出的文件就是「交付物」——文档、图片、代码等。这里复用
+ * 右侧预览面板的 FileCard：
  *
- *   - 运行中：spinner + 「正在编写/编辑…」+ 类型标签 + 「查看」按钮（文件还没
- *     落盘，按钮禁用）；
- *   - 已完成：类型图标（图片显示缩略图）+ 文件名 + 大小 + 类型标签 + 「查看」
- *     按钮（点击 → 右侧预览面板）；
+ *   - 运行中：spinner + 「正在编写/编辑…」；
+ *   - 已完成：类型图标（图片显示缩略图）+ 文件名 + 大小，整卡可点预览；
  *   - 失败：错误态 + 失败文案。
- *
- * 卡片放在工具调用所在的位置（模型输出流内），所以生成过程中就能看到占位，
- * 结束后原地变成可打开的交付物卡片。
  */
 
 import React from 'react'
-import * as P from '@deepseek-ai/dsh-client-ui-primitives'
-import { openPreviewTab } from './right-panel-store'
-import { callPreviewRpc } from './rpc'
+import { FileCard } from './FileCard'
+import { getCurrentSession, openPreviewTab } from './right-panel-store'
 import { openExternally } from './store'
-import { KIND_LABELS, KindIcon, baseName, formatSize, kindOf } from './deliverable-meta'
+import { baseName } from './deliverable-meta'
 
 /** 工具名 → 运行中的动词（「正在编写…」）。 */
 const RUNNING_VERBS: Record<string, string> = {
@@ -106,122 +100,23 @@ export function DeliverableToolView(props: ToolCallOwnerProps): React.JSX.Elemen
   const argsRaw = settled ? (block.call?.argsRaw ?? '') : running ? block.argsRaw : ''
   const path = parsePath(argsRaw)
   const failed = settled && block.isError
-  const kind = path === undefined ? 'other' : kindOf(path)
-  const name = path === undefined ? '交付物' : baseName(path)
-
-  const open = (): void => {
-    if (path === undefined) return
-    openPreviewTab(path, sessionId)
-  }
+  const name = failed ? '生成失败' : settled ? (path === undefined ? '交付物' : baseName(path)) : `${verb}…`
+  const description = failed ? resultText(block) || '请检查参数后重试' : undefined
+  const canOpen = settled && !failed && path !== undefined
+  const activeSessionId = sessionId ?? getCurrentSession()
 
   return (
-    <div
-      className="wx-deliverable"
-      data-state={failed ? 'error' : settled ? 'done' : 'running'}
-      data-wexora-deliverable=""
-    >
-      <span className="wx-deliverable__thumb" aria-hidden="true">
-        {kind === 'image' && settled && !failed && path !== undefined ? (
-          <DeliverableThumb path={path} sessionId={sessionId} />
-        ) : failed ? (
-          <P.IconWarningOutline16 size={16} />
-        ) : settled ? (
-          <KindIcon kind={kind} size={16} />
-        ) : (
-          <span className="wx-deliverable__spinner" />
-        )}
-      </span>
-
-      <span className="wx-deliverable__text">
-        <span className="wx-deliverable__title">
-          {failed ? '生成失败' : settled ? name : `${verb}…`}
-        </span>
-        {failed ? (
-          <span className="wx-deliverable__detail">{resultText(block) || '请检查参数后重试'}</span>
-        ) : (
-          <span className="wx-deliverable__detail">
-            {path ?? '正在准备文件…'}
-            {settled && path !== undefined && <DeliverableSize path={path} sessionId={sessionId} />}
-          </span>
-        )}
-      </span>
-
-      <span className="wx-deliverable__tag">{KIND_LABELS[kind]}</span>
-
-      {settled && !failed && path !== undefined && (
-        <button
-          type="button"
-          className="wx-deliverable__open"
-          title="在应用中打开"
-          onClick={() => void openExternally(path)}
-        >
-          <P.IconRightUpOutline14 size={12} />
-        </button>
-      )}
-
-      <button
-        type="button"
-        className="wx-deliverable__open"
-        disabled={path === undefined || (!settled && !failed)}
-        title={!settled && !failed ? '文件生成完成后可查看' : undefined}
-        onClick={open}
-      >
-        {settled || failed ? '查看' : '生成中'}
-      </button>
-    </div>
+    <FileCard
+      path={path ?? '交付物'}
+      name={name}
+      description={description}
+      compact
+      loading={!settled && !failed}
+      error={failed}
+      hint={canOpen ? '点击预览' : undefined}
+      onClick={canOpen ? () => openPreviewTab(path, activeSessionId) : undefined}
+      onOpenExternal={canOpen ? () => void openExternally(path) : undefined}
+      title={path ?? name}
+    />
   )
-}
-
-/** 文件大小（经 `workspaceFiles.stat` 读；失败时不显示）。 */
-function DeliverableSize({ path, sessionId }: { path: string; sessionId?: string }): React.JSX.Element | null {
-  const [size, setSize] = React.useState<number | null>(null)
-
-  React.useEffect(() => {
-    let alive = true
-    void callPreviewRpc<{ size: number }>('workspaceFiles.stat', { path, sessionId })
-      .then((value) => {
-        if (alive && typeof value?.size === 'number') setSize(value.size)
-      })
-      .catch(() => {
-        /* 读不到大小就不显示 */
-      })
-    return () => {
-      alive = false
-    }
-  }, [path, sessionId])
-
-  if (size === null) return null
-  const text = formatSize(size)
-  if (text === '') return null
-  return <span className="wx-deliverable__size"> · {text}</span>
-}
-
-/** 图片交付物的缩略图：经预览器 RPC 读字节，失败时回退到通用图标。 */
-function DeliverableThumb({ path, sessionId }: { path: string; sessionId?: string }): React.JSX.Element {
-  const [url, setUrl] = React.useState<string | null>(null)
-  const [failed, setFailed] = React.useState(false)
-
-  React.useEffect(() => {
-    let alive = true
-    let objectUrl: string | null = null
-    void callPreviewRpc<{ base64: string; mime: string }>('workspaceFiles.readBytes', { path, sessionId })
-      .then((value) => {
-        if (!alive) return
-        const binary = atob(value.base64)
-        const bytes = new Uint8Array(binary.length)
-        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
-        objectUrl = URL.createObjectURL(new Blob([bytes], { type: value.mime || 'image/png' }))
-        setUrl(objectUrl)
-      })
-      .catch(() => {
-        if (alive) setFailed(true)
-      })
-    return () => {
-      alive = false
-      if (objectUrl !== null) URL.revokeObjectURL(objectUrl)
-    }
-  }, [path, sessionId])
-
-  if (failed || url === null) return <KindIcon kind="image" size={16} />
-  return <img className="wx-deliverable__thumbImg" src={url} alt="" />
 }

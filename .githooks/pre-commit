@@ -1,0 +1,14 @@
+#!/bin/sh
+# Wexora pre-commit 门禁（P3-3）。
+#
+# 启用方式（新 clone 后第一件事）：
+#   git config core.hooksPath .githooks
+#
+# 四道静态检查：分层边界 / 协议兼容 / 依赖闭包 / 服务端类型。
+# 不跑全量测试（太慢会逼人 --no-verify）；测试按改动面在 pre-push 跑。
+set -e
+
+node scripts/check-layer-boundary.mjs
+node scripts/check-protocol-compat.mjs
+node scripts/check-closure.mjs
+npx tsc -p server/tsconfig.json --noEmit

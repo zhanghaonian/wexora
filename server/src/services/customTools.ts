@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto'
 import { ensureDataDir } from '../store/paths.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 import { isHostAllowed } from './networkPolicy.js'
+import { validateSchemaShape, validateToolArgs } from '../tools/schema.js'
 import type { ToolDefinition, ToolResult } from '../tools/registry.js'
 
 export interface CustomTool {
@@ -74,6 +75,10 @@ export function createCustomTool(input: {
     throw new Error(`host not allowed: ${parsed.hostname}`)
   }
   if (tools.some((tool) => tool.name === name)) throw new Error(`tool already exists: ${name}`)
+  // P2-12：注册时校验 schema 形状，别把会在运行时炸的 schema 存下来。
+  const schema = input.inputSchema ?? { type: 'object', properties: {} }
+  const schemaProblem = validateSchemaShape(schema)
+  if (schemaProblem !== undefined) throw new Error(`invalid inputSchema: ${schemaProblem}`)
   const tool: CustomTool = {
     id: `custom-${randomUUID()}`,
     name,
@@ -82,7 +87,7 @@ export function createCustomTool(input: {
     url,
     headers: { ...(input.headers ?? {}) },
     bodyTemplate: String(input.bodyTemplate ?? '{{args}}'),
-    inputSchema: input.inputSchema ?? { type: 'object', properties: {} },
+    inputSchema: schema,
     createdAt: Date.now(),
   }
   tools.push(tool)
@@ -120,6 +125,11 @@ function interpolate(value: unknown, args: Record<string, unknown>): unknown {
 export async function runCustomTool(id: string, args: Record<string, unknown>): Promise<ToolResult> {
   const tool = tools.find((item) => item.id === id)
   if (tool === undefined) return { content: `custom tool not found: ${id}`, isError: true }
+  // P2-12：调用前按 schema 校验入参，错误在发请求之前就暴露给模型。
+  const argProblem = validateToolArgs(tool.inputSchema, args)
+  if (argProblem !== undefined) {
+    return { content: argProblem, isError: true, error: { code: 'INVALID_TOOL_ARGS', message: argProblem } }
+  }
   let url: URL
   try {
     url = new URL(tool.url)

@@ -28,6 +28,20 @@ import { estimateCost } from '../llm/pricing.js'
 import { recordUsage } from './usage.js'
 import { recordTurn, recordError } from './metrics.js'
 import { delay as retryDelay, isCircuitOpen, recordToolOutcome, retryDecision } from './toolRetry.js'
+import {
+  buildContextUsage,
+  estimateMessage,
+  estimateMessages,
+  estimateTokens,
+  estimateTools,
+  modelContextWindow,
+  type ContextUsage,
+} from './contextBudget.js'
+import { BUILTIN_PROVIDERS } from '../llm/catalog.js'
+import { SessionQueue, type QueueItem } from './sessionQueue.js'
+import { buildPrompt, parsePromptFile, type ProjectChannel, type PromptFile } from './promptLayers.js'
+import { shrinkForFirstTurn } from './promptBudget.js'
+import type { TaskCenter } from './taskCenter.js'
 
 export interface SessionEvent {
   type: string
@@ -76,14 +90,24 @@ export interface SessionRecord {
   historySummary?: string
   /** 创建该会话时的系统提示版本（审计 / 回归用）。 */
   promptVersion?: string
-  /** 会话状态机：idle / running / waiting-approval / error。 */
-  state?: 'idle' | 'running' | 'waiting-approval' | 'error'
+  /** 会话状态机：idle / running / waiting-approval / stopped / error。 */
+  state?: 'idle' | 'running' | 'waiting-approval' | 'stopped' | 'error'
   /** 回合检查点（最近 10 个），用于回滚到某次用户输入之前。 */
   checkpoints?: SessionCheckpoint[]
   /** 子智能体工具面裁剪：非空时只允许这些工具。 */
   toolAllowlist?: string[]
   /** 最近一个回合累计的输出 token（子智能体配额用）。 */
   turnTokens?: number
+  /** P1-10：回合级输出 token 预算；0 / 未设置 = 不限。 */
+  budgetTokens?: number
+  /** P1-10：回合级成本预算（美元）；0 / 未设置 = 不限。 */
+  budgetCost?: number
+  /**
+   * P1-2：会话树。`forkAt` 产生的分支记录父会话 id 与分叉点的事件序号；
+   * 普通会话没有这两个字段。
+   */
+  parentSessionId?: string
+  forkPointSeq?: number
   /** 附件（P7-01 / P7-02）。 */
   attachments?: Array<{ id: string; name: string; mimeType: string; size: number; path: string }>
   /** 会话管理（P8-02）。 */
@@ -92,6 +116,35 @@ export interface SessionRecord {
   tags?: string[]
   /** 分享（P8-04）。 */
   share?: { token: string; createdAt: number; expiresAt?: number }
+  /** 属于哪个 bot；普通会话没有（P0 bot 内核）。 */
+  botId?: string
+  /** bot 会话种类：home / chat / thread / automation / worker / room。 */
+  botChatKind?: 'home' | 'chat' | 'thread' | 'automation' | 'worker' | 'room'
+  /** 该会话正在处理的 item（worker / automation 用）。 */
+  botItemId?: string
+  /** 最近一次请求的上下文用量（P1-1）。 */
+  contextUsage?: ContextUsage
+  /**
+   * 被用户「移出上下文」的轮次（P1-3）。只影响发给模型的历史，
+   * 聊天记录 / 事件流原样保留；下一次提问前可撤销。
+   */
+  contextExcludedTurns?: number[]
+  /** 上一次「移出上下文」操作的快照，供撤销（P1-3）。 */
+  contextExcludedUndo?: { turns: number[]; at: number }
+  /** 最近一次压缩的结果（P1-2）。 */
+  lastCompact?: { at: number; before: number; after: number; summaryChars: number }
+  /** 回合结束但计划未完成（P1-6）。 */
+  stopped?: { turn: number; openSteps: number; done: number; total: number; focusStep?: string }
+  /** 会话备注（P1-7）：走 user 通道，不提升权限。 */
+  sessionNote?: string
+  /** P1-8：子智能体轮次预算（缺省 8）。 */
+  maxTurns?: number
+  /** P1-8：允许写入的目录（子智能体能力交集）。 */
+  writeScope?: string[]
+  /** P2-9：最近一回合的分段耗时（ms）。 */
+  turnTiming?: { modelMs: number; toolMs: number; totalMs: number; steps: number }
+  /** P2-2：绑定的提示词包 id（已发布版本）。 */
+  promptPackId?: string
 }
 
 export interface SessionCheckpoint {
@@ -112,6 +165,9 @@ export interface SessionSummary {
   parentSessionId?: string
   cwd?: string
   agentPreset?: string
+  /** bot 会话标记（P0）；普通会话没有。 */
+  botId?: string
+  botChatKind?: 'home' | 'chat' | 'thread' | 'automation' | 'worker' | 'room'
   /**
    * 标题投影基线：前端列表 / 会话头读 `projectionStore('title')`，而该存储由
    * `session.list` 的 projections 块播种（见 runtime `refreshList`）。缺了它，
@@ -139,12 +195,14 @@ interface ToolExecResult {
   callEvent: SessionEvent
   toolContent: string
   isError: boolean
+  /** 可选：工具返回的图片（view_image），作为独立 user 消息回灌给视觉模型。 */
+  image?: { data: string; mimeType: string }
 }
 
 /** 助手内容块（与框架 content block 同形；tool-call 的 arguments 是原始 JSON 字符串）。 */
 export type AssistantBlock =
   | { type: 'text'; text: string }
-  | { type: 'reasoning'; text: string }
+  | { type: 'reasoning'; text: string; signature?: string }
   | { type: 'tool-call'; id: string; name: string; arguments: string }
 
 /** LLM 流式 chunk（与框架 BlockAssembler 的输入同形）。 */
@@ -155,6 +213,14 @@ export type LlmChunk =
   | { type: 'tool-call-delta'; index: number; id?: string; name?: string; argumentsDelta: string }
   | { type: 'block-end'; index: number; block: AssistantBlock }
   | { type: 'usage'; usage: Record<string, unknown> }
+  /** P1-11：实际服务的模型（回退链切换时带来源与原因）。 */
+  | {
+      type: 'model'
+      provider: string
+      model: string
+      fallbackFrom?: string
+      reason?: string
+    }
   | { type: 'finish'; reason: { kind: 'stop' | 'max-tokens' | 'error' | 'aborted'; code?: string; message?: string } }
 
 /**
@@ -168,6 +234,11 @@ export interface LlmMessage {
   images?: Array<{ data: string; mimeType: string }>
   tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>
   tool_call_id?: string
+  /**
+   * 产生这条消息的回合号（P1-3 上下文清理用）。内部字段，不发给模型；
+   * 执行器只读 role / content / tool_calls / tool_call_id / images。
+   */
+  turn?: number
 }
 
 export interface SessionLlmRequest {
@@ -177,6 +248,10 @@ export interface SessionLlmRequest {
   signal?: AbortSignal
   tools?: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>
   reasoningEffort?: string
+  /** P1-4：推理预算（token）；0 / 未设置表示不启用扩展思考。 */
+  thinkingBudget?: number
+  /** P1-5：缓存键（Responses 协议的 prompt_cache_key）。 */
+  cacheKey?: string
   /** JSON 输出模式（OpenAI 兼容协议的 response_format=json_object）。 */
   jsonMode?: boolean
 }
@@ -192,6 +267,10 @@ export interface SessionEnhancements {
   skillsPrompt: (text: string, workspacePath?: string) => string
   /** 按本轮输入生成长期记忆片段（返回空串表示没有相关记忆）。 */
   memoryPrompt?: (sessionId: string, text: string, workspaceId?: string) => string
+  /** bot 身份 / 记忆注入（P0）：返回空串表示该会话不是 bot 会话。 */
+  botPrompt?: (sessionId: string) => string
+  /** 回合成功结束后调用（first-run / 记忆写保护用）。 */
+  onTurnEnd?: (sessionId: string) => void
   /** 取会话绑定的 Agent 预设正文。 */
   agentPreset: (sessionId: string) => string | undefined
   /** 工具执行器（agent 工具循环用）。失败以 `isError` 返回，不抛飞。 */
@@ -200,10 +279,16 @@ export interface SessionEnhancements {
       sessionId: string,
       name: string,
       args: Record<string, unknown>,
-    ) => Promise<{ content?: string; output?: unknown; isError?: boolean; error?: { code?: string; message?: string } }>
+    ) => Promise<{
+      content?: string
+      output?: unknown
+      isError?: boolean
+      error?: { code?: string; message?: string }
+      image?: { data: string; mimeType: string }
+    }>
   }
-  /** 工具清单（供 LLM 选择）。`text` 是本轮输入，`workspacePath` 供技能 allowed-tools 收缩。 */
-  toolList: (text: string, workspacePath?: string) => Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>
+  /** 工具清单（供 LLM 选择）。`text` 是本轮输入，`workspacePath` 供技能 allowed-tools 收缩；`sessionId` 让 bot 专属工具只在 bot 会话出现。 */
+  toolList: (text: string, workspacePath?: string, sessionId?: string) => Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>
   /**
    * 每轮 `turn/start` 之后调用（用于清空上一轮的会话级投影，如 `todos`）。
    * 注意：这里发投影帧要与 `turn/start` 事件同流，客户端按 seq 水位收敛。
@@ -240,6 +325,13 @@ export interface SessionEnhancements {
   reflect?: (sessionId: string, transcript: string) => Promise<string | undefined>
   /** 回合结束后抽取候选长期记忆（启发式，不调用 LLM）。 */
   memoryExtract?: (sessionId: string, messages: Array<{ role: string; content: string }>) => void
+  /**
+   * P1-6：回合结束但计划未完成时返回未完成项统计；没有计划 / 全部完成时
+   * 返回 undefined。返回 `openSteps > 0` 时会话进入 `stopped` 终态。
+   */
+  planStopped?: (sessionId: string) => { openSteps: number; done: number; total: number; focusStep?: string } | undefined
+  /** P1-6：继续执行时取下一个未完成步骤的 prompt；没有则 undefined。 */
+  planNextStep?: (sessionId: string) => string | undefined
 }
 
 // ------------------------------------------------------------------ 消息构造
@@ -257,7 +349,7 @@ function createUserMessage(content: AssistantBlock[], source: Record<string, unk
 
 function createAssistantMessage(
   content: AssistantBlock[],
-  source: { provider: string; model: string },
+  source: { provider: string; model: string; fallbackFrom?: string; reason?: string },
 ): Record<string, unknown> {
   return { id: newMessageId(), role: 'assistant', content, source: { kind: 'model', ...source } }
 }
@@ -298,6 +390,16 @@ export class SessionService {
    * 这里记一笔，回合自身收尾时就不会再发第二条。
    */
   private readonly closedTurns = new Map<string, number>()
+  /** 单会话消息队列（P1-5）。 */
+  private readonly queue: SessionQueue
+  /** 当前正在执行的队列项（sessionId -> itemId）。 */
+  private readonly activeQueueItem = new Map<string, string>()
+  /** P2-7：任务中心（可选；由 index.ts 注入）。 */
+  private taskCenter: TaskCenter | undefined
+
+  setTaskCenter(center: TaskCenter): void {
+    this.taskCenter = center
+  }
 
   constructor(
     private readonly executor: LlmExecutor | undefined,
@@ -312,6 +414,7 @@ export class SessionService {
     private readonly titleGenerator?: SessionTitleGenerator,
   ) {
     this.load()
+    this.queue = new SessionQueue(path.join(ensureDataDir(), 'session_queue.json'))
   }
 
   private shardFile(sessionId: string): string {
@@ -428,6 +531,11 @@ export class SessionService {
       blank: record.blank,
       ...(record.agentPreset === undefined ? {} : { agentPreset: record.agentPreset }),
       ...(record.cwd.length === 0 ? {} : { cwd: record.cwd }),
+      ...(record.botId === undefined ? {} : { botId: record.botId }),
+      ...(record.botChatKind === undefined ? {} : { botChatKind: record.botChatKind }),
+      // P1-2：会话树。列表行据此把分支挂到父会话下。
+      ...(record.parentSessionId === undefined ? {} : { parentSessionId: record.parentSessionId }),
+      ...(record.forkPointSeq === undefined ? {} : { forkPointSeq: record.forkPointSeq }),
       // 标题走投影（与框架的 `session/title` 事件一致）：列表行与会话头都读
       // `projectionStore('title')`，重启后靠这个基线恢复。
       ...(record.title.length === 0
@@ -507,7 +615,16 @@ export class SessionService {
     return { items, hasMore: false }
   }
 
-  create(payload: { workspaceId?: string; cwd?: string; sessionId?: string; agentPreset?: string }): { sessionId: string; agentPreset?: string } {
+  create(payload: {
+    workspaceId?: string
+    cwd?: string
+    sessionId?: string
+    agentPreset?: string
+    title?: string
+    botId?: string
+    botChatKind?: SessionRecord['botChatKind']
+    botItemId?: string
+  }): { sessionId: string; agentPreset?: string } {
     const sessionId = payload.sessionId && payload.sessionId.length > 0 ? payload.sessionId : newId()
     if (this.records.some((r) => r.sessionId === sessionId)) {
       throw new RpcFailure('session-conflict', `session "${sessionId}" already exists`, { sessionId, requestedCwd: '', existingCwd: '' })
@@ -516,13 +633,16 @@ export class SessionService {
     const workspaceId = payload.workspaceId ?? 'default'
     const record: SessionRecord = {
       sessionId,
-      title: '',
-      titleAuto: true,
+      title: typeof payload.title === 'string' ? payload.title.trim().slice(0, 200) : '',
+      titleAuto: typeof payload.title === 'string' && payload.title.trim().length > 0 ? false : true,
       workspaceId,
       // 框架里会话的 cwd = 工作区目录；composer 的「已绑定」判定读它，
       // 缺了会一直停在未绑定态（模型选择器锁死）。
       cwd: payload.cwd ?? this.workspacePath?.(workspaceId) ?? '',
       agentPreset: payload.agentPreset,
+      ...(payload.botId === undefined ? {} : { botId: payload.botId }),
+      ...(payload.botChatKind === undefined ? {} : { botChatKind: payload.botChatKind }),
+      ...(payload.botItemId === undefined ? {} : { botItemId: payload.botItemId }),
       messages: [],
       events: [],
       seq: 0,
@@ -545,6 +665,8 @@ export class SessionService {
       blank: true,
       ...(record.cwd.length === 0 ? {} : { cwd: record.cwd }),
       ...(payload.agentPreset === undefined ? {} : { agentPreset: payload.agentPreset }),
+      ...(payload.botId === undefined ? {} : { botId: payload.botId }),
+      ...(payload.botChatKind === undefined ? {} : { botChatKind: payload.botChatKind }),
     })
     return { sessionId, ...(payload.agentPreset === undefined ? {} : { agentPreset: payload.agentPreset }) }
   }
@@ -636,9 +758,57 @@ export class SessionService {
     this.dirty.add(sessionId)
   }
 
+  /** P1-8：会话的工具白名单（父能力交集用）。 */
+  toolAllowlistOf(sessionId: string): string[] | undefined {
+    return this.records.find((item) => item.sessionId === sessionId)?.toolAllowlist
+  }
+
+  /** P1-8：会话的写范围（子智能体能力交集）。 */
+  writeScopeOf(sessionId: string): string[] | undefined {
+    return this.records.find((item) => item.sessionId === sessionId)?.writeScope
+  }
+
+  /** P1-8：给子会话写入能力交集结果（工具面 / 轮次预算 / 写范围）。 */
+  setSubagentCaps(
+    sessionId: string,
+    caps: { tools?: string[]; maxTurns?: number; writeScope?: string[] },
+  ): void {
+    const record = this.records.find((item) => item.sessionId === sessionId)
+    if (record === undefined) return
+    if (caps.tools !== undefined) record.toolAllowlist = [...new Set(caps.tools)]
+    if (caps.maxTurns !== undefined) record.maxTurns = caps.maxTurns
+    if (caps.writeScope !== undefined) record.writeScope = [...caps.writeScope]
+    this.dirty.add(sessionId)
+    this.persist()
+  }
+
+  /** 会话属于哪个 bot（P0 bot 内核）；普通会话返回 undefined。 */
+  botIdOf(sessionId: string): string | undefined {
+    return this.records.find((item) => item.sessionId === sessionId)?.botId
+  }
+
+  /** 是否还存在（bot.homeChat 复用时校验）。 */
+  hasSession(sessionId: string): boolean {
+    return this.records.some((item) => item.sessionId === sessionId)
+  }
+
+  /** 修改 bot 会话种类（bot.newChat 把旧 home 转普通 chat）。 */
+  setBotKind(sessionId: string, kind: NonNullable<SessionRecord['botChatKind']>): void {
+    const record = this.records.find((item) => item.sessionId === sessionId)
+    if (record === undefined) return
+    record.botChatKind = kind
+    this.dirty.add(sessionId)
+    this.persist()
+  }
+
   /** 最近一个回合的输出 token（子智能体配额用）。 */
   tokenUsageOf(sessionId: string): number {
     return this.records.find((item) => item.sessionId === sessionId)?.turnTokens ?? 0
+  }
+
+  /** P2-9：最近一回合的分段耗时（模型 / 工具 / 总计）。 */
+  turnTimingOf(sessionId: string): SessionRecord['turnTiming'] | undefined {
+    return this.records.find((item) => item.sessionId === sessionId)?.turnTiming
   }
 
   /** 改会话工作目录（子智能体 worktree 隔离用）。 */
@@ -694,7 +864,7 @@ export class SessionService {
   }
 
   /** 读会话状态；旧记录没有 state 时按 running 推导。 */
-  stateOf(sessionId: string): 'idle' | 'running' | 'waiting-approval' | 'error' {
+  stateOf(sessionId: string): 'idle' | 'running' | 'waiting-approval' | 'stopped' | 'error' {
     const record = this.records.find((item) => item.sessionId === sessionId)
     if (record === undefined) return 'idle'
     if (record.state !== undefined) return record.state
@@ -705,9 +875,24 @@ export class SessionService {
    * 恢复上次回合：取 `llmMessages` 里最后一条用户消息重发。
    * 用于崩溃 / 取消后想接着跑，而不是让用户重新描述任务。
    */
-  resume(sessionId: string): { accepted: true } {
+  resume(sessionId: string, mode: 'continue' | 'retry' = 'continue'): { accepted: true; continued?: boolean } {
     const record = this.record(sessionId)
     if (record.running) throw new RpcFailure('session-busy', 'session is running', { sessionId })
+    // P1-6：stopped 状态只续未完成步骤，已完成步骤不重跑。
+    if (record.stopped !== undefined && mode === 'continue') {
+      const next = this.enhancements?.planNextStep?.(sessionId)
+      if (next !== undefined) {
+        record.stopped = undefined
+        record.state = 'idle'
+        void this.prompt(sessionId, {
+          mode: 'queue',
+          content: [{ type: 'text', text: next }],
+        }).catch((error: unknown) => {
+          console.error(`[wexora-server] session "${sessionId}" 继续执行失败：`, error)
+        })
+        return { accepted: true, continued: true }
+      }
+    }
     const lastUser = [...(record.llmMessages ?? [])].reverse().find((message) => message.role === 'user')
     if (lastUser === undefined) {
       throw new RpcFailure('session-no-history', 'session has no user message to resume', { sessionId })
@@ -721,9 +906,347 @@ export class SessionService {
     return { accepted: true }
   }
 
-  /** 创建一个回合检查点（保留最近 10 个）。 */
-  checkpoint(sessionId: string): { id: string; createdAt: number } {
+  // ------------------------------------------------------------------ 上下文预算（P1-1 / P1-2 / P1-3）
+
+  /** P1-7：设置会话备注（走 user 通道，不提升权限）。 */
+  setNote(sessionId: string, note: string): { note: string } {
     const record = this.record(sessionId)
+    record.sessionNote = note.slice(0, 4_000)
+    this.append(record, 'session/note', { note: record.sessionNote })
+    this.dirty.add(sessionId)
+    this.persist()
+    return { note: record.sessionNote }
+  }
+
+  /** P1-10：设置回合级预算。传 0 / undefined 表示不限。 */
+  setBudget(
+    sessionId: string,
+    budgetTokens?: number,
+    budgetCost?: number,
+  ): { budgetTokens?: number; budgetCost?: number } {
+    const record = this.record(sessionId)
+    if (budgetTokens === undefined || budgetTokens <= 0) delete record.budgetTokens
+    else record.budgetTokens = Math.floor(budgetTokens)
+    if (budgetCost === undefined || budgetCost <= 0) delete record.budgetCost
+    else record.budgetCost = budgetCost
+    this.append(record, 'session/budget', {
+      budgetTokens: record.budgetTokens ?? null,
+      budgetCost: record.budgetCost ?? null,
+    })
+    this.dirty.add(sessionId)
+    this.persist()
+    return {
+      ...(record.budgetTokens === undefined ? {} : { budgetTokens: record.budgetTokens }),
+      ...(record.budgetCost === undefined ? {} : { budgetCost: record.budgetCost }),
+    }
+  }
+
+  /** P1-10：读回合级预算。 */
+  budget(sessionId: string): { budgetTokens?: number; budgetCost?: number } {
+    const record = this.record(sessionId)
+    return {
+      ...(record.budgetTokens === undefined ? {} : { budgetTokens: record.budgetTokens }),
+      ...(record.budgetCost === undefined ? {} : { budgetCost: record.budgetCost }),
+    }
+  }
+
+  /** P1-7：项目提示词通道的提供方（由 index.ts 接到 settings）。 */
+  private projectChannelProvider: (() => ProjectChannel | undefined) | undefined
+
+  setProjectChannelProvider(provider: () => ProjectChannel | undefined): void {
+    this.projectChannelProvider = provider
+  }
+
+  /**
+   * P1-3：是否把上一轮推理内容回灌模型（由 index.ts 接到 settings）。
+   *
+   * 默认关闭：推理内容是模型内部产物，回灌会多花 token。开启后 Anthropic
+   * 会带签名回传 thinking 块（签名缺失时上游直接 400，所以只在有签名时回传）。
+   */
+  private reasoningContextProvider: (() => boolean) | undefined
+
+  setReasoningContextProvider(provider: () => boolean): void {
+    this.reasoningContextProvider = provider
+  }
+
+  private keepReasoning(): boolean {
+    try {
+      return this.reasoningContextProvider?.() === true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * P1-4：推理预算（token）。0 / undefined = 不启用扩展思考。
+   * 由 index.ts 接到 settings（`agent-context.thinkingBudget`）。
+   */
+  private thinkingBudgetProvider: (() => number | undefined) | undefined
+
+  setThinkingBudgetProvider(provider: () => number | undefined): void {
+    this.thinkingBudgetProvider = provider
+  }
+
+  private thinkingBudget(): number | undefined {
+    try {
+      const value = this.thinkingBudgetProvider?.()
+      return typeof value === 'number' && value > 0 ? value : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /** P2-2：提示词包提供方（id → 已发布版本的 layers）。 */
+  private promptPackProvider:
+    | ((id: string) => { system?: string; project?: string; session?: string } | undefined)
+    | undefined
+
+  setPromptPackProvider(
+    provider: (id: string) => { system?: string; project?: string; session?: string } | undefined,
+  ): void {
+    this.promptPackProvider = provider
+  }
+
+  /** P2-2：绑定 / 解绑提示词包。 */
+  bindPromptPack(sessionId: string, packId: string | undefined): { promptPackId?: string } {
+    const record = this.record(sessionId)
+    record.promptPackId = packId
+    this.append(record, 'session/prompt-pack', { packId: packId ?? null })
+    this.dirty.add(sessionId)
+    this.persist()
+    return packId === undefined ? {} : { promptPackId: packId }
+  }
+
+  /** P1-7：读工作区的项目提示词文件（WEXORA.md / AGENTS.md）。 */
+  private readProjectPrompt(cwd: string): PromptFile | undefined {
+    for (const name of ['WEXORA.md', 'AGENTS.md']) {
+      try {
+        const file = path.join(cwd, name)
+        if (!fs.existsSync(file)) continue
+        const parsed = parsePromptFile(fs.readFileSync(file, 'utf8'))
+        if (parsed.guidance !== undefined || parsed.hook !== undefined) return parsed
+      } catch {
+        /* 读不到就跳过 */
+      }
+    }
+    return undefined
+  }
+
+  /** P1-7：项目通道。默认 user（不可信），只有显式信任才 developer。 */
+  private projectChannel(): ProjectChannel {
+    try {
+      return this.projectChannelProvider?.() === 'developer' ? 'developer' : 'user'
+    } catch {
+      return 'user'
+    }
+  }
+
+  /**
+   * 当前上下文用量。优先返回最近一次请求算出的值；没有缓存时按现有
+   * `llmMessages` 现算（工具面按空算，会略低于真实值）。
+   */
+  contextUsage(sessionId: string): ContextUsage | undefined {
+    const record = this.record(sessionId)
+    if (record.contextUsage !== undefined) return record.contextUsage
+    const selection = this.currentSelection(sessionId)
+    const model = selection?.model ?? ''
+    const window = modelContextWindow(model, BUILTIN_PROVIDERS)
+    return buildContextUsage({
+      system: '',
+      history: record.llmMessages ?? [],
+      userText: '',
+      tools: [],
+      model,
+      window,
+    })
+  }
+
+  /**
+   * 立即压缩（P1-2）：把当前 `llmMessages` 交给 LLM 生成摘要，清空历史，
+   * 下一轮只带摘要 + 本轮输入。压缩前自动打检查点，可回滚。
+   */
+  async compact(sessionId: string): Promise<{ summary: string; before: number; after: number }> {
+    const record = this.record(sessionId)
+    if (record.running) throw new RpcFailure('session-busy', 'session is running', { sessionId })
+    const messages = record.llmMessages ?? []
+    if (messages.length === 0) {
+      return { summary: record.historySummary ?? '', before: 0, after: 0 }
+    }
+    this.checkpoint(sessionId)
+    const before = messages.length
+    let summary = ''
+    if (this.enhancements?.summarize !== undefined) {
+      try {
+        summary = (await this.enhancements.summarize(sessionId, messages)).trim()
+      } catch (error) {
+        console.warn('[wexora-server] 手动压缩失败：', error)
+      }
+    }
+    record.historySummary = summary.slice(0, 2_000)
+    record.llmMessages = []
+    record.lastCompact = {
+      at: Date.now(),
+      before,
+      after: 0,
+      summaryChars: record.historySummary.length,
+    }
+    this.append(record, 'session/compact', {
+      before,
+      after: 0,
+      summaryChars: record.historySummary.length,
+      manual: true,
+    })
+    this.dirty.add(sessionId)
+    this.persist()
+    return { summary: record.historySummary, before, after: 0 }
+  }
+
+  /**
+   * 把若干轮移出上下文（P1-3）。只影响发给模型的历史，聊天记录 / 事件流
+   * 原样保留；下一次提问前可 `contextUndo` 撤销。
+   */
+  contextExclude(sessionId: string, turns: readonly number[]): { excluded: number[] } {
+    const record = this.record(sessionId)
+    const valid = [...new Set(turns.filter((turn) => Number.isInteger(turn) && turn > 0))]
+    record.contextExcludedUndo = {
+      turns: [...(record.contextExcludedTurns ?? [])],
+      at: Date.now(),
+    }
+    record.contextExcludedTurns = valid
+    this.append(record, 'session/context-excluded', { turns: valid })
+    this.dirty.add(sessionId)
+    this.persist()
+    return { excluded: valid }
+  }
+
+  /** 把若干轮放回上下文（P1-3）。 */
+  contextInclude(sessionId: string, turns: readonly number[]): { excluded: number[] } {
+    const record = this.record(sessionId)
+    const remove = new Set(turns.filter((turn) => Number.isInteger(turn)))
+    const next = (record.contextExcludedTurns ?? []).filter((turn) => !remove.has(turn))
+    record.contextExcludedUndo = {
+      turns: [...(record.contextExcludedTurns ?? [])],
+      at: Date.now(),
+    }
+    record.contextExcludedTurns = next
+    this.append(record, 'session/context-included', { turns: [...remove] })
+    this.dirty.add(sessionId)
+    this.persist()
+    return { excluded: next }
+  }
+
+  /** 清空「移出上下文」列表（P1-3）。 */
+  contextClear(sessionId: string): { excluded: number[] } {
+    const record = this.record(sessionId)
+    record.contextExcludedUndo = {
+      turns: [...(record.contextExcludedTurns ?? [])],
+      at: Date.now(),
+    }
+    record.contextExcludedTurns = []
+    this.append(record, 'session/context-cleared', {})
+    this.dirty.add(sessionId)
+    this.persist()
+    return { excluded: [] }
+  }
+
+  /**
+   * 撤销上一次「移出上下文」操作（P1-3）。超过 10 分钟不接受，避免用户
+   * 以为还能撤回、实际已经按新上下文跑过很多轮。
+   */
+  contextUndo(sessionId: string): { excluded: number[]; restored: boolean } {
+    const record = this.record(sessionId)
+    const undo = record.contextExcludedUndo
+    if (undo === undefined || Date.now() - undo.at > 10 * 60_000) {
+      return { excluded: record.contextExcludedTurns ?? [], restored: false }
+    }
+    record.contextExcludedTurns = [...undo.turns]
+    record.contextExcludedUndo = undefined
+    this.append(record, 'session/context-undo', { turns: undo.turns })
+    this.dirty.add(sessionId)
+    this.persist()
+    return { excluded: record.contextExcludedTurns, restored: true }
+  }
+
+  // ------------------------------------------------------------------ 消息排队（P1-5）
+
+  /**
+   * 入队。运行中的会话调用 `prompt()` 会走到这里；空闲会话直接跑，不排队。
+   */
+  enqueue(sessionId: string, payload: {
+    content: string
+    requestId?: string
+    attachments?: QueueItem['attachments']
+    model?: QueueItem['model']
+  }): { queued: true; position: number; itemId: string } {
+    this.record(sessionId)
+    const { item, position } = this.queue.enqueue({
+      sessionId,
+      requestId: payload.requestId ?? newId(),
+      content: payload.content,
+      attachments: payload.attachments,
+      model: payload.model,
+    })
+    this.append(this.record(sessionId), 'session/queue-enqueued', { itemId: item.id, position })
+    this.persist()
+    return { queued: true, position, itemId: item.id }
+  }
+
+  queueView(sessionId: string): { items: QueueItem[]; paused: boolean; reason?: string } {
+    this.record(sessionId)
+    return this.queue.list(sessionId)
+  }
+
+  queueUpdate(
+    sessionId: string,
+    id: string,
+    patch: { content?: string; attachments?: QueueItem['attachments']; model?: QueueItem['model'] },
+  ): QueueItem {
+    const item = this.queue.update(sessionId, id, patch)
+    if (item === undefined) {
+      throw new RpcFailure('queue-item-not-found', `queue item "${id}" not found or already started`, { sessionId, id })
+    }
+    this.persist()
+    return item
+  }
+
+  queueRemove(sessionId: string, id: string): { removed: boolean } {
+    const removed = this.queue.remove(sessionId, id)
+    this.persist()
+    return { removed }
+  }
+
+  queueReorder(sessionId: string, ids: readonly string[]): { items: QueueItem[] } {
+    return { items: this.queue.reorder(sessionId, ids).items }
+  }
+
+  queueResume(sessionId: string): { items: QueueItem[]; paused: boolean } {
+    const view = this.queue.resume(sessionId)
+    this.dispatchQueue(sessionId)
+    return { items: view.items, paused: view.paused }
+  }
+
+  /** 领取队首并启动；回合收尾时由 `finally` 完成 / 失败并继续派发。 */
+  private dispatchQueue(sessionId: string): void {
+    if (this.running.has(sessionId)) return
+    if (this.queue.isPaused(sessionId)) return
+    const next = this.queue.claim(sessionId)
+    if (next === undefined) return
+    this.activeQueueItem.set(sessionId, next.id)
+    void this.prompt(sessionId, {
+      mode: 'queue',
+      content: [{ type: 'text', text: next.content }],
+      ...(next.model === undefined
+        ? {}
+        : { provider: next.model.provider, model: next.model.model, reasoningEffort: next.model.reasoningEffort }),
+    }).catch((error: unknown) => {
+      this.activeQueueItem.delete(sessionId)
+      this.queue.fail(sessionId, next.id, error instanceof Error ? error.message : String(error))
+      this.queue.pause(sessionId, 'turn-failed')
+    })
+  }
+
+  /** 创建一个回合检查点（保留最近 10 个）。 */
+  checkpoint(sessionId: string): { id: string; createdAt: number } {    const record = this.record(sessionId)
     const checkpoint: SessionCheckpoint = {
       id: `cp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
       createdAt: Date.now(),
@@ -765,6 +1288,8 @@ export class SessionService {
     const controller = this.running.get(sessionId)
     if (controller !== undefined) controller.abort()
     this.running.delete(sessionId)
+    // P1-5：停止当前回合时暂停队列，保留未启动项，等用户「继续执行」。
+    this.queue.pause(sessionId, 'cancelled')
     // 撤销挂起的问答 / 审批：否则回合虽然被 abort，工具循环仍可能挂在
     // `waitForApproval` / `questionService.ask` 上直到超时。
     try {
@@ -925,6 +1450,15 @@ export class SessionService {
     const sessionId2 = newId()
     const now = Date.now()
     const events = source.events.filter((event) => event.seq <= seq)
+    // P1-2：分支只继承分叉点之前的 LLM 上下文。原来整段克隆会让分支
+    // 「记得」分叉之后发生的事，对比两个方案时结论会被污染。
+    const forkTurn = events.reduce((max, event) => {
+      const turn = (event.data as { turn?: unknown } | undefined)?.turn
+      return typeof turn === 'number' && turn > max ? turn : max
+    }, 0)
+    const inherited = (source.llmMessages ?? []).filter(
+      (message) => message.turn === undefined || message.turn <= forkTurn,
+    )
     const forked: SessionRecord = {
       ...structuredClone(source),
       sessionId: sessionId2,
@@ -937,6 +1471,11 @@ export class SessionService {
       title: source.title.length > 0 ? `${source.title} (分支)` : '',
       titleAuto: false,
       share: undefined,
+      llmMessages: structuredClone(inherited),
+      // P1-2：会话树。
+      parentSessionId: sessionId,
+      forkPointSeq: seq,
+      checkpoints: [],
     }
     this.records.push(forked)
     this.dirty.add(sessionId2)
@@ -950,6 +1489,56 @@ export class SessionService {
       ...(forked.cwd.length === 0 ? {} : { cwd: forked.cwd }),
     })
     return { sessionId: sessionId2 }
+  }
+
+  // ------------------------------------------------------------------ P1-2：会话树
+
+  /** 直接子会话（`forkAt` 产生的分支）。 */
+  children(sessionId: string): Array<{
+    sessionId: string
+    title: string
+    forkPointSeq: number
+    createdAt: number
+    updatedAt: number
+  }> {
+    return this.records
+      .filter((record) => record.parentSessionId === sessionId)
+      .map((record) => ({
+        sessionId: record.sessionId,
+        title: record.title,
+        forkPointSeq: record.forkPointSeq ?? 0,
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+      }))
+      .sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  /**
+   * 会话树：从根到所有后代。`sessionId` 缺省时返回全部根会话的树。
+   *
+   * 深度上限 8：分支套分支是真实需求，但没有上限会让一次误操作生成
+   * 指数级的树。
+   */
+  tree(sessionId?: string): Array<{
+    sessionId: string
+    title: string
+    forkPointSeq?: number
+    children: unknown[]
+  }> {
+    const build = (id: string, depth: number): { sessionId: string; title: string; forkPointSeq?: number; children: unknown[] } => {
+      const record = this.records.find((item) => item.sessionId === id)
+      return {
+        sessionId: id,
+        title: record?.title ?? '',
+        ...(record?.forkPointSeq === undefined ? {} : { forkPointSeq: record.forkPointSeq }),
+        children: depth >= 8 ? [] : this.children(id).map((child) => build(child.sessionId, depth + 1)),
+      }
+    }
+    if (sessionId !== undefined && sessionId.length > 0) return [build(sessionId, 0)]
+    return this.records
+      .filter((record) => record.parentSessionId === undefined)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map((record) => build(record.sessionId, 0))
   }
 
   /** 会话 trace（P9-03）：按 seq 返回事件时间线。 */
@@ -967,6 +1556,111 @@ export class SessionService {
       events: events.map((event) => ({ seq: event.seq, time: event.time, type: event.type, data: event.data })),
       truncated: record.events.length > events.length,
     }
+  }
+
+  /**
+   * P2-5：调用链火焰图数据。把扁平事件流折叠成 turn → step → tool 的树，
+   * 每层带耗时；未闭合的区间**不填 0**（`durationMs` 缺省），避免把
+   * 「没记录」伪装成「 instantaneous」。
+   */
+  traceTree(sessionId: string, limit = 2_000): {
+    sessionId: string
+    turns: Array<{
+      turn: number
+      startedAt: number
+      durationMs?: number
+      steps: Array<{
+        step: number
+        startedAt: number
+        durationMs?: number
+        text: string
+        tools: Array<{ callId: string; name: string; startedAt: number; durationMs?: number; isError: boolean }>
+      }>
+    }>
+    truncated: boolean
+  } {
+    const record = this.record(sessionId)
+    const events = record.events.slice(-Math.max(1, Math.min(5_000, limit)))
+    type ToolNode = { callId: string; name: string; startedAt: number; durationMs?: number; isError: boolean }
+    type StepNode = { step: number; startedAt: number; durationMs?: number; text: string; tools: ToolNode[] }
+    type TurnNode = { turn: number; startedAt: number; durationMs?: number; steps: StepNode[] }
+    const turns: TurnNode[] = []
+    const turnMap = new Map<number, TurnNode>()
+    const stepMap = new Map<string, StepNode>()
+    const toolBySeq = new Map<number, ToolNode>()
+    for (const event of events) {
+      const data = (event.data ?? {}) as Record<string, unknown>
+      switch (event.type) {
+        case 'turn/start': {
+          const turn: TurnNode = { turn: Number(data.turn ?? 0), startedAt: event.time, steps: [] }
+          turns.push(turn)
+          turnMap.set(turn.turn, turn)
+          break
+        }
+        case 'step/start': {
+          const turn = turnMap.get(Number(data.turn ?? 0))
+          if (turn === undefined) break
+          const step: StepNode = { step: Number(data.step ?? 0), startedAt: event.time, text: '', tools: [] }
+          turn.steps.push(step)
+          stepMap.set(`${String(data.turn)}:${String(data.step)}`, step)
+          break
+        }
+        case 'tool/call': {
+          const step = stepMap.get(`${String(data.turn)}:${String(data.step)}`)
+          if (step === undefined) break
+          const tool: ToolNode = {
+            callId: String(data.callId ?? ''),
+            name: String(data.name ?? ''),
+            startedAt: event.time,
+            isError: false,
+          }
+          step.tools.push(tool)
+          toolBySeq.set(event.seq, tool)
+          break
+        }
+        case 'tool/result': {
+          const source = event.sourceEventSeqs?.[0]
+          const tool = source === undefined ? undefined : toolBySeq.get(source)
+          if (tool === undefined) break
+          tool.durationMs = Math.max(0, event.time - tool.startedAt)
+          tool.isError = data.error !== undefined
+          break
+        }
+        case 'assistant/message': {
+          const message = data.message as { content?: unknown } | undefined
+          const content = message?.content
+          const text = Array.isArray(content)
+            ? content
+                .map((block) =>
+                  block !== null && typeof block === 'object' && 'text' in block
+                    ? String((block as { text?: unknown }).text ?? '')
+                    : '',
+                )
+                .join('')
+            : typeof content === 'string'
+              ? content
+              : ''
+          const step =
+            stepMap.get(`${String(data.turn)}:${String(data.step)}`) ??
+            [...stepMap.values()].at(-1)
+          if (step !== undefined && text.length > 0) step.text += text
+          break
+        }
+        case 'step/end': {
+          const step = stepMap.get(`${String(data.turn)}:${String(data.step)}`)
+          if (step !== undefined) step.durationMs = Math.max(0, event.time - step.startedAt)
+          break
+        }
+        case 'turn/end': {
+          const turn = turnMap.get(Number(data.turn ?? record.turn ?? 0))
+          if (turn !== undefined) turn.durationMs = Math.max(0, event.time - turn.startedAt)
+          break
+        }
+        default:
+          break
+      }
+    }
+    return { sessionId, turns, truncated: record.events.length > events.length }
   }
 
   /** 编辑最后一条用户消息并重发（P8-05）。 */
@@ -1070,6 +1764,26 @@ export class SessionService {
     return event
   }
 
+  /** 最近一条 assistant 消息的纯文本（automation run / 子智能体 report 用）。 */
+  finalText(sessionId: string): string | undefined {
+    const record = this.records.find((item) => item.sessionId === sessionId)
+    if (record === undefined) return undefined
+    for (let index = record.events.length - 1; index >= 0; index -= 1) {
+      const event = record.events[index]
+      if (event.type !== 'assistant/message') continue
+      const message = (event.data as { message?: { content?: unknown } } | undefined)?.message
+      const content = message?.content
+      if (!Array.isArray(content)) continue
+      const text = content
+        .filter((block): block is { type: string; text: string } =>
+          typeof block === 'object' && block !== null && (block as { type?: unknown }).type === 'text' && typeof (block as { text?: unknown }).text === 'string')
+        .map((block) => block.text)
+        .join('')
+      if (text.length > 0) return text
+    }
+    return undefined
+  }
+
   /** 当前会话的模型选择（session.models 用）。 */
   currentSelection(sessionId: string): { provider: string; model: string; reasoningEffort?: string } | undefined {
     const record = this.records.find((r) => r.sessionId === sessionId)
@@ -1109,9 +1823,11 @@ export class SessionService {
       provider?: string
       model?: string
       reasoningEffort?: string
+      /** 客户端消息 id（P1-5 队列去重 / 回执对齐）。 */
+      requestId?: string
       signal?: AbortSignal
     },
-  ): Promise<{ accepted: true }> {
+  ): Promise<{ accepted: true; queued?: boolean; position?: number; itemId?: string }> {
     const record = this.record(sessionId)
     const parts = Array.isArray(payload.content) ? payload.content : []
     const content = parts
@@ -1147,6 +1863,25 @@ export class SessionService {
     }
     const mode = payload.mode === 'steer' ? 'steer' : 'queue'
 
+    // P1-5：运行中的会话走「下一轮排队」，不阻塞当前回合。排队消息在进入
+    // 自己的回合前不会进入当前模型上下文。
+    if (record.running && mode === 'queue') {
+      const queued = this.enqueue(sessionId, {
+        content: textContent,
+        requestId: payload.requestId,
+        ...(payload.provider === undefined || payload.model === undefined
+          ? {}
+          : {
+              model: {
+                provider: payload.provider,
+                model: payload.model,
+                ...(payload.reasoningEffort === undefined ? {} : { reasoningEffort: payload.reasoningEffort }),
+              },
+            }),
+      })
+      return { accepted: true, ...queued }
+    }
+
     const run = async (): Promise<{ accepted: true }> => {
       // 新回合开始：清掉上一回合的「已被 cancel 收束」标记。
       this.closedTurns.delete(sessionId)
@@ -1165,6 +1900,7 @@ export class SessionService {
       eventBus.publishHost('host/session-status', { type: 'host/session-status', sessionId, running: true })
 
       const turn = (record.turn ?? 0) + 1
+      let turnFailure: { kind: 'error'; code?: string; message?: string } | { kind: 'aborted' } | undefined
       try {
         if (record.title.length === 0) {
           record.title = content.slice(0, 40)
@@ -1176,6 +1912,15 @@ export class SessionService {
         // 回合检查点：保存用户输入前的消息 / 上下文，供回滚用。
         this.checkpoint(sessionId)
         this.emit(record, 'turn/start', { turn, promptVersion: SYSTEM_PROMPT_VERSION })
+        // P2-7：任务中心登记回合。
+        this.taskCenter?.upsert({
+          id: `turn:${sessionId}:${turn}`,
+          kind: 'turn',
+          refId: sessionId,
+          sessionId,
+          title: content.slice(0, 60) || `回合 ${turn}`,
+          status: 'running',
+        })
         // 新一轮开始：清掉上一轮的会话级投影（todos 等）。放在 turn/start 之后，
         // 让客户端先收到 turn/start 再收到清空帧。
         try {
@@ -1188,7 +1933,7 @@ export class SessionService {
         if (selection === undefined) {
           throw new Error('尚未选择模型：请先在设置里登记并选择一个供应商')
         }
-        const allTools = this.enhancements?.toolList(content, record.cwd) ?? []
+        const allTools = this.enhancements?.toolList(content, record.cwd, sessionId) ?? []
         // 子智能体工具面裁剪：只保留 allowlist 内的工具。
         const tools =
           record.toolAllowlist === undefined
@@ -1201,25 +1946,59 @@ export class SessionService {
             tools: tools.map((tool) => tool.name),
             primary: selection,
           }) ?? selection
-        const systemParts: string[] = []
-        const preset = this.enhancements?.agentPreset(sessionId)
-        if (preset !== undefined && preset.length > 0) systemParts.push(preset)
-        const skillPrompt = this.enhancements?.skillsPrompt(content, record.cwd) ?? ''
-        if (skillPrompt.length > 0) systemParts.push(skillPrompt)
+        const preset = this.enhancements?.agentPreset(sessionId) ?? ''
+        let skillPrompt = this.enhancements?.skillsPrompt(content, record.cwd) ?? ''
         // 长期记忆：与技能同级的系统提示片段（A4 的 memory 服务经此注入）。
         const memoryPrompt = this.enhancements?.memoryPrompt?.(sessionId, content, record.workspaceId) ?? ''
-        if (memoryPrompt.length > 0) systemParts.push(memoryPrompt)
+        // bot 身份 / 记忆 / 规则（P0）：插在记忆之后、动态环境之前。
+        const botPrompt = this.enhancements?.botPrompt?.(sessionId) ?? ''
         // 动态环境：工作目录 / 当前时间 / 工具清单。让模型知道自己在哪、能用
         // 哪些工具，避免发明不存在的工具名（`pws` / `tool.run` 之类）。
         const envPrompt = environmentPrompt(record.cwd, tools)
-        if (envPrompt.length > 0) systemParts.push(envPrompt)
-        const system = systemParts.join('\n\n')
+        // P1-9：首问收缩技能 / 工具清单，降低首字延迟。
+        if (turn === 1 && skillPrompt.length > 0) {
+          skillPrompt = shrinkForFirstTurn({
+            skills: skillPrompt,
+            toolNames: tools.map((tool) => tool.name),
+            limit: 3,
+          }).skills
+        }
+        // P1-7：提示词分层。项目文件默认走 user 通道；只有管理员显式信任
+        // （projectChannel = developer）才进 system。contract / identity 不参与合并。
+        // P2-2：绑定了提示词包的会话，用包的 system / project / session 层；
+        // 绑定包视为已发布、可信，project 层走 developer。
+        const pack = record.promptPackId === undefined ? undefined : this.promptPackProvider?.(record.promptPackId)
+        const built = buildPrompt({
+          preset: pack?.system ?? preset,
+          skills: skillPrompt,
+          memory: memoryPrompt,
+          bot: botPrompt,
+          env: envPrompt,
+          project: pack?.project !== undefined ? parsePromptFile(pack.project) : this.readProjectPrompt(record.cwd),
+          projectChannel: pack?.project !== undefined ? 'developer' : this.projectChannel(),
+          sessionNote: pack?.session ?? record.sessionNote,
+        })
+        const system = built.system
+        // user 通道的内容作为本轮用户消息的前缀注入（不提升权限）。
+        const llmUserText = built.user.length > 0 ? `${built.user}\n\n${textContent}` : textContent
         const userMessage = createUserMessage([textBlock(content)], { kind: 'user' })
         record.messages.push({ role: 'user', content: textContent, time: Date.now() })
         // 跨回合上下文：`session.prompt` 的 wire 只带本轮内容，历史必须由宿主
         // 补。上一轮成功结束时存下的 LlmMessage[] 是带 tool_calls / tool_call_id
         // 的完整形状；超出预算的旧消息交给 LLM 压缩成摘要，再拼本轮输入。
-        const prepared = prepareHistory(record.llmMessages)
+        // P1-1：预算按模型 contextWindow 算，不再只按字符拍阈值。
+        const window = modelContextWindow(routed.model, BUILTIN_PROVIDERS)
+        const compactAt = Math.max(1_000, Math.floor(window * 0.8))
+        const historyBudget = Math.max(
+          1_000,
+          compactAt - estimateTokens(system) - estimateTools(tools) - estimateTokens(llmUserText),
+        )
+        const prepared = prepareHistory(record.llmMessages, {
+          maxTokens: historyBudget,
+          excludedTurns: record.contextExcludedTurns,
+          // P1-7：按本轮问题做相关性保留，而不是无脑从旧往新丢。
+          focus: llmUserText,
+        })
         let historySummary = record.historySummary ?? ''
         if (prepared.dropped.length > 0 && this.enhancements?.summarize !== undefined) {
           try {
@@ -1235,28 +2014,97 @@ export class SessionService {
             ? [{ role: 'system', content: `# 历史摘要\n${historySummary}` }]
             : []),
           ...prepared.kept,
-          { role: 'user', content: textContent, ...(images.length > 0 ? { images } : {}) },
+          { role: 'user', turn, content: llmUserText, ...(images.length > 0 ? { images } : {}) },
         ]
+        // P1-1：上下文用量落库，供 `session.contextUsage` / 占用环读取。
+        record.contextUsage = buildContextUsage({
+          system,
+          history: llmMessages.slice(0, -1),
+          userText: llmUserText,
+          tools,
+          model: routed.model,
+          window,
+        })
 
         let maxTokens = false
         let turnTokens = 0
+        // P1-10：回合累计成本（美元），用于预算护栏。
+        let turnCost = 0
+        // P2-9：分段耗时（模型 / 工具），用于慢回合诊断。
+        let modelMs = 0
+        let toolMs = 0
+        let stepCount = 0
         let hadTools = false
+        // 空回复只重试一次：模型偶尔返回空内容且没有工具调用（上游截断 /
+        // 长连接抖动）。直接收束会让用户看到「什么都没发生」。
+        let emptyRetried = false
+        // 是否因为步数上限而退出（需要给用户一条可见提示）。
+        let hitStepCap = false
         const turnStartedAt = Date.now()
-        let turnFailure: { kind: 'error'; code?: string; message?: string } | { kind: 'aborted' } | undefined
-        // agent 工具循环：最多 8 步，直到 LLM 不再请求工具。
-        for (let index = 0; index < 8; index += 1) {
+        // agent 工具循环：最多 maxTurns 步（P1-8 子智能体预算），直到 LLM 不再请求工具。
+        // 默认 24 步：真实任务（生成 PPT / 海报、多文件改造）8 步常常不够，
+        // 到顶时模型还没来得及给最终答复，用户只看到一串工具结果。
+        const maxTurns = Math.max(1, Math.min(32, record.maxTurns ?? 24))
+        for (let index = 0; index < maxTurns; index += 1) {
           const step = index + 1
+          stepCount = step
           this.emit(record, 'step/start', { turn, step })
           if (step === 1) this.emit(record, 'user/message', userMessage, { surfaceOp: 'append' })
 
+          // P1-1：回合内自动压缩。工具循环里上下文随每步的工具结果增长，
+          // 等到下一轮开头再压就晚了——长任务会在中途把窗口顶爆。
+          // 只在第 2 步之后检查（第 1 步的上下文刚整理过）。
+          if (step > 1) {
+            const used = estimateTokens(system) + estimateTools(tools) + estimateMessages(llmMessages)
+            if (used > compactAt) {
+              const budget = Math.max(1_000, compactAt - estimateTokens(system) - estimateTools(tools))
+              const prepared = prepareHistory(llmMessages, { maxTokens: budget })
+              if (prepared.dropped.length > 0) {
+                const before = llmMessages.length
+                let summary = historySummary
+                if (this.enhancements?.summarize !== undefined) {
+                  try {
+                    const next = (await this.enhancements.summarize(sessionId, prepared.dropped)).trim()
+                    if (next.length > 0) summary = next.slice(0, 2_000)
+                  } catch (error) {
+                    console.warn('[wexora-server] 回合内自动压缩失败，保留旧摘要：', error)
+                  }
+                }
+                historySummary = summary
+                llmMessages.splice(
+                  0,
+                  llmMessages.length,
+                  ...(summary.length > 0 ? [{ role: 'system', content: `# 历史摘要\n${summary}` }] : []),
+                  ...prepared.kept,
+                )
+                this.emit(record, 'session/compact', {
+                  turn,
+                  step,
+                  before,
+                  after: prepared.kept.length,
+                  dropped: prepared.dropped.length,
+                  summaryChars: summary.length,
+                  automatic: true,
+                })
+              }
+            }
+          }
+
           const chunkSeqs: number[] = []
           const byIndex = new Map<number, AssistantBlock>()
+          // P1-11：本步实际服务的模型（回退链可能切到备用模型）。
+          let stepModel:
+            | { provider: string; model: string; fallbackFrom?: string; reason?: string }
+            | undefined
 
           // 流式工具执行：tool-call 块一结束就开始跑，不等整条 assistant
           // 消息生成完。结果先缓存，等 assistant/message 发出后按调用顺序
           // 回灌，保证 llmMessages 的 tool_call_id 顺序与 tool_calls 一致。
           const early = new Map<string, Promise<ToolExecResult>>()
           let writeChain: Promise<unknown> = Promise.resolve()
+          // P1-8：读 / 网络 / meta 类工具的并发闸门。流式执行会绕过 mapLimit，
+          // 所以这里再拦一次。
+          const readSemaphore = createSemaphore(MAX_PARALLEL_TOOLS)
           const executeTool = async (call: ToolCall, callEvent: SessionEvent): Promise<ToolExecResult> => {
             if (controller.signal.aborted) {
               return { call, callEvent, toolContent: '工具已取消', isError: true }
@@ -1272,6 +2120,7 @@ export class SessionService {
             }
             let toolContent = ''
             let isError = false
+            let image: { data: string; mimeType: string } | undefined
             let lastCode: string | undefined
             const decision = retryDecision(call.name, undefined)
             for (let attempt = 0; attempt < decision.maxAttempts; attempt += 1) {
@@ -1291,6 +2140,7 @@ export class SessionService {
                   toolContent = result.content ?? safeStringify(result.output)
                   isError = false
                   lastCode = undefined
+                  image = result.image
                 }
               } catch (error) {
                 isError = true
@@ -1314,7 +2164,7 @@ export class SessionService {
                 ? `${toolContent}\n（工具执行失败；请检查参数或换一种方式，不要重复同样的调用。）`
                 : toolContent,
             )
-            return { call, callEvent, toolContent, isError }
+            return { call, callEvent, toolContent, isError, ...(image === undefined ? {} : { image }) }
           }
           const startTool = (call: ToolCall): Promise<ToolExecResult> => {
             const existing = early.get(call.id)
@@ -1343,12 +2193,21 @@ export class SessionService {
                 () => undefined,
               )
             } else {
-              promise = executeTool(call, callEvent)
+              // P1-8：读 / 网络 / meta 走并发闸门。
+              promise = (async () => {
+                const release = await readSemaphore.acquire()
+                try {
+                  return await executeTool(call, callEvent)
+                } finally {
+                  release()
+                }
+              })()
             }
             early.set(call.id, promise)
             return promise
           }
 
+          const modelStartedAt = Date.now()
           if (this.executor === undefined) {
             const text = '（后端未装配 LLM 执行器，无法生成回复）'
             const event = this.emit(record, 'assistant/chunk', {
@@ -1368,6 +2227,9 @@ export class SessionService {
               signal: controller.signal,
               ...(tools.length > 0 ? { tools } : {}),
               ...(routed.reasoningEffort === undefined ? {} : { reasoningEffort: routed.reasoningEffort }),
+              ...(this.thinkingBudget() === undefined ? {} : { thinkingBudget: this.thinkingBudget() }),
+              // P1-5：Responses 协议用会话 id 作为缓存键，同一会话复用前缀缓存。
+              cacheKey: sessionId,
               jsonMode: isJsonMode(sessionId),
             })) {
               if (chunk.type === 'usage') {
@@ -1381,6 +2243,7 @@ export class SessionService {
                 // 附带成本估算（未收录模型为 0）；UI / 审计可读 usage.cost。
                 const cost = estimateCost(routed.provider, routed.model, usage)
                 chunk.usage = { ...usage, cost }
+                if (typeof cost === 'number' && Number.isFinite(cost)) turnCost += cost
                 recordUsage({ sessionId, provider: routed.provider, model: routed.model, usage })
               }
               if (chunk.type === 'finish') {
@@ -1401,6 +2264,17 @@ export class SessionService {
                   }
                 }
               }
+              if (chunk.type === 'model') {
+                // P1-11：只记录，不作为 assistant/chunk 转发（前端 BlockAssembler
+                // 不认识这个类型）。实际模型随 assistant/message 的 source 落库。
+                stepModel = {
+                  provider: chunk.provider,
+                  model: chunk.model,
+                  ...(chunk.fallbackFrom === undefined ? {} : { fallbackFrom: chunk.fallbackFrom }),
+                  ...(chunk.reason === undefined ? {} : { reason: chunk.reason }),
+                }
+                continue
+              }
               const event = this.emit(record, 'assistant/chunk', { turn, step, chunk })
               chunkSeqs.push(event.seq)
               applyChunk(byIndex, chunk)
@@ -1410,6 +2284,7 @@ export class SessionService {
               }
             }
           }
+          modelMs += Date.now() - modelStartedAt
 
           // 块按 index 排序，既去重又保持流内顺序。
           const blocks = [...byIndex.entries()].sort((a, b) => a[0] - b[0]).map(([, block]) => block)
@@ -1423,7 +2298,7 @@ export class SessionService {
                   ? { ...block, arguments: redactSecrets(block.arguments) }
                   : block,
               ),
-              { provider: routed.provider, model: routed.model },
+              stepModel ?? { provider: routed.provider, model: routed.model },
             )
             record.messages.push({ role: 'assistant', content: blocks.map(blockText).join(''), time: Date.now() })
             this.emit(record, 'assistant/message', { turn, step, message: failureMessage }, { surfaceOp: 'append', sourceEventSeqs: chunkSeqs })
@@ -1431,27 +2306,86 @@ export class SessionService {
             break
           }
 
-          const message = createAssistantMessage(
-            // 工具调用的入参在转录 / 事件 / 历史里都脱敏；执行仍用 blocks 原始值。
-            blocks.map((block) =>
-              block.type === 'tool-call'
-                ? { ...block, arguments: redactSecrets(block.arguments) }
-                : block,
-            ),
-            { provider: selection.provider, model: selection.model },
-          )
           const assistantText = blocks.map(blockText).join('')
           // 转录里保留 reasoning（供前端展示思考），但回写给 LLM 的上下文只带
           // 正文：思考内容是模型内部产物，回灌既浪费 token 又容易泄露/干扰。
           const contextText = blocks.filter((block) => block.type === 'text').map((block) => block.text).join('')
+          const toolCalls = blocks.filter((block): block is Extract<AssistantBlock, { type: 'tool-call' }> => block.type === 'tool-call')
+          // 模型经常「只丢工具调用、不写正文」，用户会看到一片空白。这里给
+          // UI 补一条进度提示（只进 assistant/message 事件，不进 record.messages
+          // / llmMessages，避免污染模型上下文和转录）。
+          const displayBlocks: AssistantBlock[] =
+            assistantText.trim().length === 0 && toolCalls.length > 0
+              ? [
+                  {
+                    type: 'text',
+                    text: `（正在执行：${toolCalls.map((call) => call.name).join('、')}…）`,
+                  },
+                  ...blocks,
+                ]
+              : blocks
+          const message = createAssistantMessage(
+            // 工具调用的入参在转录 / 事件 / 历史里都脱敏；执行仍用 blocks 原始值。
+            displayBlocks.map((block) =>
+              block.type === 'tool-call'
+                ? { ...block, arguments: redactSecrets(block.arguments) }
+                : block,
+            ),
+            stepModel ?? { provider: selection.provider, model: selection.model },
+          )
+          // 空回复保护：模型偶尔返回空内容且没有工具调用（上游截断 / 长连接
+          // 抖动）。直接收束会让用户看到「什么都没发生」。先带一句提示重试
+          // 一次；仍然为空才落一条可见的兜底消息，保证回合不会静默结束。
+          if (assistantText.trim().length === 0 && toolCalls.length === 0 && !maxTokens) {
+            // 最后一步没有重试机会（continue 后循环就结束了），直接落兜底消息。
+            if (!emptyRetried && index < maxTurns - 1) {
+              emptyRetried = true
+              llmMessages.push({
+                role: 'user',
+                turn,
+                content: '上一次回复为空。请直接给出最终答复，或调用工具继续完成任务。',
+              })
+              this.emit(record, 'step/end', { turn, step })
+              continue
+            }
+            const fallback = '（模型没有返回内容。请重试，或补充更多要求。）'
+            record.messages.push({ role: 'assistant', content: fallback, time: Date.now() })
+            this.emit(
+              record,
+              'assistant/message',
+              {
+                turn,
+                step,
+                message: createAssistantMessage([textBlock(fallback)], {
+                  provider: routed.provider,
+                  model: routed.model,
+                }),
+              },
+              { surfaceOp: 'append' },
+            )
+            this.emit(record, 'step/end', { turn, step })
+            break
+          }
           record.messages.push({ role: 'assistant', content: assistantText, time: Date.now() })
           this.emit(record, 'assistant/message', { turn, step, message }, { surfaceOp: 'append', sourceEventSeqs: chunkSeqs })
-          const toolCalls = blocks.filter((block): block is Extract<AssistantBlock, { type: 'tool-call' }> => block.type === 'tool-call')
           if (toolCalls.length > 0) {
             // assistant 轮：把 tool_calls 一并进上下文（OpenAI 协议形状）。
+            // P1-3：开了「保留推理链」时把 reasoning 一并回灌；Anthropic 还需要
+            // 签名，签名缺失时只回正文（thinking 块缺签名会被上游拒绝）。
+            const reasoningBlock = blocks.find(
+              (block): block is Extract<AssistantBlock, { type: 'reasoning' }> => block.type === 'reasoning',
+            )
+            const keepReasoning = this.keepReasoning() && reasoningBlock !== undefined
             llmMessages.push({
               role: 'assistant',
+              turn,
               content: contextText,
+              ...(keepReasoning && reasoningBlock !== undefined
+                ? {
+                    reasoning: reasoningBlock.text,
+                    ...(reasoningBlock.signature === undefined ? {} : { reasoningSignature: reasoningBlock.signature }),
+                  }
+                : {}),
               tool_calls: toolCalls.map((call) => ({
                 id: call.id,
                 type: 'function' as const,
@@ -1459,12 +2393,28 @@ export class SessionService {
               })),
             })
           } else {
-            llmMessages.push({ role: 'assistant', content: contextText })
+            const reasoningBlock = blocks.find(
+              (block): block is Extract<AssistantBlock, { type: 'reasoning' }> => block.type === 'reasoning',
+            )
+            const keepReasoning = this.keepReasoning() && reasoningBlock !== undefined
+            llmMessages.push({
+              role: 'assistant',
+              turn,
+              content: contextText,
+              ...(keepReasoning && reasoningBlock !== undefined
+                ? {
+                    reasoning: reasoningBlock.text,
+                    ...(reasoningBlock.signature === undefined ? {} : { reasoningSignature: reasoningBlock.signature }),
+                  }
+                : {}),
+            })
           }
           // 流式执行已经启动的 tool-call 直接复用；没启动的（例如流里没收到
           // block-end）在这里补启动。读 / 网络 / meta 最多 4 个并行，
           // write / exec 由 startTool 内部串行。
+          const toolStartedAt = Date.now()
           const toolResults = await mapLimit(toolCalls, MAX_PARALLEL_TOOLS, startTool)
+          toolMs += Date.now() - toolStartedAt
           if (toolCalls.length > 0) hadTools = true
           for (const result of toolResults) {
             const resultMessage = createToolResultMessage(result.call.id, [textBlock(result.toolContent)], result.isError)
@@ -1473,9 +2423,20 @@ export class SessionService {
             // UI / 事件仍保留完整内容。
             llmMessages.push({
               role: 'tool',
+              turn,
               tool_call_id: result.call.id,
               content: trimToolResult(result.toolContent),
             })
+            // 图片工具（view_image）：tool 结果本身只带文本，图片作为紧随其后的
+            // user 消息回灌；OpenAI / Anthropic / Ollama 都能把 user 图片块送给模型。
+            if (result.image !== undefined) {
+              llmMessages.push({
+                role: 'user',
+                turn,
+                content: '（图片已读取，见本消息的图像块）',
+                images: [result.image],
+              })
+            }
             this.emit(record, 'tool/result', {
               turn,
               step,
@@ -1498,8 +2459,55 @@ export class SessionService {
             maxTokens = true
             break
           }
+          // P1-10：回合级预算护栏。超限时暂停并给出可见提示，而不是无限烧钱。
+          if (
+            (record.budgetTokens !== undefined && record.budgetTokens > 0 && turnTokens >= record.budgetTokens) ||
+            (record.budgetCost !== undefined && record.budgetCost > 0 && turnCost >= record.budgetCost)
+          ) {
+            const reason =
+              record.budgetTokens !== undefined && record.budgetTokens > 0 && turnTokens >= record.budgetTokens
+                ? `输出 token 已达预算 ${record.budgetTokens}`
+                : `成本已达预算 $${record.budgetCost?.toFixed(4)}`
+            this.emit(
+              record,
+              'assistant/chunk',
+              {
+                turn,
+                step,
+                chunk: {
+                  type: 'text-delta',
+                  index: 0,
+                  text: `\n\n（${reason}，已暂停本轮。可回复「继续」并提高预算，或结束本轮。）`,
+                },
+              },
+              { surfaceOp: 'append' },
+            )
+            break
+          }
           if (toolCalls.length === 0) break
+          // 最后一步还有工具调用：循环即将因步数上限退出，标记后给用户提示。
+          if (index === maxTurns - 1) hitStepCap = true
           this.persist()
+        }
+
+        // 步数上限：任务可能还没做完，但循环已经退出。发一条可见提示
+        // （只进事件流，不进 record.messages / llmMessages，避免污染上下文），
+        // 让用户知道该回复「继续」而不是以为任务已完成。
+        if (turnFailure === undefined && hitStepCap && !maxTokens) {
+          const note = `（已到达本轮步骤上限 ${maxTurns} 步，任务可能尚未完成。请回复「继续」让我接着做。）`
+          this.emit(
+            record,
+            'assistant/message',
+            {
+              turn,
+              step: stepCount,
+              message: createAssistantMessage([textBlock(note)], {
+                provider: routed.provider,
+                model: routed.model,
+              }),
+            },
+            { surfaceOp: 'append' },
+          )
         }
 
         // 失败 / 中止的回合不写 llmMessages：半截的 tool_calls 没有对应 tool
@@ -1515,7 +2523,13 @@ export class SessionService {
             first.content.startsWith('# 历史摘要')
               ? llmMessages.slice(1)
               : llmMessages
-          record.llmMessages = prepareHistory(stored).kept
+          // 图片块只在本轮上下文里用；落库时去掉 base64，避免会话文件被
+          // 8MB 级别的图片撑爆（下一轮模型已经“看过”这张图，不需要再带）。
+          record.llmMessages = prepareHistory(
+            stored.map((message) =>
+              message.images === undefined ? message : { ...message, images: undefined },
+            ),
+          ).kept
         }
         // 首轮回复完成后异步生成中文标题（不阻塞回合：prompt 本身已立即受理）。
         if (turn === 1 && turnFailure === undefined && record.titleAuto !== false) {
@@ -1538,9 +2552,20 @@ export class SessionService {
                 ? { kind: 'max-tokens' }
                 : { kind: 'completed' },
         )
+        // P1-6：回合成功但计划没做完 → `stopped` 终态（不是 failed）。
+        // 停止条 / 继续按钮由前端读 `record.stopped` 与 `plan/stop` 事件。
+        if (turnFailure === undefined) {
+          const stopped = this.enhancements?.planStopped?.(sessionId)
+          if (stopped !== undefined && stopped.openSteps > 0) {
+            record.stopped = { turn, ...stopped }
+            this.emit(record, 'plan/stop', { turn, ...stopped })
+          } else {
+            record.stopped = undefined
+          }
+        }
         // 立刻翻 running：cancel 与本回合收尾竞态时，避免再补一条 turn/end。
         record.running = false
-        record.state = turnFailure?.kind === 'error' ? 'error' : 'idle'
+        record.state = record.stopped !== undefined ? 'stopped' : turnFailure?.kind === 'error' ? 'error' : 'idle'
         recordTurn({
           sessionId,
           provider: routed.provider,
@@ -1549,7 +2574,32 @@ export class SessionService {
           tokens: turnTokens,
           error: turnFailure?.kind === 'error',
         })
+        // P2-9：分段耗时落库，供慢回合诊断 / 火焰图读。
+        record.turnTiming = {
+          modelMs,
+          toolMs,
+          totalMs: Date.now() - turnStartedAt,
+          steps: stepCount,
+        }
+        // P2-7：回合收尾更新任务中心。
+        this.taskCenter?.upsert({
+          id: `turn:${sessionId}:${turn}`,
+          kind: 'turn',
+          refId: sessionId,
+          sessionId,
+          title: content.slice(0, 60) || `回合 ${turn}`,
+          status: turnFailure === undefined ? 'completed' : 'failed',
+          ...(turnFailure?.kind === 'error' ? { error: turnFailure.message ?? 'turn failed' } : {}),
+        })
         this.persist()
+        // bot 回合收尾：first-run 清除 / MEMORY 写保护（P0）。
+        if (turnFailure === undefined) {
+          try {
+            this.enhancements?.onTurnEnd?.(sessionId)
+          } catch (error) {
+            console.warn('[wexora-server] bot 回合收尾回调失败：', error)
+          }
+        }
         // 目标循环：回合成功结束后，若目标仍 active 且未到轮次上限，
         // 自动发起下一轮。用 setImmediate 让当前锁先释放，避免自锁。
         if (turnFailure === undefined) {
@@ -1605,6 +2655,19 @@ export class SessionService {
         this.running.delete(sessionId)
         record.running = false
         this.dirty.add(sessionId)
+        // P1-5：队列项收尾 + 派发下一条。失败 / 中止会暂停队列，等用户
+        // 显式「继续执行」，避免把错误一路排队下去。
+        const activeItem = this.activeQueueItem.get(sessionId)
+        if (activeItem !== undefined) {
+          this.activeQueueItem.delete(sessionId)
+          if (turnFailure === undefined) {
+            this.queue.complete(sessionId, activeItem)
+          } else {
+            this.queue.fail(sessionId, activeItem, turnFailure.kind === 'aborted' ? 'aborted' : 'turn-failed')
+            this.queue.pause(sessionId, 'turn-failed')
+          }
+        }
+        this.dispatchQueue(sessionId)
         // 这一轮结束后把会话顶到工作区最前（框架侧栏按最近活跃倒序）。
         this.attach?.(record.workspaceId, sessionId)
         this.persist()
@@ -1730,10 +2793,20 @@ function environmentPrompt(cwd: string, tools: Array<{ name: string; description
 const MAX_SESSION_EVENTS = 4000
 
 /** 系统提示版本：回合事件 / 审计用；改系统提示时递增。 */
-export const SYSTEM_PROMPT_VERSION = 'wexora-2026.12.21.1'
+export const SYSTEM_PROMPT_VERSION = 'wexora-2026.12.22.1'
 
-/** 同一步里最多并行执行多少个工具（读 / 网络 / meta）。 */
-const MAX_PARALLEL_TOOLS = 4
+/**
+ * 同一步里最多并行执行多少个工具（读 / 网络 / meta）。
+ *
+ * P1-8：可配置。默认 4；`WEXORA_MAX_PARALLEL_TOOLS` 调到 1–16。
+ * IO 密集任务（批量 web_fetch / search）提高上限能明显缩短墙钟时间，
+ * 写 / 执行类工具仍然串行（见 startTool 的写链）。
+ */
+const MAX_PARALLEL_TOOLS = (() => {
+  const raw = Number(process.env.WEXORA_MAX_PARALLEL_TOOLS)
+  if (!Number.isFinite(raw) || raw < 1) return 4
+  return Math.min(16, Math.floor(raw))
+})()
 
 /** 单回合输出 token 预算；超过后停止工具循环，避免无限烧钱。 */
 const MAX_TURN_TOKENS = Number(process.env.WEXORA_MAX_TURN_TOKENS ?? 32_000)
@@ -1762,6 +2835,34 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T, 
   return results
 }
 
+/**
+ * 计数信号量（P1-8）。
+ *
+ * 流式工具执行会在 tool-call 块结束时立刻启动，不等整条 assistant 消息生成完；
+ * 那条路径不经过 `mapLimit`，所以并行上限必须在这里再拦一次。
+ */
+function createSemaphore(limit: number): { acquire(): Promise<() => void> } {
+  const max = Math.max(1, limit)
+  let active = 0
+  const waiters: Array<() => void> = []
+  const release = (): void => {
+    active -= 1
+    const next = waiters.shift()
+    if (next !== undefined) next()
+  }
+  return {
+    async acquire(): Promise<() => void> {
+      if (active < max) {
+        active += 1
+        return release
+      }
+      await new Promise<void>((resolve) => waiters.push(resolve))
+      active += 1
+      return release
+    },
+  }
+}
+
 /** 跨回合上下文最多保留的 LlmMessage 条数（约 40 轮）。 */
 const MAX_HISTORY_MESSAGES = 80
 /** 单条历史工具结果的字符上限（避免早期的大输出顶爆上下文）。 */
@@ -1779,15 +2880,25 @@ const MAX_HISTORY_TOTAL_CHARS = 120_000
  *   - 窗口若从 tool 结果中间开始，丢掉开头的 tool 消息 —— 否则会留下
  *     「tool_call_id 找不到对应 assistant tool_calls」的非法上下文。
  */
-function prepareHistory(previous: LlmMessage[] | undefined): {
+function prepareHistory(
+  previous: LlmMessage[] | undefined,
+  options?: { maxTokens?: number; excludedTurns?: readonly number[]; focus?: string },
+): {
   kept: LlmMessage[]
   dropped: LlmMessage[]
 } {
   if (previous === undefined || previous.length === 0) return { kept: [], dropped: [] }
   const dropped: LlmMessage[] = []
-  let recent = previous.slice(-MAX_HISTORY_MESSAGES)
-  if (recent.length < previous.length) {
-    dropped.push(...previous.slice(0, previous.length - recent.length))
+  // P1-3：先按回合排除。被排除的轮次不进上下文，也不进摘要（用户明确
+  // 说「不要再带给模型」），但聊天记录 / 事件流原样保留。
+  const excluded = new Set(options?.excludedTurns ?? [])
+  let recent =
+    excluded.size === 0
+      ? [...previous]
+      : previous.filter((message) => message.turn === undefined || !excluded.has(message.turn))
+  if (recent.length > MAX_HISTORY_MESSAGES) {
+    dropped.push(...recent.slice(0, recent.length - MAX_HISTORY_MESSAGES))
+    recent = recent.slice(-MAX_HISTORY_MESSAGES)
   }
   const trimmed = recent.map((message) => {
     if (message.role === 'tool' && message.content.length > MAX_HISTORY_TOOL_CHARS) {
@@ -1810,11 +2921,97 @@ function prepareHistory(previous: LlmMessage[] | undefined): {
     start += 1
   }
   recent = trimmed.slice(start)
+  // P1-1：按模型上下文窗口的 token 预算再收一次。字符预算只是安全网，
+  // 真正决定「能不能塞进窗口」的是 token 估算。
+  if (options?.maxTokens !== undefined) {
+    let tokens = estimateMessages(recent)
+    while (tokens > options.maxTokens && recent.length > 2) {
+      const removed = recent[0] as LlmMessage
+      recent = recent.slice(1)
+      dropped.push(removed)
+      tokens -= estimateMessage(removed)
+    }
+  }
   while (recent.length > 0 && recent[0]?.role === 'tool') {
     dropped.push(recent[0] as LlmMessage)
     recent = recent.slice(1)
   }
+  // P1-7：相关性保留。上面的裁剪是「从旧往新丢」，但旧消息里可能恰好有
+  // 本轮要用的事实（比如三小时前定下的接口约定）。这里在预算允许时，
+  // 把与本轮问题最相关的**完整轮次**加回来。
+  //
+  // 只加回「整轮都在 dropped 里」的轮次：部分被裁的轮次重新插回会破坏
+  // tool_call / tool_result 的配对，上游会直接 400。
+  const focus = options?.focus?.trim()
+  if (focus !== undefined && focus.length > 0 && dropped.length > 0 && options?.maxTokens !== undefined) {
+    const terms = relevanceTerms(focus)
+    if (terms.length > 0) {
+      const droppedSet = new Set(dropped)
+      const allByTurn = new Map<number, LlmMessage[]>()
+      for (const message of previous) {
+        if (message.turn === undefined) continue
+        const list = allByTurn.get(message.turn) ?? []
+        list.push(message)
+        allByTurn.set(message.turn, list)
+      }
+      const candidates: Array<{ turn: number; messages: LlmMessage[]; score: number }> = []
+      for (const [turn, messages] of allByTurn) {
+        if (messages.some((message) => !droppedSet.has(message))) continue
+        const score = messages.reduce((sum, message) => sum + relevanceScore(message, terms), 0)
+        if (score > 0) candidates.push({ turn, messages, score })
+      }
+      candidates.sort((a, b) => b.score - a.score)
+      let tokens = estimateMessages(recent)
+      const readd: LlmMessage[] = []
+      for (const candidate of candidates) {
+        const size = estimateMessages(candidate.messages)
+        if (tokens + size > options.maxTokens) continue
+        readd.push(...candidate.messages)
+        tokens += size
+      }
+      if (readd.length > 0) {
+        const added = new Set(readd)
+        recent = [...recent, ...readd].sort((a, b) => (a.turn ?? 0) - (b.turn ?? 0))
+        for (let index = dropped.length - 1; index >= 0; index -= 1) {
+          if (added.has(dropped[index] as LlmMessage)) dropped.splice(index, 1)
+        }
+      }
+    }
+  }
   return { kept: recent, dropped }
+}
+
+/** 本轮问题的检索词：CJK 二元组 + 拉丁词，去停用词。 */
+function relevanceTerms(focus: string): string[] {
+  const text = focus.toLowerCase()
+  const terms = new Set<string>()
+  for (const match of text.matchAll(/[a-z0-9_]{3,}/g)) {
+    const word = match[0]
+    if (STOP_WORDS.has(word)) continue
+    terms.add(word)
+  }
+  for (const match of text.matchAll(/[一-鿿]+/g)) {
+    const run = match[0]
+    if (run.length === 1) {
+      terms.add(run)
+      continue
+    }
+    for (let index = 0; index < run.length - 1; index += 1) terms.add(run.slice(index, index + 2))
+  }
+  return [...terms].slice(0, 40)
+}
+
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'this', 'that', 'have', 'will', 'your', 'you', 'are', 'was', 'not', 'but', 'all', 'can', 'how', 'what', 'when', 'where', 'which', 'there', 'their', 'about', 'into', 'than', 'then', 'them', 'these', 'those', 'please', 'help', 'need', 'want', 'should', 'would', 'could',
+])
+
+function relevanceScore(message: LlmMessage, terms: readonly string[]): number {
+  const text = `${message.content} ${(message.tool_calls ?? []).map((call) => call.function.arguments).join(' ')}`.toLowerCase()
+  let score = 0
+  for (const term of terms) {
+    if (text.includes(term)) score += 1
+  }
+  return score
 }
 
 function seedLlmHistory(previous: LlmMessage[] | undefined): LlmMessage[] {
@@ -1859,6 +3056,7 @@ function applyChunk(byIndex: Map<number, AssistantBlock>, chunk: LlmChunk): void
       return
     }
     case 'usage':
+    case 'model':
     case 'finish':
       return
   }

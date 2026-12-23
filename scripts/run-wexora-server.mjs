@@ -47,8 +47,12 @@ async function main() {
 
   const healthUrl = `http://${HOST}:${PORT}/api/health`
   if (await ok(healthUrl, 700)) {
-    console.log(`[server] 已在运行：http://${HOST}:${PORT}`)
+    console.log(`[server] 复用已运行的服务：http://${HOST}:${PORT}`)
     if (SMOKE) process.exit(0)
+    // 老逻辑在这里只打日志、不 return，随后照样 spawn 第二个进程抢占同一端口，
+    // npm run dev 重复启动时必然 EADDRINUSE。改为保持监督进程存活但不重复拉起。
+    setInterval(() => {}, 1 << 30)
+    return
   }
 
   console.log(`[server] 启动后端（${HOST}:${PORT}）…`)

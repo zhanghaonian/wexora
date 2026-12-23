@@ -60,6 +60,11 @@ export interface MemoryFact {
   importance?: number
   /** 可见性：private（仅会话/用户）/ workspace / shared。 */
   visibility?: 'private' | 'workspace' | 'shared'
+  /** P2-3：置信度 0~1（抽取 / 用户确认）。 */
+  confidence?: number
+  /** P2-3：来源会话 / 消息（溯源）。 */
+  originSessionId?: string
+  originMessageId?: string
 }
 
 /** 检索/注入参数。 */
@@ -123,6 +128,15 @@ interface MemoryStore {
   facts: MemoryFact[]
   /** 会话态快照：sessionId → { fact, storedAt }。 */
   sessionState: Record<string, { fact: MemoryFact; storedAt: number }>
+  /** P2-3：记忆中心审计（最近 200 条）。 */
+  audit?: MemoryAuditEntry[]
+}
+
+export interface MemoryAuditEntry {
+  at: number
+  action: 'create' | 'update' | 'forget' | 'merge' | 'split' | 'promote' | 'import'
+  id: string
+  detail?: string
 }
 
 export class MemoryService {
@@ -142,6 +156,7 @@ export class MemoryService {
       this.store = {
         facts: Array.isArray(parsed.facts) ? parsed.facts.map(migrateFact) : [],
         sessionState: typeof parsed.sessionState === 'object' && parsed.sessionState !== null ? (parsed.sessionState as MemoryStore['sessionState']) : {},
+        audit: Array.isArray(parsed.audit) ? parsed.audit : [],
       }
     } catch {
       this.store = { facts: [], sessionState: {} }
@@ -232,6 +247,7 @@ export class MemoryService {
       existing.importance = Math.max(existing.importance ?? 0.5, importance)
       existing.embedding = embedding
       existing.updated_at = now
+      this.recordAudit('update', existing.id, 'dedup')
       this.persist()
       return { ...existing, tags: [...existing.tags] }
     }
@@ -253,6 +269,7 @@ export class MemoryService {
       visibility: input.visibility ?? 'private',
     }
     this.store.facts.push(fact)
+    this.recordAudit('create', fact.id)
     this.persist()
     return { ...fact, tags: [...fact.tags] }
   }
@@ -273,6 +290,7 @@ export class MemoryService {
     if (patch.weight !== undefined && Number.isFinite(patch.weight)) fact.weight = patch.weight as number
     fact.importance = Math.min(1, Math.max(0, (fact.importance ?? 0.5) + (fact.weight > 1 ? 0.1 : 0)))
     fact.updated_at = Date.now() / 1000
+    this.recordAudit('update', fact.id)
     this.persist()
     return { ...fact, tags: [...fact.tags] }
   }
@@ -282,6 +300,7 @@ export class MemoryService {
     const index = this.store.facts.findIndex((item) => item.id === id)
     if (index >= 0) {
       this.store.facts.splice(index, 1)
+      this.recordAudit('forget', id)
       this.persist()
       return { forgotten: true }
     }
@@ -292,6 +311,118 @@ export class MemoryService {
       return { forgotten: true }
     }
     throw new RpcFailure('memory-not-found', `memory "${id}" not found`, { memoryId: id })
+  }
+
+  // ------------------------------------------------------------------ P2-3 记忆中心
+
+  private recordAudit(action: MemoryAuditEntry['action'], id: string, detail?: string): void {
+    this.store.audit = [
+      ...(this.store.audit ?? []),
+      { at: Date.now(), action, id, ...(detail === undefined ? {} : { detail }) },
+    ].slice(-200)
+  }
+
+  /** 记忆中心统计：总量 / 作用域 / 可见性 / 命中榜 / 陈旧条目。 */
+  stats(): {
+    total: number
+    byScope: Array<{ scope: MemoryScope; count: number }>
+    byVisibility: Array<{ visibility: string; count: number }>
+    topHit: MemoryFact[]
+    stale: number
+  } {
+    const byScope = new Map<MemoryScope, number>()
+    const byVisibility = new Map<string, number>()
+    let stale = 0
+    const monthAgo = Date.now() / 1000 - 30 * 24 * 3600
+    for (const fact of this.store.facts) {
+      byScope.set(fact.scope, (byScope.get(fact.scope) ?? 0) + 1)
+      const visibility = fact.visibility ?? 'private'
+      byVisibility.set(visibility, (byVisibility.get(visibility) ?? 0) + 1)
+      if (fact.updated_at < monthAgo) stale += 1
+    }
+    const topHit = [...this.store.facts].sort((a, b) => b.hit_count - a.hit_count).slice(0, 10)
+    return {
+      total: this.store.facts.length,
+      byScope: [...byScope.entries()].map(([scope, count]) => ({ scope, count })),
+      byVisibility: [...byVisibility.entries()].map(([visibility, count]) => ({ visibility, count })),
+      topHit: topHit.map((fact) => ({ ...fact, tags: [...fact.tags] })),
+      stale,
+    }
+  }
+
+  /** 合并多条记忆为一条（保留最早创建时间，取最高置信度 / 重要性）。 */
+  merge(ids: string[], text: string): MemoryFact {
+    const trimmed = String(text ?? '').trim()
+    if (trimmed.length === 0) {
+      throw new RpcFailure('bad-request', 'memory text is required', { issues: ['memory text is required'] })
+    }
+    const targets = ids
+      .map((id) => this.store.facts.find((fact) => fact.id === id))
+      .filter((fact): fact is MemoryFact => fact !== undefined)
+    if (targets.length === 0) {
+      throw new RpcFailure('memory-not-found', 'no matching memories', { memoryIds: ids })
+    }
+    const base = targets[0]!
+    base.text = trimmed.slice(0, MAX_FACT_CHARS * 4)
+    base.embedding = hashEmbedding(base.text)
+    base.tags = dedupe(targets.flatMap((fact) => fact.tags))
+    base.confidence = Math.max(...targets.map((fact) => fact.confidence ?? 0.5))
+    base.importance = Math.max(...targets.map((fact) => fact.importance ?? 0.5))
+    base.hit_count = targets.reduce((sum, fact) => sum + fact.hit_count, 0)
+    base.updated_at = Date.now() / 1000
+    const keep = new Set(targets.map((fact) => fact.id))
+    this.store.facts = this.store.facts.filter((fact) => !keep.has(fact.id) || fact.id === base.id)
+    this.recordAudit('merge', base.id, `merged ${targets.length}`)
+    this.persist()
+    return { ...base, tags: [...base.tags] }
+  }
+
+  /** 拆分一条记忆为多条（原条目删除）。 */
+  split(id: string, texts: string[]): MemoryFact[] {
+    const source = this.store.facts.find((fact) => fact.id === id)
+    if (source === undefined) {
+      throw new RpcFailure('memory-not-found', `memory "${id}" not found`, { memoryId: id })
+    }
+    const parts = texts.map((text) => String(text).trim()).filter((text) => text.length > 0)
+    if (parts.length === 0) return []
+    const now = Date.now() / 1000
+    const created = parts.map((text, index) => {
+      const fact: MemoryFact = {
+        ...source,
+        id: `mem-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}-${index}`,
+        text: text.slice(0, MAX_FACT_CHARS * 4),
+        embedding: hashEmbedding(text),
+        created_at: now,
+        updated_at: now,
+        hit_count: 0,
+        last_used_at: 0,
+      }
+      this.store.facts.push(fact)
+      return fact
+    })
+    this.store.facts = this.store.facts.filter((fact) => fact.id !== id)
+    this.recordAudit('split', id, `split into ${created.length}`)
+    this.persist()
+    return created.map((fact) => ({ ...fact, tags: [...fact.tags] }))
+  }
+
+  /** 提升 / 迁移作用域（例如 session → workspace）。 */
+  promote(id: string, scope: MemoryScope, scopeId?: string): MemoryFact {
+    const fact = this.store.facts.find((item) => item.id === id)
+    if (fact === undefined) {
+      throw new RpcFailure('memory-not-found', `memory "${id}" not found`, { memoryId: id })
+    }
+    fact.scope = scope
+    fact.scopeId = normalizeScopeId(scope, scopeId)
+    fact.updated_at = Date.now() / 1000
+    this.recordAudit('promote', id, `${scope}:${fact.scopeId}`)
+    this.persist()
+    return { ...fact, tags: [...fact.tags] }
+  }
+
+  /** 最近变更审计（新→旧）。 */
+  audit(limit = 50): { entries: MemoryAuditEntry[] } {
+    return { entries: [...(this.store.audit ?? [])].slice(-Math.max(1, limit)).reverse() }
   }
 
   /** 会话态快照（pinned：预算裁剪时永不丢弃）。不落盘、24h 过期。 */

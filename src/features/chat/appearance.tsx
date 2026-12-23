@@ -13,6 +13,8 @@ interface Appearance {
   density: Density
   fontSize: FontSize
   codeFont: string
+  /** P3-13：明 / 暗 / 跟随系统。 */
+  theme?: 'system' | 'light' | 'dark'
 }
 
 const KEY = 'wexora-appearance'
@@ -39,6 +41,9 @@ export function applyAppearance(): Appearance {
   root.style.setProperty('--wx-density', value.density === 'compact' ? '0' : '1')
   root.style.setProperty('--wx-text-base', value.fontSize === 'small' ? '12.5px' : value.fontSize === 'large' ? '15px' : '13.5px')
   root.style.setProperty('--wx-code-font', value.codeFont)
+  // P3-13：主题。`system` 时不写属性，交给框架按 prefers-color-scheme 决定。
+  if (value.theme === 'dark') document.body.setAttribute('data-ds-dark-theme', '')
+  else document.body.removeAttribute('data-ds-dark-theme')
   return value
 }
 

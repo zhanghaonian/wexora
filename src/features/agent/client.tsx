@@ -25,6 +25,8 @@ import {
   type AgentUnaryMethod,
 } from './api-namespaces'
 import { AGENT_NS, en, zh } from './locales'
+import { NetworkPolicySection } from './tabs/NetworkPolicySection'
+import { ContextSettingsSection } from './tabs/ContextSettingsSection'
 import {
   agentCallFromConnectionOrOrigin,
   buildAgentHost,
@@ -33,7 +35,7 @@ import {
 import type { AgentSectionInjected } from './AgentSection'
 import type { ProjectionFace } from './tabs/shared'
 
-export const inject = ['connection', 'locale'] as const
+export const inject = ['slots', 'connection', 'locale'] as const
 
 interface RpcCall {
   (channel: string, endpoint: string, payload: unknown, signal?: AbortSignal): Promise<unknown>
@@ -88,6 +90,42 @@ export function apply(ctx: ClientContext): void {
       method(`${AGENT_NAMESPACE_PREFIX[namespace]}.${name}`)(payload, signal),
   }
   ;(ctx as unknown as { provide(name: string, value: unknown): void }).provide('agentApi', service)
+
+  // 4. 设置面板「网络出站」分区（P0-8）。
+  //    后端 networkPolicy.get/set 早就有，但没有任何 UI 入口。
+  ctx.effect(
+    () =>
+      ctx.slots.inject('settings.section', () =>
+        ctx.slots.register(
+          {
+            name: 'settings.section',
+            id: 'security',
+            order: 40,
+            label: () => ctx.locale.bind(AGENT_NS)('networkTitle'),
+            inject: () => ({ host: buildHost(ctx), t: ctx.locale.bind(AGENT_NS) }),
+          },
+          NetworkPolicySection,
+        ),
+      ),
+    'wexora-agent: network policy settings section',
+  )
+  // 5. 设置面板「上下文」分区（P1-3 / P1-4）：推理链回灌 + 推理预算。
+  ctx.effect(
+    () =>
+      ctx.slots.inject('settings.section', () =>
+        ctx.slots.register(
+          {
+            name: 'settings.section',
+            id: 'context',
+            order: 41,
+            label: () => ctx.locale.bind(AGENT_NS)('contextReasoningTitle'),
+            inject: () => ({ host: buildHost(ctx), t: ctx.locale.bind(AGENT_NS) }),
+          },
+          ContextSettingsSection,
+        ),
+      ),
+    'wexora-agent: context settings section',
+  )
 }
 
 // ------------------------------------------------------------------ 页面注入

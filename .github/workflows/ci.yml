@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# 同一 PR 的新提交会取消旧运行，省 CI 分钟。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 静态检查 + 单测 + 验证脚本
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 静态检查（分层边界 / 协议兼容 / 依赖闭包 / 类型）
+        run: npm run check
+
+      - name: 文档链接
+        run: npm run docs:check
+
+      - name: 单元测试 + 覆盖率
+        run: npm run test:coverage
+
+      - name: 后端验证脚本
+        working-directory: server
+        run: |
+          node scripts/verify-tools.mjs
+          node scripts/verify-agent-extras.mjs
+          node scripts/verify-plugin-sandbox.mjs
+          node scripts/verify-audit-chain.mjs
+          node scripts/verify-git.mjs
+          node scripts/verify-tool-sandbox.mjs
+          node scripts/verify-p1-protocols.mjs
+          node scripts/verify-p1-session.mjs
+          node scripts/verify-p2-tools.mjs
+          node scripts/verify-p2-mcp.mjs
+          node scripts/verify-p4.mjs
+
+      - name: 前端构建（冒烟）
+        run: npm run build:web
+
+  package-smoke:
+    name: 打包冒烟（不签名）
+    runs-on: windows-latest
+    timeout-minutes: 30
+    # 只在 main 推送时跑：打包慢，PR 阶段用上面的构建冒烟足够。
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 构建
+        run: npm run build
+
+      - name: 目录打包（不签名）
+        run: npm run pack
+
+      - name: 发布包自检
+        run: npm run verify:dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wexora-dist
+          path: dist/
+          if-no-files-found: warn

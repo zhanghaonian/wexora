@@ -11,11 +11,14 @@
  * 由 agent 的 job_start 工具调用 start()。
  */
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { ensureDataDir } from '../store/paths.js'
 import { decodeConsoleOutput } from '../utils/console-output.js'
+import { buildToolEnv } from './toolEnv.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
+import type { TaskCenter } from './taskCenter.js'
 
 export type JobStatus = 'running' | 'finished' | 'failed' | 'stopped' | 'timeout'
 
@@ -54,6 +57,32 @@ export class JobService {
   private readonly runtime = new Map<string, Runtime>()
   /** 后台任务完成通知（P5-10）。 */
   private finishListener: ((record: JobRecord) => void) | undefined
+  /** P2-7：任务中心（可选；由 index.ts 注入）。 */
+  private taskCenter: TaskCenter | undefined
+
+  setTaskCenter(center: TaskCenter): void {
+    this.taskCenter = center
+  }
+
+  /** P2-7：把 job 状态同步到任务中心。 */
+  private syncTask(record: JobRecord, sessionId?: string): void {
+    this.taskCenter?.upsert({
+      id: `job:${record.id}`,
+      kind: 'job',
+      refId: record.id,
+      ...(sessionId === undefined || sessionId.length === 0 ? {} : { sessionId }),
+      title: record.name.length > 0 ? record.name : record.command.slice(0, 60),
+      status:
+        record.status === 'running'
+          ? 'running'
+          : record.status === 'finished'
+            ? 'completed'
+            : record.status === 'stopped'
+              ? 'cancelled'
+              : 'failed',
+      ...(record.error.length > 0 ? { error: record.error } : {}),
+    })
+  }
 
   constructor(private readonly maxConcurrent = 4) {
     this.load()
@@ -103,7 +132,11 @@ export class JobService {
   }
 
   /** 起一个后台任务（工具层调用；HTTP 层不直接暴露）。 */
-  start(command: string, cwd: string, opts: { name?: string; sessionId?: string; timeoutMs?: number } = {}): JobRecord {
+  start(
+    command: string,
+    cwd: string,
+    opts: { name?: string; sessionId?: string; timeoutMs?: number; shell?: 'cmd' | 'bash' | 'powershell' } = {},
+  ): JobRecord {
     const trimmed = command.trim()
     if (trimmed.length === 0) throw new Error('命令不能为空')
     if (this.runningCount() >= this.maxConcurrent) {
@@ -136,17 +169,42 @@ export class JobService {
       record.log_truncated = true
     })
     let proc: ChildProcessWithoutNullStreams
+    // Windows 的 cmd 会把多行命令截断成第一行；bash / powershell 走临时
+    // 脚本文件，换行和引号都安全（与 run_command 的 shell 参数一致）。
+    let spawnCommand = trimmed
+    let tempFile: string | undefined
+    if (process.platform === 'win32' && opts.shell === 'bash') {
+      tempFile = path.join(this.logDir, `${id}.sh`)
+      fs.writeFileSync(tempFile, trimmed, 'utf8')
+      spawnCommand = `bash "${tempFile}"`
+    } else if (process.platform === 'win32' && opts.shell === 'powershell') {
+      tempFile = path.join(this.logDir, `${id}.ps1`)
+      fs.writeFileSync(tempFile, trimmed.replace(/\r?\n/g, '\r\n'), 'utf8')
+      spawnCommand = `powershell -NoProfile -ExecutionPolicy Bypass -File "${tempFile}"`
+    }
+    const cleanupTemp = (): void => {
+      if (tempFile === undefined) return
+      try {
+        fs.unlinkSync(tempFile)
+      } catch {
+        /* 已删除 */
+      }
+      tempFile = undefined
+    }
     try {
-      proc = spawn(trimmed, [], {
+      proc = spawn(spawnCommand, [], {
         cwd: record.cwd,
         shell: true,
         windowsHide: true,
         // POSIX 独立成组：停止时按进程组杀，否则只杀掉 shell，子孙进程
         // （npm / make / 后台子进程）会继续跑。
         detached: process.platform !== 'win32',
+        // P0-5：只透传白名单变量，不继承主进程的全部环境变量。
+        env: buildToolEnv(),
         stdio: ['ignore', 'pipe', 'pipe'],
       }) as unknown as ChildProcessWithoutNullStreams
     } catch (error) {
+      cleanupTemp()
       logFile.close()
       record.status = 'failed'
       record.finished_at = Date.now() / 1000
@@ -160,27 +218,32 @@ export class JobService {
     proc.stderr?.on('data', (chunk: Buffer) => append(runtime, record, chunk, logFile))
     proc.on('exit', (code) => {
       if (record.status !== 'running') return
+      cleanupTemp()
       logFile.end()
       record.exit_code = code
       record.finished_at = Date.now() / 1000
       record.status = record.stop_reason === 'timeout' ? 'timeout' : code === 0 ? 'finished' : 'failed'
       this.persist()
+      this.syncTask(record, opts.sessionId)
       runtime.proc = null
       runtime.onFinish?.()
       this.finishListener?.(record)
     })
     proc.on('error', (error) => {
+      cleanupTemp()
       record.error = String(error)
       logFile.end()
       record.finished_at = Date.now() / 1000
       record.status = 'failed'
       this.persist()
+      this.syncTask(record, opts.sessionId)
       runtime.proc = null
       runtime.onFinish?.()
       this.finishListener?.(record)
     })
     this.records.push(record)
     this.persist()
+    this.syncTask(record, opts.sessionId)
     if (opts.timeoutMs !== undefined && opts.timeoutMs > 0) {
       setTimeout(() => {
         if (record.status === 'running') this.stop(id, true, 'timeout')

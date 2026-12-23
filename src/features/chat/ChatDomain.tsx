@@ -20,6 +20,9 @@ import { SidebarNav } from '@/features/sidebar-nav/SidebarNav'
 import { openWexoraSettings } from '@/features/sidebar-nav/bridge'
 import { openPage } from '@/features/pages/store'
 import { CommandPalette } from './command-palette'
+import { SessionTabs } from './session-tabs'
+import { openSessionById } from './rpc-bridge'
+import { LogViewer } from './log-viewer'
 import { applyAppearance } from './appearance'
 
 type Status =
@@ -32,6 +35,7 @@ export function ChatDomain(): React.JSX.Element {
   const [status, setStatus] = useState<Status>({ phase: 'booting' })
   const [splashDone, setSplashDone] = useState(false)
   const [onboarding, setOnboarding] = useState(false)
+  const [logsOpen, setLogsOpen] = useState(false)
   const [retryKey, setRetryKey] = useState(0)
 
   /** 启动失败时：让主进程重新解析后端，再重新跑一遍装配。 */
@@ -103,8 +107,10 @@ export function ChatDomain(): React.JSX.Element {
       },
     )
     off = window.wexora?.onBackendReady(() => markBackendDone()) ?? ((): void => undefined)
-    // 顶部「应用」菜单的「打开设置…」。
-    const offSettings = window.wexora?.onOpenSettings(() => openWexoraSettings('模型')) ?? ((): void => undefined)
+    // 顶部「应用」菜单的「打开设置…」/「检查更新」（后者带分区名）。
+    const offSettings =
+      window.wexora?.onOpenSettings((section) => openWexoraSettings(section ?? '模型')) ??
+      ((): void => undefined)
     // 兜底：宿主慢/失败时也不能让启动页一直挂着。
     timer = setTimeout(hideSplash, 25_000)
 
@@ -143,6 +149,28 @@ export function ChatDomain(): React.JSX.Element {
   useEffect(() => {
     applyAppearance()
   }, [])
+
+  // P3-12：命令面板的「查看主进程日志」通过 window 事件打开。
+  useEffect(() => {
+    const open = (): void => setLogsOpen(true)
+    window.addEventListener('wexora:open-logs', open)
+    return () => window.removeEventListener('wexora:open-logs', open)
+  }, [])
+
+  // P3-11：多窗口。新窗口带 `?session=<id>`，装配完成后打开指定会话。
+  useEffect(() => {
+    if (status.phase !== 'ready') return
+    const params = new URLSearchParams(window.location.search)
+    const sessionId = params.get('session')
+    if (sessionId === null || sessionId.length === 0) return
+    // 桥在 chrome.ts 装配时注入；给一次重试窗口。
+    let attempts = 0
+    const timer = window.setInterval(() => {
+      attempts += 1
+      if (openSessionById(sessionId) || attempts >= 20) window.clearInterval(timer)
+    }, 200)
+    return () => window.clearInterval(timer)
+  }, [status.phase])
 
   // 把框架的主题色回报给主进程（窗口背景 / Windows caption 按钮色）。
   // 框架的 ThemePresenter 在主题切换时写 body[data-ds-dark-theme] 与根
@@ -189,6 +217,9 @@ export function ChatDomain(): React.JSX.Element {
       {/* 顶部应用栏（第 1 条 caption + 第 2 条会话标题） */}
       <TopBar />
 
+      {/* P3-4：会话多标签。没有打开的标签时不占高度。 */}
+      <SessionTabs />
+
       {/* 框架的 UI renderer 挂载点：占满顶栏以下的高度 */}
       <div style={{ position: 'relative', flex: 1, minHeight: 0 }}>
         <div ref={hostRef} style={{ position: 'absolute', inset: 0, top: 0 }} />
@@ -196,6 +227,8 @@ export function ChatDomain(): React.JSX.Element {
         <HidePreviewBadge />
         <CommandPalette />
       </div>
+
+      {logsOpen && <LogViewer onClose={() => setLogsOpen(false)} />}
 
       {onboarding && (
         <Onboarding

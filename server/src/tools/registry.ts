@@ -21,9 +21,11 @@
  *     `TOOL_APPROVAL_REQUIRED`，不执行。
  */
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
+import net from 'node:net'
 import { lookup } from 'node:dns/promises'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { SkillService } from '../services/skills.js'
@@ -34,6 +36,8 @@ import { dataDir } from '../store/paths.js'
 import { isHostAllowed } from '../services/networkPolicy.js'
 import { cacheGet, cacheKey, cacheSet, isCacheableTool } from '../services/toolCache.js'
 import { decodeConsoleOutput } from '../utils/console-output.js'
+import { buildToolEnv, mergeToolEnv } from '../services/toolEnv.js'
+import { findSandboxHelper, toolSandboxEnabled } from '../sandbox/helper.js'
 import {
   allowTool,
   checkExecutionGate,
@@ -44,6 +48,8 @@ import {
   type PermissionCategory,
 } from '../services/toolPermissions.js'
 import { unifiedDiff } from '../utils/diff.js'
+import { applyChangesAtomically, opsFromEdits, parsePatch } from './patch.js'
+import { validateToolArgs } from './schema.js'
 
 export interface ToolResult {
   /** 结构化输出（JSON，给程序 / 前端用）。 */
@@ -54,6 +60,8 @@ export interface ToolResult {
   isError?: boolean
   /** 工具级错误码（不是 rpcErrorSchema 的 code）。 */
   error?: { code: string; message: string; details?: Record<string, unknown> }
+  /** 可选：把图片作为图像块回给支持视觉的模型（view_image）。 */
+  image?: { data: string; mimeType: string }
 }
 
 export interface ToolDefinition {
@@ -85,6 +93,31 @@ export interface ToolRegistryOptions {
  * 解析相对路径；未设置时回落到默认工作区（`<dataDir>/workspace`）。
  */
 const TOOL_ROOT = new AsyncLocalStorage<string>()
+
+/**
+ * P1-8：子智能体的写范围（绝对路径列表）。非空时，写类工具只能落在这些
+ * 目录内；越界抛 `WRITE_OUT_OF_SCOPE`。shell 工具不在覆盖范围内（见文档）。
+ */
+const TOOL_WRITE_SCOPE = new AsyncLocalStorage<string[] | undefined>()
+
+/** 在写范围内执行 fn；scope 为空表示不限制。 */
+export function runWithWriteScope<T>(scope: string[] | undefined, fn: () => T): T {
+  return scope === undefined || scope.length === 0 ? fn() : TOOL_WRITE_SCOPE.run(scope, fn)
+}
+
+/** 校验写目标是否落在允许范围内。 */
+function assertWriteAllowed(target: string): void {
+  const scope = TOOL_WRITE_SCOPE.getStore()
+  if (scope === undefined || scope.length === 0) return
+  const resolved = path.resolve(target)
+  const allowed = scope.some((root) => {
+    const base = path.resolve(root)
+    return resolved === base || resolved.startsWith(`${base}${path.sep}`)
+  })
+  if (!allowed) {
+    throw new ToolError('WRITE_OUT_OF_SCOPE', `写入路径超出允许范围：${target}`, { path: target, scope })
+  }
+}
 
 /**
  * 在指定工作区根的上下文里执行 fn。
@@ -173,39 +206,7 @@ function failure(code: string, message: string, details?: Record<string, unknown
  * 简单 object + properties），避免误伤合法但复杂的参数。
  */
 function validateArgs(schema: Record<string, unknown>, args: Record<string, unknown>): string | undefined {
-  if (schema.type !== undefined && schema.type !== 'object') return undefined
-  const required = Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === 'string') : []
-  for (const key of required) {
-    if (!(key in args)) return `工具参数缺少必填字段「${key}」`
-  }
-  const properties = schema.properties
-  if (properties === null || typeof properties !== 'object') return undefined
-  for (const [key, rawSpec] of Object.entries(properties as Record<string, unknown>)) {
-    if (!(key in args)) continue
-    const spec = rawSpec !== null && typeof rawSpec === 'object' ? (rawSpec as Record<string, unknown>) : {}
-    const value = args[key]
-    const type = spec.type
-    if (typeof type === 'string' && !matchesType(value, type)) {
-      return `工具参数「${key}」应为 ${type}，实际为 ${value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value}`
-    }
-    if (Array.isArray(spec.enum) && spec.enum.length > 0 && !spec.enum.includes(value)) {
-      return `工具参数「${key}」取值不在允许范围内：${JSON.stringify(spec.enum)}`
-    }
-  }
-  return undefined
-}
-
-function matchesType(value: unknown, type: string): boolean {
-  switch (type) {
-    case 'string': return typeof value === 'string'
-    case 'number':
-    case 'integer': return typeof value === 'number' && Number.isFinite(value) && (type !== 'integer' || Number.isInteger(value))
-    case 'boolean': return typeof value === 'boolean'
-    case 'array': return Array.isArray(value)
-    case 'object': return value !== null && typeof value === 'object' && !Array.isArray(value)
-    case 'null': return value === null
-    default: return true
-  }
+  return validateToolArgs(schema, args)
 }
 
 function success(output: unknown, content?: string): ToolResult {
@@ -244,6 +245,31 @@ function resolveWithin(root: string, input: string): string {
 /** 文件内容 SHA-256（冲突检测用）。 */
 function hashFile(target: string): string {
   return crypto.createHash('sha256').update(fs.readFileSync(target)).digest('hex')
+}
+
+/** 文件签名（mtime + size），用于 `wait_for_change` 的变化检测。 */
+function statSignature(target: string): string | undefined {
+  try {
+    const stat = fs.statSync(target)
+    return `${stat.mtimeMs}:${stat.size}`
+  } catch {
+    return undefined
+  }
+}
+
+/** TCP 端口探测（`wait_for_change` 用）。 */
+function portProbe(host: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host, port })
+    const done = (ok: boolean): void => {
+      socket.destroy()
+      resolve(ok)
+    }
+    socket.setTimeout(1_000)
+    socket.once('connect', () => done(true))
+    socket.once('timeout', () => done(false))
+    socket.once('error', () => done(false))
+  })
 }
 
 /**
@@ -410,7 +436,25 @@ interface ShellOutcome {
   truncated: boolean
 }
 
-﻿/** 执行一条 shell 命令：超时杀进程树，单路输出有上限。 */
+﻿/**
+ * 把「shell + 命令」翻译成 argv，供 `wexora-sandbox.exe` 直接 `CreateProcess`。
+ *
+ * 返回 undefined 表示该组合无法用 argv 表达（例如 bash / powershell 还没
+ * 生成临时脚本），调用方回退到 `shell: true` 的普通 spawn。
+ */
+function sandboxArgvFor(
+  shell: 'cmd' | 'bash' | 'powershell',
+  command: string,
+  tempFile: string | undefined,
+): string[] | undefined {
+  if (process.platform !== 'win32') return undefined
+  if (shell === 'cmd') return ['cmd', '/c', command]
+  if (tempFile === undefined) return undefined
+  if (shell === 'bash') return ['bash', tempFile]
+  return ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', tempFile]
+}
+
+/** 执行一条 shell 命令：超时杀进程树，单路输出有上限。 */
 function runShell(
   command: string,
   cwd: string,
@@ -418,11 +462,47 @@ function runShell(
   maxOutputBytes: number,
   env: Record<string, string>,
   signal?: AbortSignal,
+  shell: 'cmd' | 'bash' | 'powershell' = 'cmd',
 ): Promise<ShellOutcome> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
       resolve({ stdout: '', stderr: '工具已取消', exitCode: -1, timedOut: false, truncated: false })
       return
+    }
+    // Windows 的 cmd 会把多行命令截断成第一行，而且退出码仍是 0、stdout
+    // 为空 —— 模型会误以为命令执行成功（实测：`python -c "…\n…"` 只跑
+    // 第一行，静默返回空）。cmd 下显式拒绝；需要多行 / Unix 工具时走
+    // bash 或 powershell：把命令写进临时脚本文件再执行，换行和引号都安全。
+    let spawnCommand = command
+    let tempFile: string | undefined
+    if (process.platform === 'win32' && shell === 'bash') {
+      tempFile = path.join(os.tmpdir(), `wexora-shell-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sh`)
+      fs.writeFileSync(tempFile, command, 'utf8')
+      spawnCommand = `bash "${tempFile}"`
+    } else if (process.platform === 'win32' && shell === 'powershell') {
+      tempFile = path.join(os.tmpdir(), `wexora-shell-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.ps1`)
+      fs.writeFileSync(tempFile, command.replace(/\r?\n/g, '\r\n'), 'utf8')
+      spawnCommand = `powershell -NoProfile -ExecutionPolicy Bypass -File "${tempFile}"`
+    } else if (process.platform === 'win32' && /[\r\n]/.test(command)) {
+      resolve({
+        stdout: '',
+        stderr:
+          'Windows 的 cmd 不支持多行命令（只会执行第一行，且不会报错）。' +
+          '请改用 shell:"bash" 或 shell:"powershell"，或先用 write_file 把脚本写入文件再执行。',
+        exitCode: 1,
+        timedOut: false,
+        truncated: false,
+      })
+      return
+    }
+    const cleanup = (): void => {
+      if (tempFile === undefined) return
+      try {
+        fs.unlinkSync(tempFile)
+      } catch {
+        /* 临时脚本已被删 */
+      }
+      tempFile = undefined
     }
     // 先按字节收集，结束时一次性解码：Windows 控制台默认是 GBK（cp936），
     // 直接 toString('utf-8') 会得到大量 U+FFFD；逐 chunk 解码还会切断
@@ -442,14 +522,28 @@ function runShell(
       stderr: decodeConsoleOutput(Buffer.concat(errChunks)),
     })
 
-    const proc = spawn(command, [], {
-      cwd,
-      shell: true,
-      windowsHide: true,
-      detached: process.platform !== 'win32',
-      env: { ...process.env, ...env },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
+    // P0-1：能走 OS 沙箱就走。`wexora-sandbox.exe` 用 Job Object 把整棵
+    // 进程树关进作业，超时 / 停止时不会漏掉孙子进程；参数按 argv 传递，
+    // 不再依赖 `shell: true` 的字符串拼接。
+    const childEnv = mergeToolEnv(buildToolEnv(), env)
+    const sandboxArgv = sandboxArgvFor(shell, command, tempFile)
+    const helper = sandboxArgv === undefined || !toolSandboxEnabled() ? undefined : findSandboxHelper()
+    const proc =
+      helper === undefined || sandboxArgv === undefined
+        ? spawn(spawnCommand, [], {
+            cwd,
+            shell: true,
+            windowsHide: true,
+            detached: process.platform !== 'win32',
+            env: childEnv,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
+        : spawn(helper, ['--cwd', cwd, '--', ...sandboxArgv], {
+            cwd,
+            windowsHide: true,
+            env: childEnv,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
 
     const timer = setTimeout(() => {
       timedOut = true
@@ -460,6 +554,7 @@ function runShell(
         if (settled) return
         settled = true
         clearTimeout(timer)
+        cleanup()
         resolve({ ...flush(), exitCode: -1, timedOut: true, truncated: outTruncated || errTruncated })
       }, 3_000)
     }, timeoutMs)
@@ -495,6 +590,7 @@ function runShell(
       settled = true
       clearTimeout(timer)
       if (fallbackTimer !== undefined) clearTimeout(fallbackTimer)
+      cleanup()
       const { stdout, stderr } = flush()
       resolve({ stdout, stderr: `${stderr}${error.message}`, exitCode: -1, timedOut, truncated: outTruncated || errTruncated })
     })
@@ -503,6 +599,7 @@ function runShell(
       settled = true
       clearTimeout(timer)
       if (fallbackTimer !== undefined) clearTimeout(fallbackTimer)
+      cleanup()
       resolve({ ...flush(), exitCode: code ?? -1, timedOut, truncated: outTruncated || errTruncated })
     })
     // 用户点「停止」时杀整棵进程树，而不是等命令自然结束。
@@ -513,6 +610,7 @@ function runShell(
         fallbackTimer = setTimeout(() => {
           if (settled) return
           settled = true
+          cleanup()
           const { stdout, stderr } = flush()
           resolve({ stdout, stderr: `${stderr}\n工具已取消`, exitCode: -1, timedOut: false, truncated: outTruncated || errTruncated })
         }, 3_000)
@@ -614,6 +712,39 @@ interface WebResult {
 }
 
 /** 抓取一个 http/https 页面，输出有上限；默认拒绝内网地址，且逐跳校验重定向。 */
+/**
+ * 用真实浏览器渲染页面（P2-8）。
+ *
+ * 走 `browserCdp` 的持久化 profile：用户登录一次之后，agent 抓需要登录的
+ * 页面也能拿到内容。SSRF 校验与 `fetchWeb` 一致（每一跳都查）。
+ */
+async function fetchRendered(targetUrl: string, maxChars: number, timeoutMs: number): Promise<string> {
+  let parsed: URL
+  try {
+    parsed = new URL(targetUrl)
+  } catch {
+    throw new ToolError('INVALID_ARGUMENTS', `无效的 URL：${targetUrl}`)
+  }
+  await assertPublicUrl(parsed)
+  if (!isHostAllowed(parsed.hostname)) {
+    throw new ToolError('NETWORK_NOT_ALLOWED', `域名不在 allowlist 内：${parsed.hostname}`, { host: parsed.hostname })
+  }
+  const { withBrowser } = await import('../services/browserCdp.js')
+  return await withBrowser(async (browser) => {
+    await browser.navigate(parsed.toString())
+    // 等 DOM ready。SPA 的首屏渲染可能更晚，这里再给一个固定的宽限。
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      const state = await browser.evaluate('document.readyState')
+      if (state === 'complete' || state === 'interactive') break
+      if (Date.now() >= deadline) break
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    const text = await browser.pageText()
+    return text.length > maxChars ? text.slice(0, maxChars) : text
+  })
+}
+
 async function fetchWeb(targetUrl: string, maxChars: number, timeoutMs: number): Promise<WebResult> {
   let parsed: URL
   try {
@@ -757,15 +888,60 @@ async function searchWeb(query: string, topK: number): Promise<{ provider: strin
     throw new ToolError('SEARCH_PROVIDER_UNCONFIGURED', `未知的搜索 provider：${provider}`)
   }
   const endpoint = process.env.WEXORA_WEB_SEARCH_URL ?? 'https://html.duckduckgo.com/html/'
-  const response = await fetch(endpoint, {
-    method: 'POST',
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      signal: AbortSignal.timeout(DEFAULT_WEB_TIMEOUT_MS),
+      headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'Wexora-agent/0.1 (+local)' },
+      body: new URLSearchParams({ q: query }).toString(),
+    })
+    if (!response.ok) throw new ToolError('WEB_SEARCH_FAILED', `搜索返回 HTTP ${response.status}`)
+    const html = await response.text()
+    return { provider: 'duckduckgo', results: parseDuckDuckGo(html, topK) }
+  } catch (error) {
+    // DuckDuckGo 在国内常被墙 / 反爬；自动回退到 Bing HTML，保证研究类
+    // 任务至少有一条可用的检索路径。
+    const fallback = await searchBing(query, topK)
+    if (fallback.length > 0) return { provider: 'bing', results: fallback }
+    if (error instanceof ToolError) throw error
+    throw new ToolError('WEB_SEARCH_FAILED', `搜索失败：${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/** Bing HTML 端点解析（DuckDuckGo 不可用时的回退）。 */
+async function searchBing(query: string, topK: number): Promise<SearchHit[]> {
+  const url = new URL('https://www.bing.com/search')
+  url.searchParams.set('q', query)
+  url.searchParams.set('count', String(Math.min(30, Math.max(5, topK * 2))))
+  const response = await fetch(url.toString(), {
     signal: AbortSignal.timeout(DEFAULT_WEB_TIMEOUT_MS),
-    headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'Wexora-agent/0.1 (+local)' },
-    body: new URLSearchParams({ q: query }).toString(),
+    headers: {
+      accept: 'text/html',
+      'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+    },
   })
-  if (!response.ok) throw new ToolError('WEB_SEARCH_FAILED', `搜索返回 HTTP ${response.status}`)
-  const html = await response.text()
-  return { provider: 'duckduckgo', results: parseDuckDuckGo(html, topK) }
+  if (!response.ok) return []
+  return parseBing(await response.text(), topK)
+}
+
+function parseBing(html: string, topK: number): SearchHit[] {
+  const results: SearchHit[] = []
+  const blockRe = /<li class="b_algo"[\s\S]*?<\/li>/gi
+  for (;;) {
+    const match = blockRe.exec(html)
+    if (match === null) break
+    const block = match[0]
+    const anchor = block.match(/<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/)
+    if (anchor === null) continue
+    const href = anchor[1].replace(/&amp;/g, '&')
+    const title = htmlToText(anchor[2]).trim()
+    if (href.length === 0 || title.length === 0) continue
+    const snippetMatch = block.match(/<p[^>]*>([\s\S]*?)<\/p>/)
+    results.push({ title, url: href, snippet: snippetMatch === null ? '' : htmlToText(snippetMatch[1]).trim() })
+    if (results.length >= topK) break
+  }
+  return results
 }
 
 /** DuckDuckGo HTML 端点解析（免 key）。 */
@@ -885,13 +1061,28 @@ export class ToolRegistry implements ToolRunner {
     return TOOL_ROOT.getStore() ?? this.root
   }
 
-  /** 注册（同名覆盖）。动态注册的工具同时进白名单。 */
-  register(tool: ToolDefinition): void {
+  /**
+   * 注册工具。
+   *
+   * - 同名冲突默认**不覆盖**：服务端内置工具（web_search / todo_write 等）
+   *   优先于 cordis 插件注册的同名工具。dsh-tool-web / dsh-tool-todo 用的是
+   *   `parameters` 而不是 `inputSchema`，直接覆盖会让 `validateArgs` 读到
+   *   undefined，报「Cannot read properties of undefined (reading 'type')」。
+   * - 插件需要覆盖时显式传 `{ overwrite: true }`。
+   */
+  register(tool: ToolDefinition, options: { overwrite?: boolean } = {}): void {
+    if (this.tools.has(tool.name) && options.overwrite !== true) return
+    // 兼容 cordis 的 `parameters` 字段（dsh-tool-* 插件用这套命名）。
+    const inputSchema =
+      tool.inputSchema ??
+      (tool as unknown as { parameters?: Record<string, unknown> }).parameters ??
+      { type: 'object', properties: {} }
     // 描述归一化（P3-02）：去首尾空白、折叠连续空白、限长，避免模型被
     // 超长 / 带换行的描述干扰。
     const description = tool.description.replace(/\s+/g, ' ').trim().slice(0, 4_000)
     this.tools.set(tool.name, {
       ...tool,
+      inputSchema,
       description,
       schemaVersion: tool.schemaVersion ?? 1,
     })
@@ -959,16 +1150,17 @@ export class ToolRegistry implements ToolRunner {
       return failure('UNKNOWN_TOOL', `未知工具：${name}`, { tool: name })
     }
     allowTool(name)
+    // 入参校验放在审批闸门之前：模型常传错字段名 / 类型（例如
+    // `todo_write {}`、`web_search {}`），如果先弹审批，用户会为一个
+    // 注定失败、甚至没有参数的调用点「允许」。先校验，错误以 isError
+    // 回给模型，让它自行纠正后再调一次。
+    const invalid = tool.inputSchema === undefined ? undefined : validateArgs(tool.inputSchema, args ?? {})
+    if (invalid !== undefined) {
+      return failure('INVALID_TOOL_ARGS', invalid, { tool: name })
+    }
     const gate = checkExecutionGate(name, undefined, args)
     if (!gate.ok) {
       return failure(str(gate.code), str(gate.message), gate.details)
-    }
-    // 入参校验：模型常传错字段名 / 类型，放行到工具内部会得到含糊的
-    // 运行时错误。这里按 inputSchema 的 required / type 做基础校验，
-    // 错误以 isError 回给模型，让它自行纠正后再调一次。
-    const invalid = validateArgs(tool.inputSchema, args ?? {})
-    if (invalid !== undefined) {
-      return failure('INVALID_TOOL_ARGS', invalid, { tool: name })
     }
     // 幂等读工具短 TTL 缓存；写 / 执行类不缓存。
     const key = isCacheableTool(name) ? cacheKey(name, args ?? {}) : undefined
@@ -989,11 +1181,29 @@ export class ToolRegistry implements ToolRunner {
     }
   }
 
+  /**
+   * 把工具入参路径解析到当前工作区根内（越界抛 ToolError）。
+   * index.ts 里注册的 office / chart / image / calendar / email 等工具
+   * 都走这里，避免模型用 `..\..\Windows\...` 写到工作区外。
+   */
+  resolvePath(input: string): string {
+    return resolveWithin(this.effectiveRoot(), str(input))
+  }
+
+  /**
+   * 当前工具调用的工作区根（P0-3：git 工具需要仓库根）。
+   *
+   * `resolvePath('')` 会因「path 不能为空」抛错，这里给一个只读出口。
+   */
+  workspaceRoot(): string {
+    return this.effectiveRoot()
+  }
+
   /** 只校验入参，不执行（P3-05 预检）。 */
   validate(name: string, args: Record<string, unknown>): { ok: boolean; error?: string } {
     const tool = this.tools.get(name)
     if (tool === undefined) return { ok: false, error: `未知工具：${name}` }
-    const invalid = validateArgs(tool.inputSchema, args ?? {})
+    const invalid = tool.inputSchema === undefined ? undefined : validateArgs(tool.inputSchema, args ?? {})
     return invalid === undefined ? { ok: true } : { ok: false, error: invalid }
   }
 
@@ -1023,7 +1233,7 @@ export class ToolRegistry implements ToolRunner {
         effects: [],
       }
     }
-    const invalid = validateArgs(tool.inputSchema, args ?? {})
+    const invalid = tool.inputSchema === undefined ? undefined : validateArgs(tool.inputSchema, args ?? {})
     const gate = checkExecutionGate(name, undefined, args)
     const effects: string[] = []
     let diff: string | undefined
@@ -1096,7 +1306,14 @@ export class ToolRegistry implements ToolRunner {
         inputSchema: tool.inputSchema,
         run: async (args) => {
           const result = await this.mcp.callTool(id, tool.name, args, currentToolSignal())
-          return { output: result, content: stringify(result) }
+          const normalized = normalizeMcpResult(result)
+          return {
+            output: normalized.output,
+            content: normalized.content,
+            ...(normalized.isError
+              ? { isError: true, error: { code: 'MCP_TOOL_ERROR', message: normalized.content.slice(0, 500) } }
+              : {}),
+          }
         },
       })
     }
@@ -1137,7 +1354,10 @@ export class ToolRegistry implements ToolRunner {
 
     this.register({
       name: 'job_start',
-      description: '在后台启动一个命令，立刻返回任务 id；用 job_output 读输出。',
+      description:
+        '在后台启动一个命令，立刻返回任务 id；用 job_output 读输出。' +
+        '参数: command（必填）；cwd / name / timeout_ms / shell（cmd / bash / powershell）可选。' +
+        'Windows 下 cmd 只支持单行；多行 / Unix 工具用 shell:"bash"。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1145,13 +1365,23 @@ export class ToolRegistry implements ToolRunner {
           cwd: { type: 'string', description: '工作目录（可选）' },
           name: { type: 'string', description: '任务名（可选）' },
           timeout_ms: { type: 'number', description: '超时毫秒（可选）' },
+          shell: { type: 'string', enum: ['cmd', 'bash', 'powershell'], description: 'Windows 下默认 cmd；多行 / Unix 工具用 bash' },
         },
         required: ['command'],
       },
       run: async (args) => {
-        const job = this.jobs.start(str(args.command), str(args.cwd), {
+        const command = str(args.command).trim()
+        const shell = args.shell === 'bash' || args.shell === 'powershell' ? args.shell : 'cmd'
+        if (process.platform === 'win32' && shell === 'cmd' && /[\r\n]/.test(command)) {
+          throw new ToolError(
+            'INVALID_ARGUMENTS',
+            'Windows 的 cmd 不支持多行命令（只会执行第一行，且不会报错）。请传 shell:"bash" 或 shell:"powershell"，或先用 write_file 把脚本写入文件。',
+          )
+        }
+        const job = this.jobs.start(command, str(args.cwd), {
           ...(args.name === undefined ? {} : { name: str(args.name) }),
           ...(args.timeout_ms === undefined ? {} : { timeoutMs: num(args.timeout_ms, 0) }),
+          shell,
         })
         return success({ id: job.id, status: job.status }, `已启动后台任务 ${job.id}`)
       },
@@ -1286,12 +1516,55 @@ export class ToolRegistry implements ToolRunner {
         } finally {
           fs.closeSync(handle)
         }
-        if (buffer.includes(0)) throw new ToolError('NOT_A_TEXT_FILE', '二进制文件无法按文本读取', { path: target })
+        if (buffer.includes(0)) throw new ToolError('NOT_A_TEXT_FILE', '二进制文件无法按文本读取；图片请改用 view_image', { path: target })
         const text = buffer.toString('utf-8')
         const end = start + length
         const truncated = end < size
         const content = truncated ? `${text}\n... (已读 ${start}-${end} / ${size} 字节，用 offset=${end} 续读)` : text
         return success({ path: target, offset: start, bytes: length, total_bytes: size, truncated }, content)
+      },
+    })
+
+    this.register({
+      name: 'view_image',
+      description:
+        '读取工作区内的图片（PNG / JPEG / WebP / GIF）并作为图像块回给支持视觉的模型；适合查看设计稿、截图、海报。' +
+        '参数: path（相对工作区根）。单张上限 8MB。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '图片路径，相对于工作区根目录' },
+        },
+        required: ['path'],
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const target = resolveWithin(this.effectiveRoot(), str(args.path))
+        if (!isFile(target)) throw new ToolError('FILE_NOT_FOUND', `文件不存在：${target}`, { path: str(args.path) })
+        const stat = fs.statSync(target)
+        if (stat.size > 8 * 1024 * 1024) {
+          throw new ToolError('IMAGE_TOO_LARGE', `图片超过 8MB 限制：${target}`, { bytes: stat.size })
+        }
+        const ext = path.extname(target).toLowerCase()
+        const mimeType =
+          ext === '.png'
+            ? 'image/png'
+            : ext === '.jpg' || ext === '.jpeg'
+              ? 'image/jpeg'
+              : ext === '.webp'
+                ? 'image/webp'
+                : ext === '.gif'
+                  ? 'image/gif'
+                  : ''
+        if (mimeType.length === 0) {
+          throw new ToolError('UNSUPPORTED_IMAGE', `不支持的图片格式：${ext.length > 0 ? ext : '(无扩展名)'}`, { path: target })
+        }
+        const data = fs.readFileSync(target).toString('base64')
+        return {
+          output: { path: target, mimeType, bytes: stat.size },
+          content: `已读取图片 ${target}（${stat.size} 字节，${mimeType}）`,
+          image: { data, mimeType },
+        }
       },
     })
 
@@ -1312,17 +1585,24 @@ export class ToolRegistry implements ToolRunner {
       },
       run: async (args) => {
         const target = resolveWithin(this.effectiveRoot(), str(args.path))
+        assertWriteAllowed(target)
         assertNoConflict(target, args)
         const content = str(args.content)
         const bytes = Buffer.byteLength(content, 'utf-8')
         if (bytes > MAX_WRITE_BYTES) {
           throw new ToolError('WRITE_TOO_LARGE', `内容超过 ${MAX_WRITE_BYTES} 字节限制`, { bytes })
         }
-        fs.mkdirSync(path.dirname(target), { recursive: true })
-        if (Boolean(args.append)) fs.appendFileSync(target, content, 'utf-8')
-        else fs.writeFileSync(target, content, 'utf-8')
+        // P2-2：走原子写（临时文件 + rename），中途失败不会留下半截文件。
+        const append = Boolean(args.append)
+        try {
+          applyChangesAtomically(this.effectiveRoot(), [
+            append ? { path: str(args.path), append: content } : { path: str(args.path), content },
+          ], (input) => resolveWithin(this.effectiveRoot(), input))
+        } catch (error) {
+          throw new ToolError('WRITE_FAILED', error instanceof Error ? error.message : String(error), { path: target })
+        }
         return success(
-          { path: target, bytes, chars: content.length, append: Boolean(args.append) },
+          { path: target, bytes, chars: content.length, append },
           `已写入 ${target}（${content.length} 字符）`,
         )
       },
@@ -1348,6 +1628,7 @@ export class ToolRegistry implements ToolRunner {
       },
       run: async (args) => {
         const target = resolveWithin(this.effectiveRoot(), str(args.path))
+        assertWriteAllowed(target)
         if (!isFile(target)) throw new ToolError('FILE_NOT_FOUND', `文件不存在：${target}`, { path: str(args.path) })
         assertNoConflict(target, args)
         const oldString = str(args.old_string)
@@ -1361,8 +1642,142 @@ export class ToolRegistry implements ToolRunner {
           throw new ToolError('OLD_STRING_AMBIGUOUS', `old_string 出现 ${count} 次，需提供 replace_all=true 或更精确的片段`, { count })
         }
         const updated = replaceAll ? text.split(oldString).join(newString) : text.replace(oldString, newString)
-        fs.writeFileSync(target, updated, 'utf-8')
+        // P2-2：原子写，避免写到一半失败留下半截文件。
+        try {
+          applyChangesAtomically(
+            this.effectiveRoot(),
+            [{ path: str(args.path), content: updated }],
+            (input) => resolveWithin(this.effectiveRoot(), input),
+          )
+        } catch (error) {
+          throw new ToolError('EDIT_FAILED', error instanceof Error ? error.message : String(error), { path: target })
+        }
         return success({ path: target, replacements: replaceAll ? count : 1 }, `已替换 ${replaceAll ? count : 1} 处内容于 ${target}`)
+      },
+    })
+
+    this.register({
+      name: 'apply_patch',
+      description:
+        '一次提交多个文件的变更，原子落盘（任一块失败则全部回滚）。两种输入二选一：' +
+        'patch（Codex 风格补丁文本，`*** Begin Patch` … `*** End Patch`，支持 Update/Add/Delete File 与 @@ 块）；' +
+        '或 edits（数组，每项 {path, old_string, new_string, replace_all?} 或 {path, content} 或 {path, delete:true}）。' +
+        '适合跨文件重构：比逐个 edit_file 更快，也不会留下改了一半的工作区。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          patch: { type: 'string', description: 'Codex 风格补丁文本' },
+          edits: {
+            type: 'array',
+            description: '结构化变更列表',
+            items: {
+              type: 'object',
+              properties: {
+                path: { type: 'string' },
+                old_string: { type: 'string' },
+                new_string: { type: 'string' },
+                replace_all: { type: 'boolean' },
+                content: { type: 'string' },
+                delete: { type: 'boolean' },
+              },
+              required: ['path'],
+              additionalProperties: false,
+            },
+          },
+        },
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const root = this.effectiveRoot()
+        const patchText = str(args.patch)
+        const ops = patchText.trim().length > 0 ? parsePatch(patchText).ops : opsFromEdits(args.edits)
+        if (ops.length === 0) {
+          throw new ToolError('INVALID_ARGUMENTS', 'patch 或 edits 至少需要一个有效变更')
+        }
+        if (ops.length > 200) {
+          throw new ToolError('TOO_MANY_CHANGES', `一次最多 200 个变更，当前 ${ops.length}`, { count: ops.length })
+        }
+        // 逐条校验路径与写范围，全部通过才落盘。
+        const resolve = (input: string): string => {
+          const target = resolveWithin(root, input)
+          assertWriteAllowed(target)
+          return target
+        }
+        try {
+          const { changes } = applyChangesAtomically(root, ops, resolve)
+          const diffs = changes
+            .filter((change) => change.before !== change.after)
+            .map((change) => unifiedDiff(change.before, change.after).diff)
+            .filter((diff) => diff.length > 0)
+          return success(
+            {
+              files: changes.map((change) => ({
+                path: change.target,
+                existed: change.existed,
+                deleted: change.op.delete === true,
+              })),
+              diffs,
+            },
+            `已应用 ${changes.length} 个文件的变更${diffs.length === 0 ? '' : `\n${diffs.join('\n')}`}`,
+          )
+        } catch (error) {
+          throw new ToolError('PATCH_FAILED', error instanceof Error ? error.message : String(error))
+        }
+      },
+    })
+
+    this.register({
+      name: 'wait_for_change',
+      description:
+        '等待某个条件成立，成立或超时后返回。用于「启动 dev server 后等端口就绪」「等构建产物生成」。' +
+        '三种条件二选一：path（文件 mtime / 大小变化）、port（TCP 端口可连接）、process（进程退出，传 pid）。' +
+        '参数: path / port / host（默认 127.0.0.1）/ timeout_ms（默认 30000，上限 300000）/ interval_ms（默认 500）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '要监视的文件（相对工作区根）' },
+          port: { type: 'number', description: '要等待的 TCP 端口' },
+          host: { type: 'string', description: '端口所在主机，默认 127.0.0.1' },
+          timeout_ms: { type: 'number', description: '超时毫秒，默认 30000' },
+          interval_ms: { type: 'number', description: '轮询间隔，默认 500' },
+        },
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const timeoutMs = clamp(num(args.timeout_ms, 30_000), 100, MAX_SHELL_TIMEOUT_MS)
+        const intervalMs = clamp(num(args.interval_ms, 500), 50, 10_000)
+        const target = typeof args.path === 'string' && args.path.trim().length > 0 ? resolveWithin(this.effectiveRoot(), args.path) : undefined
+        const port = typeof args.port === 'number' ? args.port : undefined
+        const host = typeof args.host === 'string' && args.host.trim().length > 0 ? args.host.trim() : '127.0.0.1'
+        if (target === undefined && port === undefined) {
+          throw new ToolError('INVALID_ARGUMENTS', 'path 或 port 至少提供一个')
+        }
+        const started = Date.now()
+        const initial = target === undefined ? undefined : statSignature(target)
+        const probe = async (): Promise<boolean> => {
+          if (target !== undefined) {
+            const next = statSignature(target)
+            if (next === undefined || initial === undefined) return next !== undefined && initial === undefined
+            return next !== initial
+          }
+          return portProbe(host, port as number)
+        }
+        for (;;) {
+          if (await probe()) {
+            return success(
+              { waited_ms: Date.now() - started, path: target, port },
+              `条件已成立（等待 ${Date.now() - started}ms）`,
+            )
+          }
+          if (Date.now() - started >= timeoutMs) {
+            throw new ToolError('WAIT_TIMEOUT', `等待超时（${timeoutMs}ms）`, {
+              path: target,
+              port,
+              waited_ms: Date.now() - started,
+            })
+          }
+          await new Promise((resolve) => setTimeout(resolve, intervalMs))
+        }
       },
     })
 
@@ -1532,7 +1947,11 @@ export class ToolRegistry implements ToolRunner {
       description:
         '在工作区内执行一条 shell 命令，返回 stdout / stderr / 退出码。' +
         '参数: command（必填）；cwd（可选，相对工作区根）；timeout_ms（可选，默认 60000，上限 300000）；' +
-        'max_output_bytes（可选，默认 60000）；env（可选，附加环境变量）。此操作需要人工审批。',
+        'max_output_bytes（可选，默认 60000）；env（可选，附加环境变量）；' +
+        'shell（可选：cmd / bash / powershell，默认 cmd）；' +
+        'background（可选，true 时转后台任务并立刻返回 job_id，用 job_output 轮询）。' +
+        'Windows 下 cmd 只支持单行；需要多行脚本或 grep/tail 等 Unix 工具时传 shell:"bash"，' +
+        'PowerShell 脚本传 shell:"powershell"。此操作需要人工审批。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1541,6 +1960,8 @@ export class ToolRegistry implements ToolRunner {
           timeout_ms: { type: 'number', description: '超时毫秒，默认 60000', minimum: 1 },
           max_output_bytes: { type: 'integer', description: '单路输出上限，默认 60000', minimum: 1 },
           env: { type: 'object', description: '附加环境变量（键值均为字符串）', additionalProperties: { type: 'string' } },
+          shell: { type: 'string', enum: ['cmd', 'bash', 'powershell'], description: 'Windows 下默认 cmd；多行 / Unix 工具用 bash' },
+          background: { type: 'boolean', description: '转后台任务（长构建 / 测试 / 服务），立刻返回 job_id' },
         },
         required: ['command'],
         additionalProperties: false,
@@ -1551,17 +1972,39 @@ export class ToolRegistry implements ToolRunner {
         if (command.includes('\u0000')) throw new ToolError('INVALID_ARGUMENTS', 'command 含非法字符')
         const cwd = resolveWithin(this.effectiveRoot(), str(args.cwd) || '.')
         if (!isDir(cwd)) throw new ToolError('PATH_NOT_FOUND', `工作目录不存在：${cwd}`, { path: str(args.cwd) })
+        const shell = args.shell === 'bash' || args.shell === 'powershell' ? args.shell : 'cmd'
+        // P2-4：长任务统一入口。`background: true` 直接转后台任务，agent 用
+        // job_output 轮询，不必把 300s 的同步上限当成硬天花板。
+        if (args.background === true) {
+          if (process.platform === 'win32' && shell === 'cmd' && /[\r\n]/.test(command)) {
+            throw new ToolError(
+              'INVALID_ARGUMENTS',
+              'Windows 的 cmd 不支持多行命令。请传 shell:"bash" 或 shell:"powershell"。',
+            )
+          }
+          const job = this.jobs.start(command, str(args.cwd), {
+            ...(args.timeout_ms === undefined ? {} : { timeoutMs: num(args.timeout_ms, 0) }),
+            shell,
+          })
+          return success(
+            { job_id: job.id, status: job.status, command, cwd },
+            `已转后台任务 ${job.id}（用 job_output 读取输出）`,
+          )
+        }
         const timeoutMs = clamp(num(args.timeout_ms, DEFAULT_SHELL_TIMEOUT_MS), 1, MAX_SHELL_TIMEOUT_MS)
         const maxOutput = clamp(num(args.max_output_bytes, DEFAULT_SHELL_OUTPUT_BYTES), 1, MAX_SHELL_OUTPUT_BYTES)
         const env: Record<string, string> = {}
         if (args.env !== undefined && typeof args.env === 'object' && args.env !== null && !Array.isArray(args.env)) {
           for (const [key, value] of Object.entries(args.env as Record<string, unknown>)) env[key] = str(value)
         }
-        const outcome = await runShell(command, cwd, timeoutMs, maxOutput, env, currentToolSignal())
+        const outcome = await runShell(command, cwd, timeoutMs, maxOutput, env, currentToolSignal(), shell)
         const isError = outcome.timedOut || outcome.exitCode !== 0
         const errorMessage = outcome.timedOut ? `命令超时（${timeoutMs}ms）` : `命令退出码 ${outcome.exitCode}`
         let content = [outcome.stdout, outcome.stderr].filter((part) => part.length > 0).join('\n')
         if (isError && content.trim().length === 0) content = errorMessage
+        // 成功但无输出：明确告诉模型「执行了、没输出」，避免它把空结果
+        // 当成调用失败或静默跳过。
+        if (!isError && content.trim().length === 0) content = '（命令执行成功，无输出）'
         return {
           output: {
             command,
@@ -1591,13 +2034,15 @@ export class ToolRegistry implements ToolRunner {
       name: 'web_fetch',
       description:
         '读取一个网页的正文（HTML 自动转纯文本）。参数: url（必填，http/https）；max_chars（可选，默认 20000）；' +
-        'timeout_ms（可选，默认 20000）。默认拒绝内网 / 回环地址。此操作需要人工审批。',
+        'timeout_ms（可选，默认 20000）；render（可选，true 时用真实浏览器渲染，适合 SPA / 需要登录态的页面）。' +
+        '默认拒绝内网 / 回环地址。此操作需要人工审批。',
       inputSchema: {
         type: 'object',
         properties: {
           url: { type: 'string', description: '要读取的网页地址' },
           max_chars: { type: 'integer', minimum: 1 },
           timeout_ms: { type: 'number', minimum: 1 },
+          render: { type: 'boolean', description: '用真实浏览器渲染（SPA / 登录态），默认 false' },
         },
         required: ['url'],
         additionalProperties: false,
@@ -1607,6 +2052,16 @@ export class ToolRegistry implements ToolRunner {
         if (url.length === 0) throw new ToolError('INVALID_ARGUMENTS', 'url 不能为空')
         const maxChars = clamp(num(args.max_chars, DEFAULT_WEB_CHARS), 1, MAX_WEB_CHARS)
         const timeoutMs = clamp(num(args.timeout_ms, DEFAULT_WEB_TIMEOUT_MS), 1, MAX_WEB_TIMEOUT_MS)
+        // P2-8：render=true 走 CDP。复用持久化 profile，用户登录一次之后
+        // agent 抓需要登录的页面也能拿到内容。
+        if (args.render === true) {
+          try {
+            const text = await fetchRendered(url, maxChars, timeoutMs)
+            return success({ url, text, bytes: text.length, truncated: text.length >= maxChars, rendered: true }, text)
+          } catch (error) {
+            throw new ToolError('RENDER_FAILED', error instanceof Error ? error.message : String(error), { url })
+          }
+        }
         const page = await fetchWeb(url, maxChars, timeoutMs)
         const content = page.truncated ? `${page.text}\n... (已截断，共 ${page.bytes} 字节)` : page.text
         return success(page, content)
@@ -1616,8 +2071,9 @@ export class ToolRegistry implements ToolRunner {
     this.register({
       name: 'web_search',
       description:
-        '在互联网上搜索信息，返回标题 / 链接 / 摘要。参数: query（必填）；top_k（可选，默认 5，最多 20）。' +
-        'provider 由 WEXORA_WEB_SEARCH_PROVIDER 决定（duckduckgo 免 key / endpoint 自定义 JSON / none）。此操作需要人工审批。',
+        '在互联网上搜索信息，返回标题 / 链接 / 摘要。参数: query（必填，例如 {"query":"关键词"}）；top_k（可选，默认 5，最多 20）。' +
+        'provider 由 WEXORA_WEB_SEARCH_PROVIDER 决定（duckduckgo 免 key / endpoint 自定义 JSON / none）；' +
+        'duckduckgo 失败时自动回退 Bing HTML。此操作需要人工审批。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1692,6 +2148,48 @@ function stringify(value: unknown): string {
   }
 }
 
+/**
+ * P6-09：MCP 工具结果归一化。
+ *
+ * MCP `tools/call` 的返回是 `{ content: [{type:'text'|'image'|'resource'}], isError?, structuredContent? }`，
+ * 直接 `JSON.stringify` 会让模型看到一坨协议壳。这里把 text 块拼成正文，
+ * image / resource 给可读标记，`isError` 透传成工具级错误。
+ */
+export function normalizeMcpResult(result: unknown): { output: unknown; content: string; isError: boolean } {
+  if (result === null || typeof result !== 'object') {
+    return { output: result, content: stringify(result), isError: false }
+  }
+  const record = result as Record<string, unknown>
+  const parts: string[] = []
+  if (Array.isArray(record.content)) {
+    for (const item of record.content) {
+      if (item === null || typeof item !== 'object') continue
+      const block = item as Record<string, unknown>
+      if (block.type === 'text' && typeof block.text === 'string') {
+        parts.push(block.text)
+      } else if (block.type === 'image') {
+        parts.push(`[image ${String(block.mimeType ?? 'unknown')}]`)
+      } else if (block.type === 'resource') {
+        const resource = block.resource as Record<string, unknown> | undefined
+        const uri = typeof resource?.uri === 'string' ? resource.uri : ''
+        const text = typeof resource?.text === 'string' ? resource.text : ''
+        parts.push(text.length > 0 ? text : `[resource ${uri}]`)
+      } else if (typeof block.text === 'string') {
+        parts.push(block.text)
+      }
+    }
+  }
+  if (parts.length === 0 && record.structuredContent !== undefined) {
+    parts.push(stringify(record.structuredContent))
+  }
+  const text = parts.join('\n')
+  return {
+    output: result,
+    content: text.length > 0 ? text : stringify(result),
+    isError: record.isError === true,
+  }
+}
+
 /** MCP 工具名 -> 注册名（server / tool 里的空白与分隔符收成下划线）。 */
 /** 工具分组（P3-03）：按名称前缀推断，插件/MCP 可显式覆盖。 */
 function groupOf(name: string): string {
@@ -1699,7 +2197,7 @@ function groupOf(name: string): string {
   if (name.startsWith('job_') || name === 'run_command') return 'shell'
   if (name.startsWith('workflow_')) return 'automation'
   if (name.startsWith('web_')) return 'network'
-  if (name === 'read_file' || name === 'write_file' || name === 'edit_file' || name === 'list_dir' || name === 'glob' || name === 'search_text') {
+  if (name === 'read_file' || name === 'view_image' || name === 'write_file' || name === 'edit_file' || name === 'list_dir' || name === 'glob' || name === 'search_text') {
     return 'files'
   }
   if (name === 'todo_write' || name === 'ask_user_question' || name === 'plan_mode' || name === 'goal' || name === 'json_mode' || name === 'json_output' || name === 'task' || name === 'memory_remember') {

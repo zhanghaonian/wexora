@@ -1,0 +1,71 @@
+#!/bin/sh
+# Wexora pre-push 门禁（P5-3）。
+#
+# pre-commit 跑四道静态检查；这里跑**按改动面选择**的测试。
+# 全量测试太慢会逼人 --no-verify，所以只跑与改动相关的部分。
+#
+# 启用方式（新 clone 后第一件事）：
+#   git config core.hooksPath .githooks
+set -e
+
+echo "==> pre-push: 计算改动面"
+
+# 上游分支：优先 @{push}，没有则 @{upstream}，都没有则比 origin/main。
+UPSTREAM=$(git rev-parse --abbrev-ref --symbolic-full-name '@{push}' 2>/dev/null \
+  || git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null \
+  || echo 'origin/main')
+BASE=$(git merge-base HEAD "$UPSTREAM" 2>/dev/null || echo '')
+
+if [ -z "$BASE" ]; then
+  echo "    找不到上游分支，跑全量验证"
+  CHANGED="all"
+else
+  CHANGED=$(git diff --name-only "$BASE"..HEAD)
+fi
+
+has() { echo "$CHANGED" | grep -qE "$1"; }
+
+echo "==> pre-push: 静态检查"
+node scripts/check-layer-boundary.mjs
+node scripts/check-protocol-compat.mjs
+node scripts/check-closure.mjs
+npx tsc -p server/tsconfig.json --noEmit
+npx tsc -p tsconfig.json --noEmit
+
+echo "==> pre-push: 文档链接"
+node scripts/check-docs.mjs
+
+# 后端改动：跑与改动域相关的验证脚本。
+if [ "$CHANGED" = "all" ] || has '^server/src/'; then
+  echo "==> pre-push: 后端验证"
+  for script in \
+    verify-tools.mjs \
+    verify-agent-extras.mjs \
+    verify-plugin-sandbox.mjs \
+    verify-audit-chain.mjs \
+    verify-git.mjs \
+    verify-tool-sandbox.mjs \
+    verify-p1-protocols.mjs \
+    verify-p1-session.mjs \
+    verify-p2-tools.mjs \
+    verify-p2-mcp.mjs \
+    verify-p4.mjs
+  do
+    if [ -f "server/scripts/$script" ]; then
+      echo "    $script"
+      node "server/scripts/$script" >/dev/null
+    fi
+  done
+fi
+
+# 前端改动：只跑类型检查（已在上面），不跑 vite build（太慢）。
+if [ "$CHANGED" = "all" ] || has '^src/'; then
+  echo "==> pre-push: 前端类型检查已通过"
+fi
+
+# 壳改动：类型检查（已在上面）。
+if [ "$CHANGED" = "all" ] || has '^shell/'; then
+  echo "==> pre-push: 壳类型检查已通过"
+fi
+
+echo "==> pre-push: 全部通过"

@@ -9,6 +9,7 @@
 
 import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
 import { MCPSKILLS_NS, en, zh } from './locales'
+import { primeMarket } from './marketStore'
 import {
   buildMcpSkillsHost,
   mcpSkillsCallFromConnectionOrOrigin,
@@ -40,4 +41,8 @@ export const inject = ['connection', 'locale'] as const
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(MCPSKILLS_NS, 'zh', zh), 'wexora-mcp-skills: zh dictionaries')
   ctx.effect(() => ctx.locale.register(MCPSKILLS_NS, 'en', en), 'wexora-mcp-skills: en dictionaries')
+  // 启动预热：等装配完成后再拉首屏，用户点进「MCP 与技能」时直接有数据。
+  const host = buildHost(ctx)
+  const timer = setTimeout(() => primeMarket(host), 1200)
+  ctx.effect(() => () => clearTimeout(timer), 'wexora-mcp-skills: prime market')
 }

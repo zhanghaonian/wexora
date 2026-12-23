@@ -41,6 +41,10 @@ export function applicationMenuTemplate(window: BrowserWindow | null): MenuItemC
     },
     { type: 'separator' },
     {
+      label: '检查更新',
+      click: () => broadcastCommand('check-update'),
+    },
+    {
       label: '刷新界面',
       accelerator: 'CmdOrCtrl+R',
       click: () => broadcastCommand('reload'),

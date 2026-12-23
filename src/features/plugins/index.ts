@@ -12,10 +12,12 @@ export { MarketSection } from './MarketSection'
 export type { MarketSectionInjected, MarketSectionProps } from './MarketSection'
 export { BUILTIN_PLUGINS, builtinPlugin, builtinTint } from './builtin'
 export type { BuiltinPlugin, BuiltinGroup, BuiltinActionKind } from './builtin'
-export { Switch, Tag, Button, IconTile, Modal } from './components'
+export { Switch, Tag, Button, IconTile, Modal, Spinner, EmptyState, LoadingState } from './components'
+export type { TagTone } from './components'
+export { safeLinkUrl, safeResourceUrl } from './components'
 export { PLUGINS_NS, zh, en } from './locales'
 export type { PluginsKey } from './locales'
-export { HostInventoryStore } from './hostInventory'
+export { HostInventoryStore, emptyHostInventoryState } from './hostInventory'
 export type { HostInventoryEntry, HostInventoryState } from './hostInventory'
 export { marketStore, MarketStore } from './market/store'
 export type { InstalledPlugin, MarketState } from './market/store'
@@ -30,6 +32,7 @@ export {
 } from './market/host'
 export type {
   InstalledPluginEntry,
+  PluginAuditResult,
   PluginBundle,
   PluginInstallRequest,
   PluginMarketCall,
@@ -46,6 +49,8 @@ export {
   pickMarketText,
   categoryLabel,
   matchesMarketPlugin,
+  compareVersions,
+  isNewerVersion,
   MARKET_CATALOG_SCHEMA,
 } from './market/catalog'
 export type {

@@ -1,0 +1,192 @@
+/* ------------------------------------------------------------------ *
+ * 交付物文件卡片（对齐 Ant Design X FileCard）
+ *
+ * 268px 浅灰卡片 + 36px 类型图标 + 文件名 / 大小两行。
+ * 颜色走框架的 --dsw-alias-*，亮暗色都成立。
+ * ------------------------------------------------------------------ */
+
+.wx-file-card-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wx-file-card {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  box-sizing: border-box;
+  width: 268px;
+  max-width: 100%;
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2, rgba(0, 0, 0, 0.04));
+  overflow: hidden;
+  transition: background 200ms var(--dsw-alias-motion-ease-out, ease), box-shadow 200ms ease;
+}
+
+.wx-file-card:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.06));
+}
+
+.wx-file-card[data-state='error'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, transparent);
+}
+
+.wx-file-card__main {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 16px;
+  border: 0;
+  background: 0 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.wx-file-card__main:disabled {
+  cursor: default;
+}
+
+.wx-file-card__icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+}
+
+.wx-file-card__glyph {
+  display: block;
+}
+
+.wx-file-card__spinner {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  border: 2px solid color-mix(in srgb, var(--dsw-alias-label-tertiary) 24%, transparent);
+  border-top-color: var(--dsw-alias-label-tertiary);
+  animation: wx-file-card-spin 0.7s linear infinite;
+}
+
+@keyframes wx-file-card-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.wx-file-card__thumb {
+  display: block;
+  width: 36px;
+  height: 36px;
+  border-radius: 6px;
+  object-fit: cover;
+}
+
+.wx-file-card__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.wx-file-card__name {
+  display: flex;
+  min-width: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.wx-file-card__prefix {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wx-file-card__suffix {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.wx-file-card__desc {
+  overflow: hidden;
+  color: var(--dsw-alias-label-dimmed, var(--dsw-alias-label-tertiary));
+  font-size: 12px;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wx-file-card__open {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  padding: 0 10px;
+  border: 0;
+  border-left: 1px solid var(--dsw-alias-border-l1);
+  background: 0 0;
+  color: var(--dsw-alias-label-dimmed, var(--dsw-alias-label-tertiary));
+  cursor: pointer;
+  transition: color 160ms ease, background 160ms ease;
+}
+
+.wx-file-card__open:hover {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.wx-file-card__mask {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.5);
+  color: #fff;
+  font-size: 12px;
+  line-height: 18px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 200ms ease;
+}
+
+.wx-file-card:hover .wx-file-card__mask {
+  opacity: 1;
+}
+
+/* 紧凑形态：工具卡片 / 行内列表用。 */
+.wx-file-card[data-compact] {
+  width: auto;
+  min-width: 200px;
+}
+
+.wx-file-card[data-compact] .wx-file-card__main {
+  padding: 6px 10px;
+  gap: 6px;
+}
+
+.wx-file-card[data-compact] .wx-file-card__icon {
+  width: 24px;
+  height: 24px;
+}
+
+.wx-file-card[data-compact] .wx-file-card__name {
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.wx-file-card[data-compact] .wx-file-card__desc {
+  font-size: 11px;
+  line-height: 16px;
+}

@@ -22,6 +22,8 @@ import {
   type ProjectionFaceResolver,
   type Translate,
 } from './shared'
+import { TaskDag } from './TaskDag'
+import { formatDateTime } from './format'
 
 export interface TasksTabProps {
   host: AgentHost
@@ -46,6 +48,8 @@ export function TasksTab(props: TasksTabProps): React.ReactNode {
   const [editing, setEditing] = React.useState<string | null>(null)
   const [editContent, setEditContent] = React.useState('')
   const [editNote, setEditNote] = React.useState('')
+  /** P4-7：任务板视图（列表 / 依赖 DAG）。 */
+  const [boardView, setBoardView] = React.useState<'list' | 'dag'>('list')
 
   const load = React.useCallback(async (): Promise<void> => {
     if (sessionId === undefined) {
@@ -274,12 +278,22 @@ export function TasksTab(props: TasksTabProps): React.ReactNode {
           </select>
           <AgentButton label={t('taskBoardAdd')} variant="primary" disabled={busy} onClick={addBoardTask} />
           <AgentButton label={t('refresh')} disabled={busy} onClick={() => void loadBoard()} />
+          {/* P4-7：依赖 DAG 视图。 */}
+          <AgentButton
+            label={boardView === 'dag' ? t('taskBoardListView') : t('taskBoardDagView')}
+            disabled={boardTasks.length === 0}
+            onClick={() => setBoardView((current) => (current === 'dag' ? 'list' : 'dag'))}
+          />
         </div>
       </div>
       <Hint text={t('taskBoardHint')} />
 
       {boardTasks.length === 0 ? (
         <EmptyState text={t('taskBoardEmpty')} />
+      ) : boardView === 'dag' ? (
+        <div className="wx-agent-card">
+          <TaskDag tasks={boardTasks} />
+        </div>
       ) : (
         <div className="wx-agent-card">
           {boardTasks.map((task) => (
@@ -289,7 +303,7 @@ export function TasksTab(props: TasksTabProps): React.ReactNode {
                 <span className="wx-agent-row-meta">
                   {task.scope === 'workspace' ? t('taskBoardWorkspace') : t('taskBoardGlobal')}
                   {task.priority !== undefined && task.priority !== 'normal' ? ` · ${task.priority}` : ''}
-                  {task.dueAt !== undefined ? ` · ${new Date(task.dueAt).toLocaleString()}` : ''}
+                  {task.dueAt !== undefined ? ` · ${formatDateTime(task.dueAt)}` : ''}
                   {task.note !== undefined && task.note.length > 0 ? ` · ${task.note}` : ''}
                 </span>
               </div>

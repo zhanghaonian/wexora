@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { resolvePolicy, type AccessMode } from './trustPolicy.js'
 
 /**
  * 工具权限：白名单 / 需审批集合 / 已授权账本。
@@ -46,9 +47,13 @@ export const TOOL_PERMISSIONS: Readonly<Record<string, ToolPermission>> = {
 
   // ---- 新增内置工具 ----
   read_file: { category: 'read', approval: 'never', reason: '读取工作区内文本文件' },
+  view_image: { category: 'read', approval: 'never', reason: '读取工作区内图片（视觉模型）' },
   list_dir: { category: 'read', approval: 'never', reason: '列出工作区目录内容' },
   glob: { category: 'read', approval: 'never', reason: '按通配符查找工作区文件' },
   search_text: { category: 'read', approval: 'never', reason: '搜索工作区文件内容' },
+  index_workspace: { category: 'read', approval: 'never', reason: '建立工作区语义索引（只读工作区，写索引到 dataDir）' },
+  semantic_search: { category: 'read', approval: 'never', reason: '按语义搜索工作区代码' },
+  wait_for_change: { category: 'read', approval: 'never', reason: '等待文件变化 / 端口就绪' },
   json_output: { category: 'meta', approval: 'never', reason: '结构化 JSON 输出（可带 schema 校验）' },
   todo_write: { category: 'meta', approval: 'never', reason: '维护任务清单（会话内，不改工作区）' },
   ask_user_question: { category: 'meta', approval: 'never', reason: '向用户提问以确认 / 补充信息' },
@@ -57,9 +62,14 @@ export const TOOL_PERMISSIONS: Readonly<Record<string, ToolPermission>> = {
   json_mode: { category: 'meta', approval: 'never', reason: '切换 JSON 输出模式' },
   skill_capture: { category: 'meta', approval: 'never', reason: '把成功做法沉淀为技能' },
   document_ingest: { category: 'read', approval: 'never', reason: '读取文档并写入知识库' },
-  office_write: { category: 'write', approval: 'always', reason: '生成 DOCX / CSV 等办公文件' },
+  office_write: { category: 'write', approval: 'always', reason: '生成 DOCX / CSV / PPTX 等办公文件' },
   chart_svg: { category: 'write', approval: 'always', reason: '生成 SVG 图表' },
   notebook_exec: { category: 'exec', approval: 'always', reason: '在临时目录执行 Python / Node 代码' },
+  notebook_open: { category: 'meta', approval: 'never', reason: '打开 notebook' },
+  notebook_edit: { category: 'meta', approval: 'never', reason: '编辑 notebook 单元格' },
+  notebook_run: { category: 'exec', approval: 'always', reason: '执行 notebook 单元格' },
+  notebook_list: { category: 'read', approval: 'never', reason: '列出 notebook 单元格' },
+  notebook_reset: { category: 'meta', approval: 'never', reason: '重置 notebook 执行结果' },
   ocr: { category: 'read', approval: 'never', reason: 'OCR 识别图片文字' },
   calendar_add: { category: 'write', approval: 'always', reason: '写入日历事件' },
   email_draft: { category: 'write', approval: 'always', reason: '生成邮件草稿' },
@@ -82,9 +92,18 @@ export const TOOL_PERMISSIONS: Readonly<Record<string, ToolPermission>> = {
   ssh_tunnel: { category: 'network', approval: 'always', reason: '建立 SSH 端口转发' },
   write_file: { category: 'write', approval: 'always', reason: '写入工作区文件（会覆盖已有内容）' },
   edit_file: { category: 'write', approval: 'always', reason: '编辑工作区文件' },
+  apply_patch: { category: 'write', approval: 'always', reason: '批量应用补丁（多文件原子写入）' },
   run_command: { category: 'exec', approval: 'always', reason: '在工作区内执行 shell 命令' },
+  run_interactive: { category: 'exec', approval: 'always', reason: '在持久 PTY 里执行交互式命令' },
   web_fetch: { category: 'network', approval: 'always', reason: '抓取网页正文' },
   web_search: { category: 'network', approval: 'always', reason: '联网搜索' },
+  // ---- git 安全网（P0-3） ----
+  git_status: { category: 'read', approval: 'never', reason: '查看 git 工作区状态' },
+  git_diff: { category: 'read', approval: 'never', reason: '查看 git 差异' },
+  git_log: { category: 'read', approval: 'never', reason: '查看 git 提交历史' },
+  git_checkpoint: { category: 'write', approval: 'never', reason: '记录一个回合快照（只写 ref，不改工作区）' },
+  git_commit: { category: 'write', approval: 'always', reason: '提交 git 变更' },
+  git_restore: { category: 'write', approval: 'always', reason: '把工作区文件恢复到某个提交' },
 }
 
 /** 白名单：初始为全部内置工具；registry.register() 会补充 MCP 工具。 */
@@ -118,8 +137,17 @@ const APPROVAL_OVERRIDES = new Map<string, 'never' | 'always'>()
 /** 规则效果：放行 / 询问 / 拒绝。 */
 export type PermissionRuleEffect = 'allow' | 'ask' | 'deny'
 
-/** 规则匹配的参数字段。 */
-export type PermissionRuleField = 'command' | 'path' | 'url' | 'query' | 'any'
+/** 规则匹配的参数字段（P0-4：从「工具名」细化到「参数」）。 */
+export type PermissionRuleField =
+  | 'command' // 完整命令文本
+  | 'commandName' // 命令名（第一个 token 的 basename）
+  | 'flag' // 命令里的某个 flag / 子命令 token（如 --force / push）
+  | 'path' // 完整路径
+  | 'pathPrefix' // 路径前缀（目录级放行）
+  | 'url' // 完整 URL
+  | 'urlHost' // URL 主机名
+  | 'query' // 搜索词
+  | 'any' // 任意字符串参数
 
 export interface PermissionRule {
   id: string
@@ -207,12 +235,13 @@ export function removePermissionRule(id: string): boolean {
 }
 
 /** 通配符 -> 正则（只支持 `*` / `?`，其余字符转义）。 */
-function wildcardToRegExp(pattern: string): RegExp {
+function wildcardToRegExp(pattern: string, options?: { prefix?: boolean }): RegExp {
   const escaped = pattern
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
     .replace(/\*/g, '.*')
     .replace(/\?/g, '.')
-  return new RegExp(`^${escaped}$`, 'i')
+  // 前缀匹配：只锚开头，用于「整个目录放行」这类规则。
+  return new RegExp(options?.prefix === true ? `^${escaped}` : `^${escaped}$`, 'i')
 }
 
 function ruleFieldOf(name: string): PermissionRuleField {
@@ -231,6 +260,35 @@ function ruleFieldOf(name: string): PermissionRuleField {
   return 'any'
 }
 
+/** 命令名：第一个 token 的 basename（去掉路径与 .exe 后缀）。 */
+function commandNameOf(command: string): string {
+  const first = command.trim().split(/\s+/)[0] ?? ''
+  const base = first.replace(/^.*[/\\]/, '')
+  return base.replace(/\.(?:exe|cmd|bat|ps1|sh)$/i, '')
+}
+
+/** 命令里的 token 集合（用于 flag / 子命令匹配）。 */
+function commandTokens(command: string): string[] {
+  return command
+    .split(/\s+/)
+    .map((token) => token.replace(/^["']|["']$/g, ''))
+    .filter((token) => token.length > 0)
+}
+
+/** URL 主机名；解析失败返回空串。 */
+function urlHostOf(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+/** 规范化路径分隔符，便于跨平台前缀匹配。 */
+function normalizeSlashes(value: string): string {
+  return value.replace(/\\/g, '/').replace(/\/+$/, '')
+}
+
 function ruleValueOf(rule: PermissionRule, name: string, args: Record<string, unknown> | undefined): string {
   const field = rule.field ?? ruleFieldOf(name)
   if (field === 'any') {
@@ -239,32 +297,126 @@ function ruleValueOf(rule: PermissionRule, name: string, args: Record<string, un
       .filter((value): value is string => typeof value === 'string')
       .join('\n')
   }
-  const value = args?.[field]
+  // 派生字段没有同名入参，先映射回它们的源参数。
+  const sourceField =
+    field === 'commandName' || field === 'flag'
+      ? 'command'
+      : field === 'pathPrefix'
+        ? 'path'
+        : field === 'urlHost'
+          ? 'url'
+          : field
+  const value = args?.[sourceField]
   return typeof value === 'string' ? value : ''
 }
 
-/** 按规则表求值；deny > ask > allow，返回命中的第一条同效果规则。 */
+/** 规则是否命中；返回命中的候选值（用于日志 / 审批展示）。 */
+function matchRule(rule: PermissionRule, name: string, args: Record<string, unknown> | undefined): string | undefined {
+  const field = rule.field ?? ruleFieldOf(name)
+  const raw = ruleValueOf(rule, name, args)
+  if (raw.length === 0) return undefined
+  const pattern = rule.pattern
+  switch (field) {
+    case 'command': {
+      // 完整命令 + 命令名都试：`rm -rf /` 与 `rm` 都能命中 `rm`。
+      const candidates = [raw]
+      const commandName = commandNameOf(raw)
+      if (commandName.length > 0) candidates.push(commandName)
+      return candidates.find((candidate) => wildcardToRegExp(pattern).test(candidate))
+    }
+    case 'commandName': {
+      const commandName = commandNameOf(raw)
+      return wildcardToRegExp(pattern).test(commandName) ? commandName : undefined
+    }
+    case 'flag': {
+      const hit = commandTokens(raw).find((token) => wildcardToRegExp(pattern).test(token))
+      return hit
+    }
+    case 'path': {
+      return wildcardToRegExp(pattern).test(raw) ? raw : undefined
+    }
+    case 'pathPrefix': {
+      // 目录级放行：`/repo/src` 命中 `/repo/src/a.ts`，但不命中 `/repo/srcx`。
+      // 用 `(?=/|$)` 要求模式后面必须是路径分隔符或结尾，避免同前缀目录误伤。
+      const normalized = normalizeSlashes(raw)
+      const normalizedPattern = normalizeSlashes(pattern)
+      const escaped = normalizedPattern
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*/g, '.*')
+        .replace(/\?/g, '.')
+      const hit = new RegExp(`^${escaped}(?=/|$)`, 'i').test(normalized)
+      return hit ? raw : undefined
+    }
+    case 'url': {
+      return wildcardToRegExp(pattern).test(raw) ? raw : undefined
+    }
+    case 'urlHost': {
+      const host = urlHostOf(raw)
+      return host.length > 0 && wildcardToRegExp(pattern).test(host) ? host : undefined
+    }
+    case 'query':
+    case 'any':
+    default: {
+      return wildcardToRegExp(pattern).test(raw) ? raw : undefined
+    }
+  }
+}
+
+/**
+ * 按规则表求值；deny > ask > allow，返回命中的第一条同效果规则。
+ *
+ * P0-4：匹配从「工具名」细化到参数——命令名、flag、路径前缀、URL 主机名。
+ */
 export function evaluatePermissionRules(
   name: string,
   args: Record<string, unknown> | undefined,
 ): { effect: PermissionRuleEffect; rule: PermissionRule } | undefined {
   const matches = RULES.filter((rule) => {
     if (rule.tool !== '*' && rule.tool !== name) return false
-    const value = ruleValueOf(rule, name, args)
-    if (value.length === 0) return false
-    // 命令规则同时匹配完整命令和命令名（`rm -rf /` 与 `rm` 都能命中 `rm`）。
-    const candidates = [value]
-    if ((rule.field ?? ruleFieldOf(name)) === 'command') {
-      const first = value.trim().split(/\s+/)[0]
-      if (first !== undefined && first.length > 0) candidates.push(first)
-    }
-    return candidates.some((candidate) => wildcardToRegExp(rule.pattern).test(candidate))
+    return matchRule(rule, name, args) !== undefined
   })
   for (const effect of ['deny', 'ask', 'allow'] as const) {
     const hit = matches.find((rule) => rule.effect === effect)
     if (hit !== undefined) return { effect, rule: hit }
   }
   return undefined
+}
+
+/**
+ * 从一次实际调用生成规则（审批 UI 的「记住这次选择」）。
+ *
+ * 生成的字段按工具推断：命令取命令名、文件取所在目录、URL 取主机名。
+ * 这样「允许这次」可以升级成「以后这个命令 / 这个目录都允许」，而不是
+ * 只能逐次点。
+ */
+export function suggestPermissionRule(
+  name: string,
+  args: Record<string, unknown> | undefined,
+  effect: PermissionRuleEffect,
+): { tool: string; effect: PermissionRuleEffect; field: PermissionRuleField; pattern: string; reason: string } | undefined {
+  const field = ruleFieldOf(name)
+  const raw = ruleValueOf({ tool: name, field, effect, pattern: '', id: '', createdAt: 0 }, name, args)
+  if (raw.length === 0) return undefined
+  switch (field) {
+    case 'command': {
+      const commandName = commandNameOf(raw)
+      if (commandName.length === 0) return undefined
+      return { tool: name, effect, field: 'commandName', pattern: commandName, reason: `命令 ${commandName}` }
+    }
+    case 'path': {
+      const normalized = normalizeSlashes(raw)
+      const dir = normalized.includes('/') ? normalized.slice(0, normalized.lastIndexOf('/')) : normalized
+      if (dir.length === 0) return undefined
+      return { tool: name, effect, field: 'pathPrefix', pattern: dir, reason: `目录 ${dir}` }
+    }
+    case 'url': {
+      const host = urlHostOf(raw)
+      if (host.length === 0) return undefined
+      return { tool: name, effect, field: 'urlHost', pattern: host, reason: `站点 ${host}` }
+    }
+    default:
+      return { tool: name, effect, field: 'any', pattern: raw.slice(0, 200), reason: `参数 ${raw.slice(0, 80)}` }
+  }
 }
 
 /** 把工具加入白名单（registry.register 调用）。 */
@@ -399,40 +551,95 @@ export interface ToolGate {
   details?: Record<string, unknown>
 }
 
-/** 命令风险分级（P3-08）。 */
+/** 命令风险分级（P3-08 / P0-03）。 */
 export type CommandRisk = 'low' | 'medium' | 'high'
 
+export interface CommandVerdict {
+  risk: CommandRisk
+  reason: string
+  /** 命中的规则说明（可能多条）。 */
+  matched: string[]
+  /** PowerShell -EncodedCommand 解出来的明文（如果有）。 */
+  decoded?: string
+}
+
 const HIGH_RISK: ReadonlyArray<{ re: RegExp; reason: string }> = [
-  { re: /\brm\s+-rf\s+\/(?:\s|$)/i, reason: '递归删除根目录' },
-  { re: /\b(format|mkfs|fdisk|parted)\b/i, reason: '格式化 / 分区' },
+  { re: /\brm\s+(?:-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\s+\/(?:\s|$)/i, reason: '递归删除根目录' },
+  { re: /\brm\s+-rf\s+\*/i, reason: '递归删除通配目录' },
+  { re: /\b(?:format|mkfs(?:\.\w+)?|fdisk|parted|diskpart)\b/i, reason: '格式化 / 分区' },
   { re: /\bdd\s+if=/i, reason: '直接写块设备' },
-  { re: /\b(shutdown|reboot|halt|poweroff)\b/i, reason: '关机 / 重启' },
-  { re: /\bchmod\s+777\s+\//i, reason: '放开根目录权限' },
-  { re: /\b(?:curl|wget)\b[^\n]*\|\s*(?:sh|bash|zsh)\b/i, reason: '远程脚本直接执行' },
-  { re: /\bInvoke-Expression\b/i, reason: '执行任意 PowerShell 字符串' },
-  { re: /\bRemove-Item\b[^\n]*-Recurse/i, reason: '递归删除' },
-  { re: /\b(?:del|rd)\s+\/s\b/i, reason: '递归删除' },
+  { re: /\b(?:shutdown|reboot|halt|poweroff)\b/i, reason: '关机 / 重启' },
+  { re: /\bchmod\s+(?:-R\s+)?777\s+\//i, reason: '放开根目录权限' },
+  { re: /\b(?:curl|wget|iwr|invoke-webrequest)\b[^\n|]*\|\s*(?:sh|bash|zsh|iex|invoke-expression)\b/i, reason: '远程脚本直接执行' },
+  { re: /\bInvoke-Expression\b|\biex\b/i, reason: '执行任意 PowerShell 字符串' },
+  { re: /\bRemove-Item\b[^\n]*(?:-Recurse|-Force)/i, reason: '递归 / 强制删除' },
+  { re: /\b(?:del|erase|rd|rmdir)\s+\/s\b/i, reason: '递归删除' },
+  { re: /\b(?:Stop-Computer|Restart-Computer)\b/i, reason: '关机 / 重启' },
+  { re: /\btaskkill\b[^\n]*\/F/i, reason: '强制结束进程' },
+  { re: /\breg\s+delete\s+HKLM\\/i, reason: '删除系统注册表' },
+  { re: /\bnetsh\s+advfirewall\s+set\b/i, reason: '修改防火墙策略' },
+  { re: /\b(?:vssadmin|wmic)\b[^\n]*(?:delete|shadowcopy)/i, reason: '删除卷影副本' },
+  { re: /\bcipher\s+\/w\b/i, reason: '覆写磁盘空闲空间' },
+  { re: /:\(\)\s*\{.*\};:/, reason: 'fork 炸弹' },
+  { re: /\b(?:iwr|invoke-webrequest)\b[^\n]*\|[^\n]*\biex\b/i, reason: '下载并执行' },
 ]
 
 const MEDIUM_RISK: ReadonlyArray<{ re: RegExp; reason: string }> = [
-  { re: /\b(?:npm|pnpm|yarn)\s+(?:install|add|remove|uninstall)\b/i, reason: '安装 / 卸载依赖' },
+  { re: /\b(?:npm|pnpm|yarn|bun)\s+(?:install|add|remove|uninstall|publish)\b/i, reason: '安装 / 卸载 / 发布依赖' },
   { re: /\bpip\d?\s+install\b/i, reason: '安装 Python 依赖' },
   { re: /\bgit\s+push\b/i, reason: '推送到远端' },
   { re: /\bdocker\b/i, reason: '操作容器' },
   { re: /\b(?:scp|ssh|rsync)\b/i, reason: '远程传输 / 登录' },
   { re: /\breg\s+(?:add|delete)\b/i, reason: '修改注册表' },
+  { re: /\b(?:net|sc)\s+(?:start|stop|delete)\b/i, reason: '启停系统服务' },
+  { re: /\bpowershell\b[^\n]*-(?:enc|encodedcommand)\b/i, reason: '编码后的 PowerShell（混淆）' },
 ]
 
-/** 按命令文本分级；低风险返回 low。 */
-export function classifyCommand(command: string): { risk: CommandRisk; reason: string } {
-  const text = String(command ?? '')
+/**
+ * 解 PowerShell 的 `-EncodedCommand` / `-enc`。编码是 UTF-16LE 的 base64，
+ * 攻击者常拿它绕过基于文本的规则，所以必须先解再判。
+ */
+function decodePowerShell(command: string): string | undefined {
+  // 只在 PowerShell 上下文里解，避免 `grep -e pattern` 这类命令被误判。
+  if (!/\b(?:powershell|pwsh)\b/i.test(command)) return undefined
+  const match = command.match(/-(?:encodedcommand|enc|e)\s+([A-Za-z0-9+/=]{8,})/i)
+  if (match === null) return undefined
+  try {
+    const decoded = Buffer.from(match[1] as string, 'base64').toString('utf16le')
+    return decoded.length > 0 && decoded.length < 100_000 ? decoded : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function scan(text: string): { risk: CommandRisk; reason: string; matched: string[] } {
+  const matched: string[] = []
   for (const rule of HIGH_RISK) {
-    if (rule.re.test(text)) return { risk: 'high', reason: rule.reason }
+    if (rule.re.test(text)) matched.push(rule.reason)
   }
+  if (matched.length > 0) return { risk: 'high', reason: matched[0] as string, matched }
   for (const rule of MEDIUM_RISK) {
-    if (rule.re.test(text)) return { risk: 'medium', reason: rule.reason }
+    if (rule.re.test(text)) matched.push(rule.reason)
   }
-  return { risk: 'low', reason: '' }
+  if (matched.length > 0) return { risk: 'medium', reason: matched[0] as string, matched }
+  return { risk: 'low', reason: '', matched }
+}
+
+/** 按命令文本分级；低风险返回 low。 */
+export function classifyCommand(command: string): CommandVerdict {
+  const text = String(command ?? '')
+  const direct = scan(text)
+  const decoded = decodePowerShell(text)
+  if (decoded === undefined) return direct
+  const inner = scan(decoded)
+  if (inner.risk === 'low') return direct
+  // 解码后更危险：以解码结果为准，并把明文带回去给审批 UI 看。
+  return {
+    risk: inner.risk,
+    reason: `${inner.reason}（来自 -EncodedCommand）`,
+    matched: [...new Set([...direct.matched, ...inner.matched])],
+    decoded,
+  }
 }
 
 /**
@@ -448,7 +655,10 @@ export function checkExecutionGate(
   args?: Record<string, unknown>,
 ): ToolGate {
   const effectiveSessionId = sessionId ?? ACCESS_MODE_SESSION.getStore()
-  const accessMode = effectiveSessionId === undefined ? undefined : getSessionAccessMode(effectiveSessionId)
+  let accessMode = effectiveSessionId === undefined ? undefined : getSessionAccessMode(effectiveSessionId)
+  // 信任层级（P0-05）：server 模式下把完全权限夹到工作区内修改，并强制审批。
+  const trust = resolvePolicy((accessMode ?? DEFAULT_SESSION_ACCESS_MODE) as AccessMode)
+  if (accessMode !== undefined) accessMode = trust.maxAccessMode
   const rule = evaluatePermissionRules(name, args)
   const commandRisk =
     name === 'run_command' || name === 'job_start'
@@ -472,7 +682,13 @@ export function checkExecutionGate(
         ok: false,
         code: 'TOOL_COMMAND_RISK',
         message: `高风险命令需要确认：${commandRisk.reason}`,
-        details: { tool: name, risk: commandRisk.risk, reason: commandRisk.reason },
+        details: {
+          tool: name,
+          risk: commandRisk.risk,
+          reason: commandRisk.reason,
+          matched: commandRisk.matched,
+          ...(commandRisk.decoded === undefined ? {} : { decoded: commandRisk.decoded }),
+        },
       }
     }
     return { ok: true }
@@ -522,6 +738,37 @@ export function checkExecutionGate(
   if (!isToolAllowed(name)) {
     return { ok: false, code: 'TOOL_DENIED', message: `工具未被允许执行：${name}`, details: { tool: name } }
   }
+  // server 信任层级（P0-05）：shell / 联网硬关闭；写 / 执行 / 联网逐次审批。
+  // 这条只在 server 生效，local 的行为保持原样。
+  if (trust.tier === 'server') {
+    const category = permissionOf(name)?.category
+    if (!trust.allowShell && (name === 'run_command' || name === 'job_start')) {
+      return {
+        ok: false,
+        code: 'TOOL_DENIED',
+        message: 'server 信任层级禁止执行 shell / 作业',
+        details: { tool: name, tier: trust.tier, reason: trust.reason },
+      }
+    }
+    if (!trust.allowNetwork && category === 'network') {
+      return {
+        ok: false,
+        code: 'TOOL_DENIED',
+        message: 'server 信任层级禁止工具联网',
+        details: { tool: name, tier: trust.tier, reason: trust.reason },
+      }
+    }
+    if (trust.requireApproval && !isApproved(name, effectiveSessionId)) {
+      if (category === 'write' || category === 'exec' || category === 'network') {
+        return {
+          ok: false,
+          code: 'TOOL_APPROVAL_REQUIRED',
+          message: `server 信任层级要求逐次审批：${name}`,
+          details: { tool: name, category, tier: trust.tier, reason: trust.reason },
+        }
+      }
+    }
+  }
   if (rule?.effect === 'deny') {
     return {
       ok: false,
@@ -538,7 +785,13 @@ export function checkExecutionGate(
       ok: false,
       code: 'TOOL_APPROVAL_REQUIRED',
       message: `命令风险等级 ${commandRisk.risk}：${commandRisk.reason || '需要人工确认'}`,
-      details: { tool: name, risk: commandRisk.risk, reason: commandRisk.reason },
+      details: {
+        tool: name,
+        risk: commandRisk.risk,
+        reason: commandRisk.reason,
+        matched: commandRisk.matched,
+        ...(commandRisk.decoded === undefined ? {} : { decoded: commandRisk.decoded }),
+      },
     }
   }
   if (rule?.effect === 'ask') {

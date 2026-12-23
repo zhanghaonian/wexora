@@ -86,6 +86,16 @@ module.exports = async function afterPack(context) {
       'package.json 的 build.extraResources 未把 server/dist 复制出来。',
     )
   }
+  // 后端是 ESM，Node 只沿 resources/server 向上找 node_modules；根 node_modules
+  // 不会进包。collect-server-deps 没跑时打包照样成功，但用户双击后后端直接
+  // ERR_MODULE_NOT_FOUND，所以这里必须在打包期拦住。
+  const serverDep = path.join(outDir, 'resources', 'server', 'node_modules', '@deepseek-ai', 'cordis', 'package.json')
+  if (!fs.existsSync(serverDep)) {
+    throw new Error(
+      '[wexora] 打包后缺少 resources/server/node_modules/@deepseek-ai/cordis：' +
+      '先运行 npm run collect-server-deps（build-exe.ps1 / npm run pack / dist 已自动执行）。',
+    )
+  }
   fs.renameSync(coreExe, renamed)
   stripSignature(launcher)
   fs.copyFileSync(launcher, coreExe)

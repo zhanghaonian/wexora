@@ -21,7 +21,7 @@ export interface ClientPluginDescriptor {
   load: () => Promise<unknown>
 }
 
-export const CLIENT_GRAPH_REV = "wexora-chat-6"
+export const CLIENT_GRAPH_REV = "wexora-chat-7"
 
 export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
   {
@@ -136,7 +136,7 @@ export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
     // 必须排在 ui-conversation 之后：它追加注册 conversation.session.header.utilities
     // 与 conversation.view，两者由 ui-conversation 的头部 / session 条目声明。
     id: "@wexora/client-chat-chrome",
-    inject: ["slots","layout","connection","locale"],
+    inject: ["slots","layout","connection","locale","sessions"],
     immediately: false,
     load: async () => {
       const mod = await import("./chrome")
@@ -155,19 +155,6 @@ export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
       const mod = await import("./attachment-paste")
       window.__ModuleLoader__?.load({
         id: "@wexora/client-chat-attachment-paste",
-        factory: () => mod as unknown as Record<string, unknown>,
-      })
-    },
-  },
-  {
-    // 语音输入（P7-08）：浏览器 Web Speech API，右下角麦克风按钮。
-    id: "@wexora/client-chat-voice-input",
-    inject: ["connection"],
-    immediately: false,
-    load: async () => {
-      const mod = await import("./voice-input")
-      window.__ModuleLoader__?.load({
-        id: "@wexora/client-chat-voice-input",
         factory: () => mod as unknown as Record<string, unknown>,
       })
     },
@@ -193,10 +180,8 @@ export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
     load: () => import("@deepseek-ai/dsh-client-ui-tool/client"),
   },
   {
-    // Wexora「过程组」：遮蔽 assistant-step / tool-call 的 node 渲染器，把
-    // 同一步的推理 + 工具调用收进可折叠组（对齐 0.2.3 的过程组）。
-    // 必须排在 ui-tool 之后：它要从 conversation.chat.node 的已登记条目里
-    // 取原始的 AssistantNodeView / ToolCallTree 组件。
+    // Wexora「过程组」：同一步的 reasoning + 工具调用收进可折叠组，
+    // 回合结束后默认折叠，只留结论；运行中默认展开。
     id: "@wexora/client-chat-process-group",
     inject: ["slots","connection","locale","sessions"],
     immediately: false,
@@ -219,6 +204,59 @@ export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
       const mod = await import("./access-mode")
       window.__ModuleLoader__?.load({
         id: "@wexora/client-chat-access-mode",
+        factory: () => mod as unknown as Record<string, unknown>,
+      })
+    },
+  },
+  {
+    // Wexora 模板库：输入框下方的分类模板面板（PPT / Word / Excel）。
+    // 必须排在 ui-conversation 之后：它占用 conversation.composer.dock 声明。
+    id: "@wexora/client-chat-template-dock",
+    inject: ["slots","connection"],
+    immediately: false,
+    load: async () => {
+      const mod = await import("./template-dock")
+      window.__ModuleLoader__?.load({
+        id: "@wexora/client-chat-template-dock",
+        factory: () => mod as unknown as Record<string, unknown>,
+      })
+    },
+  },
+  {
+    // 输入框上方的下拉菜单（工作区 / 模型 / 访问模式）向上展开，避免盖住输入框。
+    id: "@wexora/client-chat-menu-direction",
+    inject: [],
+    immediately: false,
+    load: async () => {
+      const mod = await import("./menu-direction")
+      window.__ModuleLoader__?.load({
+        id: "@wexora/client-chat-menu-direction",
+        factory: () => mod as unknown as Record<string, unknown>,
+      })
+    },
+  },
+  {
+    // 对话里的「交付物」卡片：回合结束后从结论提取产出文件，点击用右侧预览打开。
+    id: "@wexora/client-chat-deliverable-card",
+    inject: ["slots"],
+    immediately: false,
+    load: async () => {
+      const mod = await import("./deliverable-card")
+      window.__ModuleLoader__?.load({
+        id: "@wexora/client-chat-deliverable-card",
+        factory: () => mod as unknown as Record<string, unknown>,
+      })
+    },
+  },
+  {
+    // 已有消息状态下的 Agent 预设选择器（空会话用框架自带的 hero 选择器）。
+    id: "@wexora/client-chat-preset-button",
+    inject: ["slots","connection"],
+    immediately: false,
+    load: async () => {
+      const mod = await import("./preset-button")
+      window.__ModuleLoader__?.load({
+        id: "@wexora/client-chat-preset-button",
         factory: () => mod as unknown as Record<string, unknown>,
       })
     },
@@ -370,7 +408,7 @@ export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
     // toolPermissions / memory 五个新域接到客户端装配里。
     // inject 是服务名（connection / locale），不是包名。
     id: "@wexora/client-agent",
-    inject: ["connection","locale"],
+    inject: ["slots","connection","locale"],
     immediately: false,
     load: async () => {
       const mod = await import("@/features/agent/client")
@@ -409,6 +447,20 @@ export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
     },
   },
 
+  {
+    // Wexora bot 域（src/features/bots）：身份 / SOUL / MEMORY / Home Chat。
+    // 侧栏 Bots 区由本插件自己挂到 regionArea（与 SidebarNav 同一手法）。
+    id: "@wexora/client-bots",
+    inject: ["connection","locale","sessions","workspaces"],
+    immediately: false,
+    load: async () => {
+      const mod = await import("@/features/bots/client")
+      window.__ModuleLoader__?.load({
+        id: "@wexora/client-bots",
+        factory: () => mod as unknown as Record<string, unknown>,
+      })
+    },
+  },
   {
     id: "@deepseek-ai/dsh-client-ui-reference",
     inject: ["inputTriggers","locale","remote","remote.fileReferences","remote.sessionReferenceResolver"],

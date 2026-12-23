@@ -19,6 +19,28 @@ export interface WexoraServerInfo {
   localPort: number
   /** 后端是不是本进程拉起的（true 时退出应回收）。 */
   managed: boolean
+  /** 内置浏览器反向代理端口；0 表示未启动。 */
+  browserProxyPort: number
+}
+
+/** 更新状态（与 `shell/src/updater.ts` 的 `UpdateState` 同形）。 */
+export interface UpdateState {
+  phase:
+    | 'idle'
+    | 'unsupported'
+    | 'checking'
+    | 'available'
+    | 'not-available'
+    | 'downloading'
+    | 'downloaded'
+    | 'error'
+  currentVersion: string
+  version?: string
+  notes?: string
+  percent?: number
+  received?: number
+  total?: number
+  error?: string
 }
 
 const api = {
@@ -49,8 +71,8 @@ const api = {
    */
   openMenu: (name: 'application' | 'edit', x: number, y: number) =>
     ipcRenderer.invoke('wexora:menu', name, x, y) as Promise<void>,
-  /** 顶部应用栏命令：settings / reload / restart。 */
-  command: (command: 'settings' | 'reload' | 'restart') =>
+  /** 顶部应用栏命令。 */
+  command: (command: 'settings' | 'reload' | 'restart' | 'check-update') =>
     ipcRenderer.invoke('wexora:command', command) as Promise<void>,
   /**
    * 把当前主题的实际计算色回报给主进程，用来设置窗口背景与 Windows caption
@@ -59,9 +81,9 @@ const api = {
    */
   setThemeMode: (mode: { background: string; foreground: string }) =>
     ipcRenderer.send('wexora:theme-mode', mode),
-  /** 主进程请求前端打开设置面板（顶部菜单「打开设置…」）。 */
-  onOpenSettings: (callback: () => void): (() => void) => {
-    const listener = (): void => callback()
+  /** 主进程请求前端打开设置面板（可带分区名，如「系统」）。 */
+  onOpenSettings: (callback: (section?: string) => void): (() => void) => {
+    const listener = (_event: unknown, section?: string): void => callback(section)
     ipcRenderer.on('wexora:open-settings', listener)
     return () => {
       ipcRenderer.removeListener('wexora:open-settings', listener)
@@ -87,6 +109,42 @@ const api = {
   /** 在系统文件管理器里打开一个路径（技能目录）。成功返回 true。 */
   openPath: (target: string): Promise<boolean> =>
     ipcRenderer.invoke('wexora:open-path', target) as Promise<boolean>,
+  /**
+   * P3-8：系统通知。`body` 为空时返回 false（不发空通知）。
+   * 点击通知会聚焦主窗口。
+   */
+  notify: (payload: { title?: string; body: string }): Promise<boolean> =>
+    ipcRenderer.invoke('wexora:notify', payload) as Promise<boolean>,
+  /** P3-10：开机自启当前是否开启。 */
+  getLoginItem: (): Promise<boolean> => ipcRenderer.invoke('wexora:login-item') as Promise<boolean>,
+  /** P3-10：设置开机自启。 */
+  setLoginItem: (enabled: boolean): Promise<boolean> =>
+    ipcRenderer.invoke('wexora:login-item-set', enabled) as Promise<boolean>,
+  /** P3-9：当前安装版本（打包后 = package.json 的 version）。 */
+  appVersion: (): Promise<string> => ipcRenderer.invoke('wexora:app-version') as Promise<string>,
+  /** P3-9：当前更新状态（面板首次渲染时取，避免错过推送）。 */
+  getUpdateState: (): Promise<UpdateState> => ipcRenderer.invoke('wexora:update-state') as Promise<UpdateState>,
+  /** P3-9：检查更新（GitHub Releases；源在打包期写入 app-update.yml）。 */
+  checkUpdate: (): Promise<UpdateState> => ipcRenderer.invoke('wexora:update-check') as Promise<UpdateState>,
+  /** P3-9：下载更新（检查到新版本后；进度经 onUpdateState 推送）。 */
+  downloadUpdate: (): Promise<UpdateState> =>
+    ipcRenderer.invoke('wexora:update-download') as Promise<UpdateState>,
+  /** P3-9：退出并安装（已下载完成）。 */
+  installUpdate: (): void => ipcRenderer.send('wexora:update-install'),
+  /** P3-9：更新状态推送（检查 / 下载进度 / 完成 / 错误）。 */
+  onUpdateState: (callback: (state: UpdateState) => void): (() => void) => {
+    const listener = (_event: unknown, state: UpdateState): void => callback(state)
+    ipcRenderer.on('wexora:update-state', listener)
+    return () => {
+      ipcRenderer.removeListener('wexora:update-state', listener)
+    }
+  },
+  /** P3-11：在新窗口打开（可指定会话）。 */
+  openWindow: (sessionId?: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('wexora:open-window', sessionId) as Promise<{ ok: boolean }>,
+  /** P3-12：读主进程日志尾部。 */
+  logs: (limit?: number): Promise<{ ok: boolean; path: string; lines: string[]; total: number; error?: string }> =>
+    ipcRenderer.invoke('wexora:logs', limit) as Promise<{ ok: boolean; path: string; lines: string[]; total: number; error?: string }>,
 }
 
 contextBridge.exposeInMainWorld('wexora', api)

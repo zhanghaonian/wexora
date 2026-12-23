@@ -45,6 +45,15 @@ export interface InstalledPluginEntry {
   permissions: string[]
   /** 是否在 worker 沙箱里运行 host 入口。 */
   sandbox: boolean
+  /** bundle patch（相对插件目录）；非空时按 patch 的 insert 行挂载。 */
+  patch?: string | null
+  /** 插件能力声明（`wexora.capabilities`，后端原样下发）。 */
+  capabilities?: Record<string, unknown>
+  /** 更新前的备份目录（仅更新失败 / 尚未清理时存在，回滚用）。 */
+  backupPath?: string
+  /** 签名（base64）与公钥（PEM）；未签名时为 null。 */
+  signature?: string | null
+  publicKey?: string | null
   path: string
 }
 
@@ -61,12 +70,40 @@ export interface PluginInstallRequest {
   enabled?: boolean
   /** 期望的包完整性：`sha256:<hex>` 或裸 hex。 */
   integrity?: string
+  /** 安装请求 id：用于 `pluginMarket.cancel` / `installStatus` 进度轮询。 */
+  requestId?: string
+}
+
+/** 安装阶段（与后端 `PluginInstallStage` 同序）。 */
+export type PluginInstallStage =
+  | 'prepare'
+  | 'download'
+  | 'extract'
+  | 'validate'
+  | 'install'
+  | 'reload'
+  | 'done'
+
+export interface PluginInstallStatus {
+  requestId: string
+  stage: PluginInstallStage
+  startedAt: number
 }
 
 export interface PluginBundle {
   id: string
   rev: string
   code: string
+}
+
+/** `pluginMarket.audit` 的返回：权限声明 / 静态扫描 / 签名。 */
+export interface PluginAuditResult {
+  ok: boolean
+  missing: string[]
+  permissions: string[]
+  integrity: string | null
+  signatureValid: boolean | null
+  required: string[]
 }
 
 export type PluginMarketCall = (method: string, payload?: unknown) => Promise<unknown>
@@ -106,7 +143,10 @@ export function pluginMarketCallFromConnection(connection: unknown): PluginMarke
   ) => Promise<{ ok?: boolean; value?: unknown }>
   return async (method, payload) => {
     const result = await call('/api', method, payload)
-    if (result?.ok !== true) throw new Error('pluginMarket 调用失败')
+    if (result?.ok !== true) {
+      const error = (result as { error?: { message?: string; code?: string } } | undefined)?.error
+      throw new Error(error?.message ?? error?.code ?? 'pluginMarket 调用失败')
+    }
     return result.value
   }
 }
@@ -145,6 +185,26 @@ export class PluginMarketHost {
     return value.entry
   }
 
+  /** 取消进行中的安装（按 requestId；缺省时取消最早的一个）。 */
+  async cancel(requestId?: string): Promise<{ cancelled: boolean; requestId: string | null }> {
+    const value = (await this.call(
+      'pluginMarket.cancel',
+      requestId === undefined ? {} : { requestId },
+    )) as { cancelled?: boolean; requestId?: string | null } | undefined
+    return {
+      cancelled: value?.cancelled === true,
+      requestId: value?.requestId ?? null,
+    }
+  }
+
+  /** 进行中的安装快照（进度轮询）。 */
+  async installStatus(): Promise<PluginInstallStatus[]> {
+    const value = (await this.call('pluginMarket.installStatus', {})) as
+      | { installs?: PluginInstallStatus[] }
+      | undefined
+    return Array.isArray(value?.installs) ? value.installs : []
+  }
+
   async uninstall(id: string): Promise<void> {
     await this.call('pluginMarket.uninstall', { id })
   }
@@ -174,6 +234,50 @@ export class PluginMarketHost {
       actual: value?.actual ?? '',
       ...(value?.reason === undefined ? {} : { reason: value.reason }),
     }
+  }
+
+  /** 更新到指定版本（不传则装最新）；后端会先备份旧目录，失败自动恢复。 */
+  async update(id: string, version?: string): Promise<InstalledPluginEntry> {
+    const value = (await this.call('pluginMarket.update', {
+      id,
+      ...(version === undefined ? {} : { version }),
+    })) as { entry?: InstalledPluginEntry } | undefined
+    if (value?.entry === undefined) throw new Error('更新未返回插件条目')
+    return value.entry
+  }
+
+  /** 回滚到更新前的备份目录。 */
+  async rollback(id: string): Promise<InstalledPluginEntry> {
+    const value = (await this.call('pluginMarket.rollback', { id })) as
+      | { entry?: InstalledPluginEntry }
+      | undefined
+    if (value?.entry === undefined) throw new Error('回滚未返回插件条目')
+    return value.entry
+  }
+
+  /** 安全审计：权限声明 / 静态扫描 / 签名。 */
+  async audit(id: string): Promise<PluginAuditResult> {
+    const value = (await this.call('pluginMarket.audit', { id })) as
+      | Partial<PluginAuditResult>
+      | undefined
+    return {
+      ok: value?.ok === true,
+      missing: Array.isArray(value?.missing) ? value.missing : [],
+      permissions: Array.isArray(value?.permissions) ? value.permissions : [],
+      integrity: value?.integrity ?? null,
+      signatureValid: value?.signatureValid ?? null,
+      required: Array.isArray(value?.required) ? value.required : [],
+    }
+  }
+
+  /** 行表 patch 忽略项（重复 id 覆盖、非法条目等）。 */
+  async patchWarnings(): Promise<string[]> {
+    const value = (await this.call('pluginMarket.patchWarnings', {})) as
+      | { warnings?: unknown }
+      | undefined
+    return Array.isArray(value?.warnings)
+      ? value.warnings.filter((row): row is string => typeof row === 'string')
+      : []
   }
 }
 
@@ -289,6 +393,9 @@ export function installedEntryMatches(
   if (ref !== null && ref.length > 0) {
     if (plugin.url.length > 0 && ref.includes(plugin.url)) return true
     if (plugin.url.length > 0 && ref.includes(plugin.url.replace(/^https?:\/\//, ''))) return true
+    // npm 安装记录形如 `pkg@1.2.3` / `@scope/pkg@1.2.3`，目录的 npm 字段是不带版本的包名。
+    const npmName = ref.startsWith('@') ? ref.split('@').slice(0, 2).join('@') : ref.split('@')[0]
+    if (plugin.npm !== null && npmName === plugin.npm) return true
     if (ref.includes(plugin.name)) return true
   }
   return false

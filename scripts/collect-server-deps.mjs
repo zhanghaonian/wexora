@@ -94,7 +94,7 @@ function collect(roots) {
 }
 
 /** 运行时用不到的产物：sourcemap / 类型声明 / 仓库元数据，省几十 MB 与安装时间。 */
-const SKIP_DIRS = new Set(['.github', '.git', 'docs', 'doc', 'test', 'tests', '__tests__', 'examples', 'benchmark', 'benchmarks'])
+const SKIP_DIRS = new Set(['.github', '.git', 'docs', 'test', 'tests', '__tests__', 'examples', 'benchmark', 'benchmarks'])
 
 /**
  * 按「包名/子路径」精确排除的目录。
@@ -158,7 +158,11 @@ if (missing.length > 0) {
   console.warn(`[collect-server-deps] 跳过缺失包（可选依赖）：${missing.join(', ')}`)
 }
 
-fs.rmSync(DEST, { recursive: true, force: true })
+// 这里以前先 rmSync 整个 DEST 再全量复制。上万个文件在一次构建里被删掉，
+// 既慢，又会被 IDE / 安全软件的文件删除钩子拦下（SAFE_DELETE_BULK_CONFIRM_REQUIRED），
+// 导致 npm run pack 在收集依赖这一步直接失败。改为增量覆盖复制：同名文件会被
+// 新版本覆盖，运行时按包名解析，残留的旧包只会多占一点体积，不会导致模块缺失。
+fs.mkdirSync(DEST, { recursive: true })
 for (const name of seen) {
   const from = path.join(NM, name)
   const to = path.join(DEST, name)
@@ -166,4 +170,8 @@ for (const name of seen) {
 }
 
 const count = seen.size
-console.log(`[collect-server-deps] 已收集 ${count} 个包 -> server/node_modules`)
+fs.writeFileSync(
+  path.join(DEST, '.wexora-collected.json'),
+  JSON.stringify({ collectedAt: new Date().toISOString(), packages: [...seen].sort() }, null, 2),
+)
+console.log(`[collect-server-deps] 已收集 ${count} 个包 -> server/node_modules（增量覆盖）`)

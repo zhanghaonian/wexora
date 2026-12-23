@@ -30,6 +30,22 @@ function base64ToBytes(base64: string): Uint8Array {
   return bytes
 }
 
+/** OLE2 复合文档（旧版 .doc / .xls / .ppt）的魔数。 */
+const OLE2_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]
+
+function isOle2(bytes: Uint8Array): boolean {
+  if (bytes.length < OLE2_MAGIC.length) return false
+  return OLE2_MAGIC.every((value, index) => bytes[index] === value)
+}
+
+/** 旧版 Office 的友好提示（docx-preview / exceljs / pptx-preview 都只吃 OOXML）。 */
+function legacyMessage(ext: string): string {
+  if (ext === 'doc') return '旧版 .doc 文档暂不支持在线预览，请在应用中打开。'
+  if (ext === 'xls') return '旧版 .xls 表格暂不支持在线预览，请在应用中打开。'
+  if (ext === 'ppt') return '旧版 .ppt 演示文稿暂不支持在线预览，请在应用中打开。'
+  return '该 Office 文件暂不支持在线预览，请在应用中打开。'
+}
+
 export interface OfficePreviewProps {
   path: string
   sessionId?: string
@@ -56,18 +72,50 @@ function DocxPreview({ path, sessionId }: { path: string; sessionId?: string }):
       try {
         const data = await readBytes(path, sessionId, abort.signal)
         const bytes = base64ToBytes(data.base64)
-        const docx = await import('docx-preview')
+        if (isOle2(bytes)) {
+          if (alive) {
+            setError(legacyMessage('doc'))
+            setLoading(false)
+          }
+          return
+        }
         const host = hostRef.current
         if (host === null) return
         host.innerHTML = ''
-        const timeout = new Promise<never>((_, reject) => {
-          window.setTimeout(() => reject(new Error('解析超时')), 15_000)
-        })
-        const options = { className: 'wx-docx', breakPages: true }
-        const doc = await Promise.race([docx.parseAsync(bytes, options), timeout])
-        const nodes = await Promise.race([docx.renderDocument(doc, options), timeout])
-        host.innerHTML = ''
-        for (const node of nodes) host.appendChild(node as Node)
+        host.className = 'wx-docx-host'
+        // 有些 .doc 其实是 HTML 导出（Word「另存为网页」），不是 OOXML。
+        // 直接当 HTML 渲染，别让 docx-preview 抛「不是 zip」。
+        const head = new TextDecoder().decode(bytes.slice(0, 128)).trim().toLowerCase()
+        if (head.startsWith('<!doctype html') || head.startsWith('<html')) {
+          const iframe = document.createElement('iframe')
+          iframe.title = path
+          iframe.setAttribute('sandbox', 'allow-same-origin')
+          iframe.srcdoc = new TextDecoder().decode(bytes)
+          iframe.style.cssText = 'width:100%;height:100%;border:0;background:#fff'
+          host.appendChild(iframe)
+          if (alive) setLoading(false)
+          return
+        }
+        try {
+          // 首选 docx-preview：分页渲染，最接近 Word 的阅读体验。
+          const docx = await import('docx-preview')
+          const options = { className: 'wx-docx', breakPages: true }
+          const doc = await docx.parseAsync(bytes, options)
+          const nodes = await docx.renderDocument(doc, options)
+          if (!alive) return
+          host.innerHTML = ''
+          for (const node of nodes) host.appendChild(node as Node)
+        } catch {
+          // docx-preview 对部分含 OMML 公式 / 旧版命名的文档会抛错；
+          // 回退到 mammoth（容错更好，输出普通 HTML）。
+          const mammoth = await import('mammoth/mammoth.browser.js')
+          const result = await mammoth.convertToHtml({
+            arrayBuffer: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+          })
+          if (!alive) return
+          host.className = 'wx-mammoth'
+          host.innerHTML = result.value
+        }
         if (alive) setLoading(false)
       } catch (err) {
         if (alive) {
@@ -84,7 +132,7 @@ function DocxPreview({ path, sessionId }: { path: string; sessionId?: string }):
 
   return (
     <div style={officeHostStyle}>
-      <style>{`.wx-docx-wrapper{background:#fff;color:#111;}`}</style>
+      <style>{`.wx-docx-wrapper{background:#fff !important;color:#111 !important;}`}</style>
       <div ref={hostRef} style={{ width: '100%', height: '100%', overflow: 'auto' }} />
       {loading && (
         <div style={officeOverlayStyle}>
@@ -112,6 +160,13 @@ function PptxPreview({ path, sessionId }: { path: string; sessionId?: string }):
       try {
         const data = await readBytes(path, sessionId, abort.signal)
         const bytes = base64ToBytes(data.base64)
+        if (isOle2(bytes)) {
+          if (alive) {
+            setError(legacyMessage('ppt'))
+            setLoading(false)
+          }
+          return
+        }
         const { init } = await import('pptx-preview')
         const host = hostRef.current
         if (host === null) return
@@ -171,6 +226,10 @@ function ExcelPreview({ path, sessionId }: { path: string; sessionId?: string })
       try {
         const data = await readBytes(path, sessionId, abort.signal)
         const bytes = base64ToBytes(data.base64)
+        if (isOle2(bytes)) {
+          if (alive) setError(legacyMessage('xls'))
+          return
+        }
         const ExcelJS = (await import('exceljs')).default
         const workbook = new ExcelJS.Workbook()
         await workbook.xlsx.load(bytes.buffer.slice(0) as ArrayBuffer)

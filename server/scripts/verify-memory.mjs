@@ -265,7 +265,7 @@ await test('会话：skillsPrompt + memoryPrompt 都进系统提示', async () =
     tools: { run: async () => ({}) },
     toolList: () => [],
   }
-  const sessions = new SessionService(executor, base)
+  const sessions = new SessionService(executor, base, () => ({ provider: 'mock', model: 'mock' }))
   const first = sessions.create({})
   await sessions.prompt(first.sessionId, { content: [{ type: 'text', text: '帮我写周报' }] })
   assert.ok(seen.includes('技能：周报'), '技能片段应进系统提示')
@@ -276,7 +276,7 @@ await test('会话：skillsPrompt + memoryPrompt 都进系统提示', async () =
   const wired = new SessionService(executor, {
     ...base,
     memoryPrompt: (sessionId, text, workspaceId) => memory.buildPrompt({ sessionId, workspaceId, text, skillTags: ['周报'] }),
-  })
+  }, () => ({ provider: 'mock', model: 'mock' }))
   const second = wired.create({})
   await wired.prompt(second.sessionId, { content: [{ type: 'text', text: '帮我写周报' }] })
   assert.ok(seen.includes('技能：周报'), '技能片段应进系统提示')

@@ -19,6 +19,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
+import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
@@ -29,6 +30,8 @@ import { auditLog } from './audit.js'
 import type { PluginWebServerService } from './pluginWebServer.js'
 import { HostEntryTable, evaluateValue, parsePluginPatch, type LoaderRow } from './pluginPatch.js'
 import { PluginSandboxHost } from '../sandbox/PluginSandboxHost.js'
+import { parseCapabilities, type PluginCapabilities } from '../sandbox/capabilities.js'
+import type { ResourceRegistry } from './resourceRegistry.js'
 import type { ToolDefinition } from '../tools/registry.js'
 
 export type PluginSource = 'npm' | 'github' | 'url' | 'local'
@@ -70,6 +73,11 @@ export interface InstalledPluginRecord {
   /** 安装时计算的目录内容 SHA-256；null 表示旧记录未计算。 */
   integrity: string | null
   /**
+   * 指纹算法版本。`2` = 跳过 `node_modules`（安装期产物）。
+   * 缺失表示旧记录（指纹含 node_modules），首次 verify 时按新算法重新基线。
+   */
+  integrityVersion?: number
+  /**
    * 插件声明的能力：`fs` / `net` / `shell` / `env` / `credentials` /
    * `settings` / `llm` / `sessions` / `workspace` / `tools` / `events` /
    * `webServer` / `host` / `*`。
@@ -79,6 +87,8 @@ export interface InstalledPluginRecord {
   permissions: string[]
   /** 是否在 worker 沙箱里运行 host 入口（`wexora.sandbox`）。 */
   sandbox: boolean
+  /** 插件能力声明（`wexora.capabilities`，P0-01）。 */
+  capabilities: PluginCapabilities
   /** 插件目录绝对路径。 */
   path: string
   /** 更新前的备份目录（P6-17 回滚用）。 */
@@ -86,6 +96,12 @@ export interface InstalledPluginRecord {
   /** 签名 / 公钥（P6-18）。 */
   signature?: string | null
   publicKey?: string | null
+  /**
+   * 安装时的原始来源参数（source / name / version / repo / ref / subdir /
+   * url / path）。更新时据此重放同一来源，避免把 `sourceRef`（可能是
+   * `pkg@1.0` / `owner/repo@ref`）误当成包名或 repo。
+   */
+  installSpec?: Record<string, unknown>
 }
 
 /** 宿主暴露给 host 插件的服务面（由 index.ts 注入）。 */
@@ -125,6 +141,12 @@ export interface PluginInstallPayload {
   /** 签名（base64）与公钥（PEM）；提供时安装前验签（P6-18）。 */
   signature?: string
   publicKey?: string
+  /** 调用方生成的安装请求 id，用于 `pluginMarket.cancel` 定位。 */
+  requestId?: string
+  /** 内部用：取消信号（RPC 层不会传，测试 / 内部调用可用）。 */
+  signal?: AbortSignal
+  /** 内部用：阶段回调（RPC 层不会传；进度通过 `pluginMarket.installStatus` 轮询）。 */
+  onProgress?: (stage: PluginInstallStage) => void
 }
 
 const MANIFEST_VERSION = 1
@@ -132,6 +154,23 @@ const HOST_VERSION = '0.1.0'
 const DOWNLOAD_TIMEOUT_MS = 120_000
 /** 下发给浏览器的 client bundle 大小上限（防止插件目录里的巨型文件打爆内存）。 */
 const MAX_BUNDLE_BYTES = 8 * 1024 * 1024
+/** 单次下载的响应体上限（默认 200MB）：防止恶意 URL 用无限流打爆内存。 */
+const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
+/** 解压后的总字节上限（防 tar bomb）。 */
+const MAX_EXTRACT_BYTES = 512 * 1024 * 1024
+/** 解压条目数上限（防「小体积、海量空文件」的目录炸弹）。 */
+const MAX_EXTRACT_ENTRIES = 20_000
+/** 单个解压条目的字节上限。 */
+const MAX_EXTRACT_ENTRY_BYTES = 256 * 1024 * 1024
+/** 安装阶段名（progress / cancel 用）。 */
+export type PluginInstallStage =
+  | 'prepare'
+  | 'download'
+  | 'extract'
+  | 'validate'
+  | 'install'
+  | 'reload'
+  | 'done'
 
 /**
  * 编译后位于 <root>/server/dist/services。
@@ -230,6 +269,8 @@ interface PackageManifest {
   wexoraPermissions: string[]
   /** 是否在 worker 沙箱里运行 host 入口（`wexora.sandbox`）。 */
   wexoraSandbox: boolean
+  /** 插件能力声明（`wexora.capabilities`，P0-01）。 */
+  wexoraCapabilities: unknown
   topClient: string | null
   topHost: string | null
   main: string | null
@@ -260,6 +301,7 @@ function readPackageManifest(pkg: Record<string, unknown>): PackageManifest {
     wexoraBundlePatch: asString(bundleSection.patch),
     wexoraPermissions: asStringArray(wexora.permissions ?? pkgDsh.permissions),
     wexoraSandbox: wexora.sandbox === true || pkgDsh.sandbox === true,
+    wexoraCapabilities: isObject(wexora.capabilities) ? wexora.capabilities : undefined,
     topClient: asString(pkg.client),
     topHost: asString(pkg.host),
     main: asString(pkg.main),
@@ -286,7 +328,31 @@ function hashDirectory(dir: string): string {
       const full = path.join(current, entry.name)
       const relPath = rel.length === 0 ? entry.name : `${rel}/${entry.name}`
       if (entry.isDirectory()) {
+        // `node_modules` 是安装期产物（插件自带依赖 + 自链接），不参与包指纹：
+        // 否则 `npm install` 之后 verify 必然报「指纹不一致」。
+        if (entry.name === 'node_modules') continue
         walk(full, relPath)
+      } else if (entry.isSymbolicLink()) {
+        // 自链接（`node_modules/<自身包名> -> 插件目录`）是 `linkSelfPackage`
+        // 在安装后创建的运行时产物，目标还是绝对路径；跳过它，否则同一包
+        // 装到不同目录会得到不同指纹，且安装后 verify 必然失败。
+        let resolved = ''
+        try {
+          resolved = path.resolve(fs.realpathSync(full))
+        } catch {
+          resolved = ''
+        }
+        if (resolved.length > 0 && resolved === path.resolve(dir)) continue
+        // 其它链接也进指纹：安装后手工插入 / 替换链接必须被 verify 发现。
+        hash.update(relPath)
+        hash.update('\0')
+        hash.update('link:')
+        try {
+          hash.update(fs.readlinkSync(full))
+        } catch {
+          hash.update('<unreadable>')
+        }
+        hash.update('\0')
       } else if (entry.isFile()) {
         hash.update(relPath)
         hash.update('\0')
@@ -361,6 +427,19 @@ function allowedServices(permissions: readonly string[]): Set<string> | null {
 }
 
 /**
+ * `capabilities` 里已经声明的能力，折算成 `permissions` 词汇，供静态扫描
+ * 的「未声明能力」检查使用。否则会出现「声明了 childProcess 却被判缺 shell」
+ * 这种自相矛盾。
+ */
+function capabilityPermissions(caps: PluginCapabilities): Set<string> {
+  const out = new Set<string>()
+  if (caps.fs.read.length > 0 || caps.fs.write.length > 0) out.add('fs')
+  if (caps.net !== 'none') out.add('net')
+  if (caps.childProcess) out.add('shell')
+  return out
+}
+
+/**
  * 静态能力扫描：读插件入口（以及同目录少量 JS 文件），找出未声明的高危能力。
  * 不是完整的数据流分析，但能拦住「直接 require child_process / fs / 读 env」
  * 这类最常见的越权。
@@ -416,10 +495,18 @@ function buildRecord(
   integrity: string,
   signature?: string | null,
   publicKey?: string | null,
+  installSpec?: Record<string, unknown>,
 ): InstalledPluginRecord {
   const name = manifest.name
   const id = sanitizeId(name)
-  if (id.length === 0 || id === '.' || id === '..' || /[/\\]/.test(id)) {
+  if (
+    id.length === 0 ||
+    id === '.' ||
+    id === '..' ||
+    id.startsWith('.') ||
+    id === 'node_modules' ||
+    /[/\\]/.test(id)
+  ) {
     throw new RpcFailure('bad-package', 'package.json 的 name 无法用作插件 id')
   }
 
@@ -457,6 +544,7 @@ function buildRecord(
     manifest.wexoraExternal.length > 0 ? manifest.wexoraExternal : manifest.wexoraClientExternal
   const clientImmediately = manifest.wexoraImmediately || manifest.wexoraClientImmediately
 
+  const permissions = manifest.wexoraPermissions.length > 0 ? [...manifest.wexoraPermissions] : ['*']
   return {
     id,
     moduleId: name,
@@ -477,12 +565,15 @@ function buildRecord(
     status: enabled ? 'pending' : 'disabled',
     error: null,
     integrity,
+    integrityVersion: 2,
     ...(signature === undefined || signature === null ? {} : { signature }),
     ...(publicKey === undefined || publicKey === null ? {} : { publicKey }),
     // 旧插件没有 permissions：按 `['*']` 迁移，但安装时会告警。
-    permissions: manifest.wexoraPermissions.length > 0 ? manifest.wexoraPermissions : ['*'],
+    permissions,
     sandbox: manifest.wexoraSandbox,
+    capabilities: parseCapabilities(manifest.wexoraCapabilities, permissions),
     path: pkgDir,
+    ...(installSpec === undefined ? {} : { installSpec: { ...installSpec } }),
   }
 }
 
@@ -492,6 +583,8 @@ function normalizeRecord(value: unknown): InstalledPluginRecord | null {
   const name = asString(value.name)
   if (id === null || name === null) return null
   const status = asString(value.status) ?? 'pending'
+  const permissions = asStringArray(value.permissions)
+  const effectivePermissions = permissions.length > 0 ? permissions : ['*']
   return {
     id,
     moduleId: asString(value.moduleId) ?? name,
@@ -516,11 +609,14 @@ function normalizeRecord(value: unknown): InstalledPluginRecord | null {
     ) as PluginStatus,
     error: asString(value.error),
     integrity: asString(value.integrity),
+    ...(typeof value.integrityVersion === 'number' ? { integrityVersion: value.integrityVersion } : {}),
     signature: asString(value.signature),
     publicKey: asString(value.publicKey),
-    permissions: asStringArray(value.permissions).length > 0 ? asStringArray(value.permissions) : ['*'],
+    permissions: effectivePermissions,
     sandbox: value.sandbox === true,
+    capabilities: parseCapabilities(value.capabilities, effectivePermissions),
     path: asString(value.path) ?? '',
+    ...(isObject(value.installSpec) ? { installSpec: value.installSpec } : {}),
   }
 }
 
@@ -533,6 +629,15 @@ function readString(block: Buffer, start: number, length: number): string {
 
 function readOctal(block: Buffer, start: number, length: number): number {
   const slice = block.subarray(start, start + length)
+  // GNU tar 用 base-256 编码超大数值（最高位为 1）；普通八进制字段不会走到。
+  if (slice.length > 0 && (slice[0]! & 0x80) !== 0) {
+    let value = slice[0]! & 0x7f
+    for (let index = 1; index < slice.length; index += 1) {
+      value = value * 256 + (slice[index] ?? 0)
+      if (!Number.isFinite(value)) return 0
+    }
+    return value
+  }
   const nul = slice.indexOf(0)
   const text = (nul >= 0 ? slice.subarray(0, nul) : slice).toString('ascii').trim()
   if (text.length === 0) return 0
@@ -580,7 +685,15 @@ function safeEntryPath(root: string, rel: string): string | null {
   return isSafePluginPath(root, full) ? full : null
 }
 
-/** 解压 .tar.gz 到 dest，返回 dest。 */
+/**
+ * 解压 .tar.gz 到 dest，返回 dest。
+ *
+ * 安全边界（与框架同款信任模型，但更严）：
+ *   - 拒绝绝对路径 / 盘符 / `..` 段 / NUL（zip slip）；
+ *   - 直接跳过符号链接与硬链接（type 1/2），避免链接指向插件目录外；
+ *   - 限制条目数、单条目大小与解压总大小（tar bomb）；
+ *   - 只落普通文件 / 目录，设备文件与 FIFO 一律跳过。
+ */
 export function extractTarGz(archiveFile: string, dest: string): string {
   const compressed = fs.readFileSync(archiveFile)
   let tar: Buffer
@@ -594,6 +707,8 @@ export function extractTarGz(archiveFile: string, dest: string): string {
   let offset = 0
   let longName: string | null = null
   let paxPath: string | null = null
+  let entries = 0
+  let totalBytes = 0
   while (offset + 512 <= tar.length) {
     const header = tar.subarray(offset, offset + 512)
     if (header.every((byte) => byte === 0)) break
@@ -626,11 +741,24 @@ export function extractTarGz(archiveFile: string, dest: string): string {
     if (rel === null) continue
     const out = path.join(dest, rel)
 
+    entries += 1
+    if (entries > MAX_EXTRACT_ENTRIES) {
+      throw new RpcFailure('bad-archive', `压缩包条目过多（超过 ${MAX_EXTRACT_ENTRIES}）`)
+    }
+    if (size > MAX_EXTRACT_ENTRY_BYTES) {
+      throw new RpcFailure('bad-archive', `压缩包条目过大（超过 ${MAX_EXTRACT_ENTRY_BYTES} 字节）：${rel}`)
+    }
+    totalBytes += size
+    if (totalBytes > MAX_EXTRACT_BYTES) {
+      throw new RpcFailure('bad-archive', `压缩包解压后过大（超过 ${MAX_EXTRACT_BYTES} 字节）`)
+    }
+
     try {
       if (type === '5') {
         fs.mkdirSync(out, { recursive: true })
         continue
       }
+      // 符号链接 / 硬链接：一律跳过，避免链接指向插件目录外。
       if (type === '2' || type === '1') continue
       if (type !== '0' && type !== '\0' && type !== '7') continue
 
@@ -643,13 +771,32 @@ export function extractTarGz(archiveFile: string, dest: string): string {
   return dest
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit = {}): Promise<Response> {
+/** 合并外部取消信号与内部超时信号（Node < 20.3 时退回手工监听）。 */
+function combineSignals(external: AbortSignal | undefined, internal: AbortSignal): AbortSignal {
+  if (external === undefined) return internal
+  const anySignal = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any
+  if (typeof anySignal === 'function') return anySignal([external, internal])
+  const controller = new AbortController()
+  const abort = (): void => controller.abort()
+  if (external.aborted || internal.aborted) controller.abort()
+  else {
+    external.addEventListener('abort', abort, { once: true })
+    internal.addEventListener('abort', abort, { once: true })
+  }
+  return controller.signal
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  signal?: AbortSignal,
+): Promise<Response> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS)
   try {
     return await fetch(url, {
       ...init,
-      signal: controller.signal,
+      signal: combineSignals(signal, controller.signal),
       headers: {
         accept: 'application/octet-stream, application/json, */*',
         'user-agent': 'wexora-plugin-market',
@@ -658,6 +805,7 @@ async function fetchWithTimeout(url: string, init: RequestInit = {}): Promise<Re
       redirect: 'follow',
     })
   } catch (error) {
+    if (signal?.aborted === true) throw new RpcFailure('cancelled', '安装已取消')
     const aborted = error instanceof Error && error.name === 'AbortError'
     throw new RpcFailure('download-failed', aborted ? '下载超时' : `下载失败：${messageOf(error)}`)
   } finally {
@@ -665,19 +813,44 @@ async function fetchWithTimeout(url: string, init: RequestInit = {}): Promise<Re
   }
 }
 
-async function resolveNpmTarball(name: string, version?: string): Promise<string> {
+/** 带上限地读取响应体：超过 `limit` 立即中止，避免无限流打爆内存。 */
+async function readBodyWithLimit(response: Response, limit: number): Promise<Buffer> {
+  const body = response.body
+  if (body === null) return Buffer.alloc(0)
+  const reader = body.getReader()
+  const chunks: Buffer[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      const chunk = Buffer.from(value)
+      total += chunk.length
+      if (total > limit) {
+        await reader.cancel().catch(() => undefined)
+        throw new RpcFailure('download-too-large', `下载内容超过 ${limit} 字节上限`)
+      }
+      chunks.push(chunk)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks)
+}
+
+async function resolveNpmTarball(name: string, version?: string, signal?: AbortSignal): Promise<string> {
   const encoded = name.replace('/', '%2F')
   const base = `https://registry.npmjs.org/${encoded}`
   try {
     if (version !== undefined && version.trim().length > 0) {
-      const response = await fetchWithTimeout(`${base}/${encodeURIComponent(version.trim())}`)
+      const response = await fetchWithTimeout(`${base}/${encodeURIComponent(version.trim())}`, {}, signal)
       if (!response.ok) throw new RpcFailure('download-failed', `npm 版本不存在：HTTP ${response.status}`)
       const doc = (await response.json()) as Record<string, unknown>
       const tarball = isObject(doc.dist) ? asString(doc.dist.tarball) : null
       if (tarball === null) throw new RpcFailure('download-failed', 'npm 元数据缺少 dist.tarball')
       return tarball
     }
-    const response = await fetchWithTimeout(base)
+    const response = await fetchWithTimeout(base, {}, signal)
     if (!response.ok) throw new RpcFailure('download-failed', `npm 包不存在：HTTP ${response.status}`)
     const doc = (await response.json()) as Record<string, unknown>
     const tags = isObject(doc['dist-tags']) ? asString(doc['dist-tags'].latest) : null
@@ -694,7 +867,7 @@ async function resolveNpmTarball(name: string, version?: string): Promise<string
   }
 }
 
-async function resolveGitHubTarball(repo: string, ref?: string): Promise<string> {
+async function resolveGitHubTarball(repo: string, ref?: string, signal?: AbortSignal): Promise<string> {
   const match = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(repo)
   if (match === null) throw new RpcFailure('bad-request', 'repo 必须是 owner/name')
   const owner = match[1]
@@ -705,24 +878,30 @@ async function resolveGitHubTarball(repo: string, ref?: string): Promise<string>
   try {
     const response = await fetchWithTimeout(`https://api.github.com/repos/${owner}/${name}`, {
       headers: { accept: 'application/vnd.github+json' },
-    })
+    }, signal)
     if (response.ok) {
       const meta = (await response.json()) as Record<string, unknown>
       const branch = asString(meta.default_branch) ?? 'main'
       return `https://api.github.com/repos/${owner}/${name}/tarball/${encodeURIComponent(branch)}`
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof RpcFailure) throw error
     /* 落到 codeload 兜底 */
   }
   return `https://codeload.github.com/${owner}/${name}/tar.gz/refs/heads/main`
 }
 
-async function downloadArchive(url: string, workRoot: string, label: string): Promise<string> {
+async function downloadArchive(
+  url: string,
+  workRoot: string,
+  label: string,
+  signal?: AbortSignal,
+): Promise<string> {
   const archiveDir = path.join(workRoot, 'archive')
   fs.mkdirSync(archiveDir, { recursive: true })
-  const response = await fetchWithTimeout(url)
+  const response = await fetchWithTimeout(url, {}, signal)
   if (!response.ok) throw new RpcFailure('download-failed', `${label}：HTTP ${response.status}`)
-  const body = Buffer.from(await response.arrayBuffer())
+  const body = await readBodyWithLimit(response, MAX_DOWNLOAD_BYTES)
   if (body.length === 0) throw new RpcFailure('download-failed', `${label}：空响应`)
   const archiveFile = path.join(archiveDir, 'download.tgz')
   fs.writeFileSync(archiveFile, body)
@@ -788,6 +967,22 @@ function githubRepoRoot(sourceDir: string): string {
   return dirs.length === 1 ? path.join(sourceDir, dirs[0]) : sourceDir
 }
 
+/**
+ * 判断「链接条目」本身是否存在（不跟随链接）。
+ *
+ * 不能用 `fs.existsSync`：它会跟随符号链接 / junction，目标缺失时返回
+ * `false`。便携版换目录后留下的坏 junction 就是这样被误判成「不存在」，
+ * 后续 `symlinkSync` 又撞 `EEXIST`，坏链接永远修不好。
+ */
+function linkEntryExists(link: string): boolean {
+  try {
+    fs.lstatSync(link)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** 把项目根 node_modules 桥接进插件目录，让插件的裸 import 能解析到 Wexora 依赖。 */
 function bridgeNodeModules(pluginsRoot: string): void {
   const target = path.join(NODE_MODULES_ROOT, 'node_modules')
@@ -796,7 +991,7 @@ function bridgeNodeModules(pluginsRoot: string): void {
   try {
     // 已有链接可能指向旧位置（例如 dev 态指向仓库根 node_modules，换成安装版后
     // 仍留着），必须校验目标，否则插件会继续解析到不存在的依赖。
-    if (fs.existsSync(link)) {
+    if (linkEntryExists(link)) {
       let current: string | null = null
       try {
         current = path.resolve(pluginsRoot, fs.readlinkSync(link))
@@ -824,7 +1019,42 @@ function bridgeNodeModules(pluginsRoot: string): void {
 function isSafePluginPath(root: string, target: string): boolean {
   if (target.length === 0) return false
   const relative = path.relative(root, target)
-  return relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative)
+  if (relative.length === 0 || relative.startsWith('..') || path.isAbsolute(relative)) return false
+  // 词法检查之后再用 realpath 校验一次：本地安装用 `fs.cpSync` 复制目录，
+  // 默认会原样保留符号链接。若插件目录里有人工放置的 `client.js -> /etc/passwd`，
+  // 词法检查会放行，而 bundle() 的 readFileSync / host 的 import() 会跟随链接。
+  try {
+    const realRoot = fs.realpathSync(root)
+    const realTarget = fs.realpathSync(target)
+    const realRelative = path.relative(realRoot, realTarget)
+    return (
+      realRelative.length > 0 &&
+      !realRelative.startsWith('..') &&
+      !path.isAbsolute(realRelative)
+    )
+  } catch {
+    // 目标不存在：词法检查已足够，后续 fs 操作会因不存在而失败。
+    return true
+  }
+}
+
+/**
+ * 递归检查目录内是否含符号链接。本地安装（`fs.cpSync`）会原样复制链接，
+ * 而解压路径不会产生链接；这里在安装前统一拒绝，避免链接逃逸。
+ */
+function containsSymlink(dir: string): boolean {
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return false
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name)
+    if (entry.isSymbolicLink()) return true
+    if (entry.isDirectory() && containsSymlink(full)) return true
+  }
+  return false
 }
 
 export class PluginMarketService {
@@ -846,6 +1076,22 @@ export class PluginMarketService {
   private readonly provided = new Set<string>(['logger', 'wexora'])
   private hostContext: Context | null = null
   private opening: Promise<void> = Promise.resolve()
+  /** P3-2：资源回执台账（可选；由 index.ts 注入）。 */
+  private resourceRegistry: ResourceRegistry | undefined
+  /**
+   * 变更串行队列：安装 / 卸载 / 启停 / 更新 / 回滚都会改全局行表并全量
+   * reload，并发执行会互相覆盖清单与目录。这里把变更排成一条链。
+   */
+  private mutation: Promise<unknown> = Promise.resolve()
+  /** 进行中的安装（requestId → 取消控制器 / 阶段），供 cancel / installStatus 使用。 */
+  private readonly installs = new Map<
+    string,
+    { controller: AbortController; stage: PluginInstallStage; startedAt: number }
+  >()
+
+  setResourceRegistry(registry: ResourceRegistry): void {
+    this.resourceRegistry = registry
+  }
 
   private constructor(root: string, manifestFile: string, hostServices: PluginHostServices) {
     this.root = root
@@ -883,13 +1129,27 @@ export class PluginMarketService {
    */
   private async bootstrapHostServices(): Promise<void> {
     // 框架的 cordis Loader 服务：hmr / typert-loader 等行 inject `loader`。
+    //
+    // 必须在**独立 context** 上装载：loader 的 `internal/config` 钩子假设插件
+    // 来自 loader 自己的 entry 树（`fiber.parent.fiber` 一定存在），而插件市场
+    // 里的插件是普通 `ctx.plugin`（移动插件的 generation 尤其如此），钩子会抛
+    // `Cannot read properties of undefined (reading 'entry')`。独立 context
+    // 只保留 loader 服务本身，钩子不会挂到宿主 context 上。
     try {
       const mod = (await import('@deepseek-ai/cordis-plugin-loader')) as Record<string, unknown>
       const Loader = mod.default
       if (typeof Loader === 'function') {
-        this.ensureHostContext().plugin(Loader as any, {})
-        this.provided.add('loader')
-        console.log('[wexora-server] 宿主服务已装载： cordis loader')
+        const loaderCtx = new Context()
+        // `ctx.plugin` 返回 thenable Fiber：Loader 的 apply 是异步的，服务在
+        // fiber ready 之后才通过 reflect 提供。不 await 的话 `get('loader')`
+        // 会拿到 undefined，hmr / typert-loader 两行就会报「缺少宿主服务」。
+        await loaderCtx.plugin(Loader as any, {})
+        const loader = loaderCtx.get('loader')
+        if (loader !== undefined) {
+          this.ensureHostContext().provide('loader', loader)
+          this.provided.add('loader')
+          console.log('[wexora-server] 宿主服务已装载： cordis loader')
+        }
       }
     } catch (error) {
       console.warn('[wexora-server] cordis loader 服务装载失败：', messageOf(error))
@@ -944,7 +1204,7 @@ export class PluginMarketService {
       a.installedAt.localeCompare(b.installedAt),
     )
     for (const record of records) {
-      if (!record.enabled || !isSafePluginPath(this.root, record.path)) continue
+      if (!record.enabled || !isSafePluginPath(this.root, record.path) || !fs.existsSync(record.path)) continue
       const entries = this.readRecordPatch(record)
       if (entries !== null) this.tableIgnored.push(...this.table.apply(entries, record.id).ignored)
     }
@@ -955,6 +1215,19 @@ export class PluginMarketService {
     for (const id of [...this.rowFibers.keys()]) await this.unloadRow(id)
     this.rowErrors.clear()
     this.rowPlugins.clear()
+    // 已禁用 / 已删除 / 目录越界的普通 host 插件必须真正拆卸：旧实现只跳过
+    // 加载，已挂载的 fiber 会继续运行（表现为「禁用后插件仍在」）。
+    for (const id of [...this.fibers.keys(), ...this.sandboxes.keys()]) {
+      const record = this.records.get(id)
+      if (
+        record === undefined ||
+        !record.enabled ||
+        !isSafePluginPath(this.root, record.path) ||
+        !fs.existsSync(record.path)
+      ) {
+        await this.unloadHost(id)
+      }
+    }
     for (const row of this.table.list()) {
       await this.loadRow(row)
     }
@@ -965,7 +1238,7 @@ export class PluginMarketService {
     )
     for (const record of records) {
       if (!record.enabled) continue
-      if (!isSafePluginPath(this.root, record.path)) {
+      if (!isSafePluginPath(this.root, record.path) || !fs.existsSync(record.path)) {
         record.status = 'missing'
         record.error = '插件目录缺失或越界'
         continue
@@ -1028,61 +1301,271 @@ export class PluginMarketService {
       }))
   }
 
+  /** 串行执行一次变更，避免并发安装 / 卸载互相覆盖行表与清单。 */
+  private runMutation<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.mutation.then(task, task)
+    this.mutation = run.catch(() => undefined)
+    return run
+  }
+
+  /** 安装（RPC 入口）：排进变更队列，真正逻辑在 installLocked。 */
   async install(payload: PluginInstallPayload): Promise<InstalledPluginRecord> {
+    return this.runMutation(() => this.installLocked(payload))
+  }
+
+  /** 取消进行中的安装（按 requestId；未指定时取消最早的一个）。 */
+  cancel(requestId?: string): { cancelled: boolean; requestId: string | null } {
+    const id =
+      requestId !== undefined && requestId.length > 0
+        ? requestId
+        : [...this.installs.keys()][0] ?? null
+    if (id === null) return { cancelled: false, requestId: null }
+    const entry = this.installs.get(id)
+    if (entry === undefined) return { cancelled: false, requestId: id }
+    entry.controller.abort()
+    this.installs.delete(id)
+    auditLog.record({
+      type: 'plugin.install-cancel',
+      actor: 'user',
+      target: id,
+      outcome: 'ok',
+      data: { stage: entry.stage },
+    })
+    return { cancelled: true, requestId: id }
+  }
+
+  /** 进行中的安装快照（进度轮询）。 */
+  installStatus(): Array<{ requestId: string; stage: PluginInstallStage; startedAt: number }> {
+    return [...this.installs.entries()].map(([requestId, entry]) => ({
+      requestId,
+      stage: entry.stage,
+      startedAt: entry.startedAt,
+    }))
+  }
+
+  /** 当前插件 web 路由快照（诊断 / UI 展示）。 */
+  webServerRoutes(): Array<{ kind: string; path: string }> {
+    return this.hostServices.webServer?.list() ?? []
+  }
+
+  /** 读取宿主上下文里某个插件服务的状态（诊断用）。 */
+  serviceStatus(name: string): unknown {
+    try {
+      const service = this.ensureHostContext().get(name) as { status?: () => unknown } | undefined
+      return service?.status?.() ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 安装插件自己的 `dependencies`。
+   *
+   * 宿主桥接（`plugins/node_modules` → 宿主 `node_modules`）只覆盖 Wexora 已有的
+   * 包；插件自带的库（如 `qrcode` / `bonjour-service` / `mysql2`）必须装进插件
+   * 目录，否则 host 入口 `import` 时会 `Cannot find module`。
+   *
+   * 用 `npm install --omit=dev --ignore-scripts`：
+   *   - `--omit=dev`：插件运行不需要 devDependencies；
+   *   - `--ignore-scripts`：不执行依赖的安装脚本（插件包本身已可执行任意 JS，
+   *     但依赖树里的 postinstall 不应在宿主进程里跑）；
+   *   - `--legacy-peer-deps`：与仓库 `.npmrc` 一致，dsh 包的 peer 由宿主提供。
+   *
+   * 失败只告警：插件可能只需要其中一部分依赖，或依赖已是 optional；真正的
+   * 缺模块会在 `reloadAll` 里报出来，UI 能看到具体是哪个包。
+   */
+  private async installDependencies(pluginDir: string, signal: AbortSignal): Promise<void> {
+    let deps: Record<string, string> = {}
+    try {
+      const pkg = JSON.parse(
+        fs.readFileSync(path.join(pluginDir, 'package.json'), 'utf8'),
+      ) as { dependencies?: Record<string, string> }
+      deps = pkg.dependencies ?? {}
+    } catch {
+      return
+    }
+    const names = Object.keys(deps)
+    if (names.length === 0) return
+    // 已经装过（重装 / 更新时 node_modules 可能还在）：跳过，避免每次更新都跑 npm。
+    const missing = names.filter((name) => !fs.existsSync(path.join(pluginDir, 'node_modules', name)))
+    if (missing.length === 0) return
+    const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+    await new Promise<void>((resolve, reject) => {
+      let child: ReturnType<typeof spawn>
+      try {
+        child = spawn(
+          npm,
+          ['install', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps'],
+          {
+            cwd: pluginDir,
+            env: { ...process.env, npm_config_legacy_peer_deps: 'true' },
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+          },
+        )
+      } catch (error) {
+        reject(error)
+        return
+      }
+      let stderr = ''
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderr = (stderr + chunk.toString()).slice(-4_000)
+      })
+      const onAbort = (): void => {
+        try {
+          child.kill()
+        } catch {
+          /* ignore */
+        }
+        reject(new Error('安装已取消'))
+      }
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      child.on('error', (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      })
+      child.on('close', (code) => {
+        signal.removeEventListener('abort', onAbort)
+        if (code === 0) resolve()
+        else reject(new Error(`npm install 失败（${code}）：${stderr.trim().slice(-1_000)}`))
+      })
+    }).catch((error) => {
+      console.warn(
+        `[wexora-server] 插件 ${path.basename(pluginDir)} 依赖安装失败（插件可能无法加载）：`,
+        messageOf(error),
+      )
+    })
+  }
+
+  /**
+   * 真正的安装逻辑。调用方必须已持有变更队列（install / update）。
+   *
+   * 事务边界：
+   *   - 覆盖安装先把旧目录搬到同根下的备份目录，成功后才删除；
+   *   - 任一步失败（下载 / 校验 / reload）都恢复旧记录与旧目录；
+   *   - `keepBackup` 为 true 时（更新）保留备份，供 `rollback` 使用。
+   */
+  private async installLocked(
+    payload: PluginInstallPayload,
+    options: { keepBackup?: boolean } = {},
+  ): Promise<InstalledPluginRecord> {
     await this.opening
     const source = payload.source
     if (source !== 'npm' && source !== 'github' && source !== 'url' && source !== 'local') {
       throw new RpcFailure('bad-request', `不支持的安装来源：${String(source)}`)
     }
+    const requestId = asString(payload.requestId) ?? `install-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    if (this.installs.has(requestId)) {
+      throw new RpcFailure('in-progress', `安装请求已在进行中：${requestId}`)
+    }
+    const controller = new AbortController()
+    const signal = combineSignals(payload.signal, controller.signal)
+    const state = { controller, stage: 'prepare' as PluginInstallStage, startedAt: Date.now() }
+    this.installs.set(requestId, state)
+    const stage = (next: PluginInstallStage): void => {
+      state.stage = next
+      try {
+        payload.onProgress?.(next)
+      } catch {
+        /* 进度回调是旁路，不能因为 UI 回调抛错让安装失败 */
+      }
+      if (signal.aborted) throw new RpcFailure('cancelled', '安装已取消')
+    }
     const workRoot = fs.mkdtempSync(path.join(this.root, '.install-'))
     try {
+      stage('download')
       let sourceDir: string
       let sourceRef: string | null = null
+      const installSpec: Record<string, unknown> = { source }
       if (source === 'local') {
         const input = asString(payload.path)
         if (input === null) throw new RpcFailure('bad-request', 'local 安装需要 path')
+        const resolved = path.resolve(input)
+        // 从插件目录自身安装会形成递归复制；直接拒绝。
+        if (isSafePluginPath(this.root, resolved) || path.resolve(resolved) === path.resolve(this.root)) {
+          throw new RpcFailure('bad-request', '不能从插件安装目录内部安装')
+        }
         let stat: fs.Stats
         try {
-          stat = fs.statSync(input)
+          stat = fs.statSync(resolved)
         } catch {
-          throw new RpcFailure('bad-request', `路径不存在：${input}`)
+          throw new RpcFailure('bad-request', `路径不存在：${resolved}`)
         }
-        sourceRef = input
+        sourceRef = resolved
+        installSpec.path = resolved
         if (stat.isDirectory()) {
+          if (containsSymlink(resolved)) {
+            throw new RpcFailure('bad-package', '本地插件目录含符号链接，已拒绝安装（防止链接逃逸）')
+          }
           sourceDir = path.join(workRoot, 'extracted')
           fs.mkdirSync(sourceDir, { recursive: true })
-          fs.cpSync(input, sourceDir, { recursive: true })
+          fs.cpSync(resolved, sourceDir, { recursive: true })
         } else {
-          if (input.toLowerCase().endsWith('.zip')) {
+          if (resolved.toLowerCase().endsWith('.zip')) {
             throw new RpcFailure('bad-archive', '当前仅支持 .tar.gz / .tgz；zip 请先解压为目录')
           }
-          sourceDir = extractTarGz(input, path.join(workRoot, 'extracted'))
+          sourceDir = extractTarGz(resolved, path.join(workRoot, 'extracted'))
         }
       } else if (source === 'npm') {
         const name = asString(payload.name)
         if (name === null) throw new RpcFailure('bad-request', 'npm 安装需要 name')
-        sourceRef = payload.version?.trim() ? `${name}@${payload.version.trim()}` : name
-        const tarball = await resolveNpmTarball(name, payload.version)
-        sourceDir = await downloadArchive(tarball, workRoot, `npm ${sourceRef}`)
+        if (!/^(@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+$/.test(name) || name.includes('..')) {
+          throw new RpcFailure('bad-request', `npm 包名不合法：${name}`)
+        }
+        const version = asString(payload.version)?.trim()
+        if (version !== undefined && !/^[^/\\\s]+$/.test(version)) {
+          throw new RpcFailure('bad-request', `npm 版本不合法：${version}`)
+        }
+        sourceRef = version !== undefined ? `${name}@${version}` : name
+        installSpec.name = name
+        if (version !== undefined) installSpec.version = version
+        const tarball = await resolveNpmTarball(name, version, signal)
+        sourceDir = await downloadArchive(tarball, workRoot, `npm ${sourceRef}`, signal)
       } else if (source === 'github') {
         const repo = asString(payload.repo)
         if (repo === null) throw new RpcFailure('bad-request', 'github 安装需要 repo（owner/name）')
-        sourceRef = payload.ref?.trim() ? `${repo}@${payload.ref.trim()}` : repo
-        const tarball = await resolveGitHubTarball(repo, payload.ref)
-        sourceDir = await downloadArchive(tarball, workRoot, `GitHub ${sourceRef}`)
+        if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+          throw new RpcFailure('bad-request', `repo 必须是 owner/name：${repo}`)
+        }
+        const ref = asString(payload.ref)?.trim()
+        sourceRef = ref !== undefined ? `${repo}@${ref}` : repo
+        installSpec.repo = repo
+        if (ref !== undefined) installSpec.ref = ref
+        const subdir = asString(payload.subdir)
+        if (subdir !== undefined) installSpec.subdir = subdir
+        const tarball = await resolveGitHubTarball(repo, ref, signal)
+        sourceDir = await downloadArchive(tarball, workRoot, `GitHub ${sourceRef}`, signal)
       } else {
         const url = asString(payload.url)
         if (url === null || !/^https?:\/\//i.test(url)) {
           throw new RpcFailure('bad-request', 'url 安装需要 http(s) 地址')
         }
+        let parsed: URL
+        try {
+          parsed = new URL(url)
+        } catch {
+          throw new RpcFailure('bad-request', `url 无法解析：${url}`)
+        }
+        // 拒绝内嵌凭据的 URL（`https://user:pass@host/…`）：它会被写进
+        // sourceRef / 审计，泄露凭证。
+        if (parsed.username.length > 0 || parsed.password.length > 0) {
+          throw new RpcFailure('bad-request', 'url 不能包含用户名 / 密码')
+        }
         sourceRef = url
-        sourceDir = await downloadArchive(url, workRoot, 'URL')
+        installSpec.url = url
+        sourceDir = await downloadArchive(url, workRoot, 'URL', signal)
       }
 
+      stage('extract')
       const pkgDir = resolvePackageDir(
         source === 'github' ? githubRepoRoot(sourceDir) : sourceDir,
-        source === 'github' ? payload.subdir : undefined,
+        source === 'github' ? asString(payload.subdir) ?? undefined : undefined,
       )
+      stage('validate')
       let pkgRaw: Record<string, unknown>
       try {
         pkgRaw = JSON.parse(
@@ -1130,20 +1613,22 @@ export class PluginMarketService {
         integrity,
         payload.signature ?? null,
         payload.publicKey ?? null,
+        installSpec,
       )
 
       // 静态能力扫描：声明了具体权限的插件，不能用到未声明的高危能力。
       // 旧插件（`['*']`）只告警，避免破坏已有安装。
       const required = scanPluginSource(pkgDir, record.host ?? record.client)
       if (!record.permissions.includes('*')) {
+        const declared = new Set([...record.permissions, ...capabilityPermissions(record.capabilities)])
         const missing = [...required].filter(
-          (permission) => !record.permissions.includes(permission) && !record.permissions.includes('host'),
+          (permission) => !declared.has(permission) && !declared.has('host'),
         )
         if (missing.length > 0) {
           throw new RpcFailure(
             'permission-missing',
-            `插件 ${record.id} 使用了未声明的能力：${missing.join(', ')}（请在 package.json 的 wexora.permissions 中声明）`,
-            { missing, permissions: record.permissions },
+            `插件 ${record.id} 使用了未声明的能力：${missing.join(', ')}（请在 package.json 的 wexora.permissions 或 wexora.capabilities 中声明）`,
+            { missing, permissions: record.permissions, capabilities: record.capabilities },
           )
         }
       } else if (required.size > 0) {
@@ -1156,7 +1641,6 @@ export class PluginMarketService {
       if (existing !== undefined && payload.overwrite !== true) {
         throw new RpcFailure('already-installed', `插件 ${record.id} 已安装（先卸载或使用 overwrite）`)
       }
-      if (existing !== undefined) await this.uninstall(record.id)
 
       const dest = path.join(this.root, record.id)
       // 双保险：id 经过 sanitize，但仍确认目标目录没有越出 plugins 根，
@@ -1164,30 +1648,66 @@ export class PluginMarketService {
       if (!isSafePluginPath(this.root, dest)) {
         throw new RpcFailure('bad-package', `插件 id 无法作为安装目录：${record.id}`)
       }
+      stage('install')
+      // 覆盖安装：先把旧目录搬到备份，成功后再删。旧实现在这里直接
+      // `uninstall()`，一旦后续 rename / reload 失败就彻底丢失旧版本。
+      let backupDir: string | null = null
+      if (existing !== undefined) {
+        await this.unloadHost(record.id)
+        if (isSafePluginPath(this.root, existing.path) && fs.existsSync(existing.path)) {
+          backupDir = path.join(
+            this.root,
+            `.backup-${record.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          )
+          fs.renameSync(existing.path, backupDir)
+        }
+        this.records.delete(record.id)
+      }
       if (fs.existsSync(dest)) fs.rmSync(dest, { recursive: true, force: true })
       fs.mkdirSync(this.root, { recursive: true })
       fs.renameSync(pkgDir, dest)
       record.path = dest
+      // 先装插件自己的依赖（会创建 dest/node_modules），再建自链接：npm 可能
+      // 清掉自链接，顺序反了会让 `req.resolve(record.moduleId)` 失败。
+      await this.installDependencies(dest, signal)
       this.linkSelfPackage(dest, record.name)
-      const previousRecord = this.records.get(record.id)
       this.records.set(record.id, record)
       this.persist()
       // 安装后按新行表全量重载（patch 覆盖语义需要重建行序）。
       this.rebuildTable()
+      stage('reload')
       try {
         await this.reloadAll()
       } catch (error) {
-        // 事务回滚：reload 失败时恢复安装前记录（或删除新装记录）并清掉落盘目录，
-        // 避免留下「磁盘上有、运行时报错、清单说已装」的残留状态。
-        if (previousRecord !== undefined) this.records.set(record.id, previousRecord)
-        else this.records.delete(record.id)
+        // 事务回滚：恢复安装前记录与目录，避免「磁盘上有、运行时报错、清单说已装」。
+        this.records.delete(record.id)
+        if (fs.existsSync(dest)) fs.rmSync(dest, { recursive: true, force: true })
+        if (existing !== undefined) {
+          this.records.set(record.id, existing)
+          if (backupDir !== null && fs.existsSync(backupDir)) {
+            fs.renameSync(backupDir, dest)
+            existing.path = dest
+          }
+        }
         this.persist()
         this.rebuildTable()
         await this.reloadAll().catch(() => undefined)
-        if (fs.existsSync(dest)) fs.rmSync(dest, { recursive: true, force: true })
         throw error
       }
+      if (backupDir !== null) {
+        if (options.keepBackup === true) {
+          record.backupPath = backupDir
+        } else {
+          fs.rmSync(backupDir, { recursive: true, force: true })
+        }
+      }
       this.persist()
+      // 安装已落地：这里只报进度，不再检查取消（取消不会回滚已完成的安装）。
+      try {
+        payload.onProgress?.('done')
+      } catch {
+        /* 进度回调是旁路 */
+      }
       auditLog.record({
         type: 'plugin.install',
         actor: 'user',
@@ -1195,17 +1715,34 @@ export class PluginMarketService {
         outcome: 'ok',
         data: { source: record.source, version: record.version, enabled: record.enabled },
       })
+      // P3-2：登记资源回执（版本 / 哈希 / 来源）。
+      this.resourceRegistry?.record({
+        id: `plugin:${record.id}`,
+        kind: 'plugin',
+        version: record.version ?? '',
+        contentHash: record.integrity ?? '',
+        source: record.source,
+      })
       return cloneRecord(record)
     } finally {
+      this.installs.delete(requestId)
       fs.rmSync(workRoot, { recursive: true, force: true })
     }
   }
 
   async uninstall(id: string): Promise<{ removed: boolean }> {
+    return this.runMutation(() => this.uninstallLocked(id))
+  }
+
+  private async uninstallLocked(id: string): Promise<{ removed: boolean }> {
     await this.opening
     const record = this.records.get(id)
     if (record === undefined) throw new RpcFailure('not-found', `插件未安装：${id}`)
     await this.unloadHost(id)
+    // 备份目录（更新后未回滚）一并清理，避免残留。
+    if (record.backupPath !== undefined && isSafePluginPath(this.root, record.backupPath)) {
+      fs.rmSync(record.backupPath, { recursive: true, force: true })
+    }
     if (isSafePluginPath(this.root, record.path)) {
       fs.rmSync(record.path, { recursive: true, force: true })
     }
@@ -1214,15 +1751,23 @@ export class PluginMarketService {
     this.rebuildTable()
     await this.reloadAll()
     auditLog.record({ type: 'plugin.uninstall', actor: 'user', target: id, outcome: 'ok' })
+    this.resourceRegistry?.remove(`plugin:${id}`)
     return { removed: true }
   }
 
   async setEnabled(id: string, enabled: boolean): Promise<InstalledPluginRecord> {
+    return this.runMutation(() => this.setEnabledLocked(id, enabled))
+  }
+
+  private async setEnabledLocked(id: string, enabled: boolean): Promise<InstalledPluginRecord> {
     await this.opening
     const record = this.records.get(id)
     if (record === undefined) throw new RpcFailure('not-found', `插件未安装：${id}`)
     const previous = { enabled: record.enabled, status: record.status, error: record.error }
     record.enabled = enabled
+    // 禁用时必须真正拆卸已挂载的 host 插件：旧实现只改标记 + reloadAll，
+    // 而 reloadAll 不会卸载「无 patch 的普通 host 插件」，表现为禁用后仍在运行。
+    if (!enabled) await this.unloadHost(id)
     this.persist()
     this.rebuildTable()
     try {
@@ -1266,69 +1811,137 @@ export class PluginMarketService {
     if (record.integrity === null) {
       return { ok: false, expected: null, actual, reason: 'no-integrity' }
     }
+    // 旧记录（没有 integrityVersion）的指纹是旧算法（含 node_modules）算的；
+    // 升级后首次 verify 按新算法重新基线，避免「升级即报篡改」。
+    if (record.integrityVersion === undefined) {
+      record.integrity = actual
+      record.integrityVersion = 2
+      this.persist()
+      return { ok: true, expected: actual, actual }
+    }
     return { ok: record.integrity === actual, expected: record.integrity, actual }
   }
 
-  /** 更新插件（P6-17）：先备份旧目录，失败自动恢复。 */
+  /**
+   * 更新插件（P6-17）：按安装时的原始来源重放安装，旧目录由 installLocked
+   * 备份；失败自动恢复，成功保留备份供 `rollback`。
+   */
   async update(id: string, version?: string): Promise<InstalledPluginRecord> {
-    const record = this.records.get(id)
-    if (record === undefined) throw new RpcFailure('not-found', `插件未安装：${id}`)
-    const backup = `${record.path}.backup-${Date.now().toString(36)}`
-    if (!isSafePluginPath(this.root, record.path) || !fs.existsSync(record.path)) {
-      throw new RpcFailure('not-found', `插件目录不存在：${id}`)
-    }
-    fs.renameSync(record.path, backup)
-    record.backupPath = backup
-    this.persist()
-    try {
-      const entry = await this.install({
-        source: record.source,
-        name: record.sourceRef ?? record.name,
-        ...(version === undefined ? {} : { version }),
-        overwrite: true,
-        enabled: record.enabled,
+    return this.runMutation(async () => {
+      await this.opening
+      const record = this.records.get(id)
+      if (record === undefined) throw new RpcFailure('not-found', `插件未安装：${id}`)
+      if (!isSafePluginPath(this.root, record.path) || !fs.existsSync(record.path)) {
+        throw new RpcFailure('not-found', `插件目录不存在：${id}`)
+      }
+      const spec = record.installSpec ?? deriveInstallSpec(record)
+      const entry = await this.installLocked(
+        {
+          ...(spec as unknown as PluginInstallPayload),
+          source: record.source,
+          ...(version === undefined ? {} : { version }),
+          overwrite: true,
+          enabled: record.enabled,
+          requestId: `update-${id}-${Date.now().toString(36)}`,
+        },
+        { keepBackup: true },
+      )
+      auditLog.record({
+        type: 'plugin.update',
+        actor: 'user',
+        target: id,
+        outcome: 'ok',
+        data: { from: record.version, to: entry.version, source: record.source },
       })
-      fs.rmSync(backup, { recursive: true, force: true })
-      const updated = this.records.get(id)
-      if (updated !== undefined) {
-        updated.backupPath = undefined
-        this.persist()
-      }
       return entry
-    } catch (error) {
-      // 恢复旧目录。
-      try {
-        const current = this.records.get(id)
-        if (current !== undefined && fs.existsSync(current.path)) {
-          fs.rmSync(current.path, { recursive: true, force: true })
-        }
-        if (fs.existsSync(backup)) fs.renameSync(backup, record.path)
-        record.backupPath = undefined
-        this.persist()
-        this.rebuildTable()
-        await this.reloadAll().catch(() => undefined)
-      } catch {
-        /* 恢复失败时保留 backup 目录，便于人工处理 */
-      }
-      throw error
-    }
+    })
   }
 
   /** 回滚到更新前的版本（P6-17）。 */
   async rollback(id: string): Promise<InstalledPluginRecord> {
-    const record = this.records.get(id)
-    if (record === undefined) throw new RpcFailure('not-found', `插件未安装：${id}`)
-    const backup = record.backupPath
-    if (backup === undefined || !fs.existsSync(backup)) {
-      throw new RpcFailure('not-found', `插件 ${id} 没有可回滚的备份`)
+    return this.runMutation(async () => {
+      await this.opening
+      const record = this.records.get(id)
+      if (record === undefined) throw new RpcFailure('not-found', `插件未安装：${id}`)
+      const backup = record.backupPath
+      if (
+        backup === undefined ||
+        !isSafePluginPath(this.root, backup) ||
+        !fs.existsSync(backup)
+      ) {
+        throw new RpcFailure('not-found', `插件 ${id} 没有可回滚的备份`)
+      }
+      await this.unloadHost(id)
+      if (fs.existsSync(record.path)) fs.rmSync(record.path, { recursive: true, force: true })
+      fs.renameSync(backup, record.path)
+      record.backupPath = undefined
+      // 备份目录里的 package.json 可能与被回滚版本不同：重算元数据，
+      // 否则 list / verify / bundle 会继续用新版的版本号与指纹。
+      this.refreshRecordFromDisk(record)
+      this.persist()
+      this.rebuildTable()
+      try {
+        await this.reloadAll()
+      } catch (error) {
+        auditLog.record({
+          type: 'plugin.rollback',
+          actor: 'user',
+          target: id,
+          outcome: 'failed',
+          data: { error: messageOf(error) },
+        })
+        throw error
+      }
+      auditLog.record({
+        type: 'plugin.rollback',
+        actor: 'user',
+        target: id,
+        outcome: 'ok',
+        data: { version: record.version },
+      })
+      return cloneRecord(record)
+    })
+  }
+
+  /** 回滚 / 重装后按磁盘上的 package.json 重算记录元数据。 */
+  private refreshRecordFromDisk(record: InstalledPluginRecord): void {
+    let pkgRaw: Record<string, unknown>
+    try {
+      pkgRaw = JSON.parse(
+        fs.readFileSync(path.join(record.path, 'package.json'), 'utf8'),
+      ) as Record<string, unknown>
+    } catch {
+      return
     }
-    if (fs.existsSync(record.path)) fs.rmSync(record.path, { recursive: true, force: true })
-    fs.renameSync(backup, record.path)
-    record.backupPath = undefined
-    this.persist()
-    this.rebuildTable()
-    await this.reloadAll()
-    return cloneRecord(record)
+    const manifest = readPackageManifest(pkgRaw)
+    record.version = manifest.version
+    record.description = manifest.description
+    record.integrity = hashDirectory(record.path)
+    record.sandbox = manifest.wexoraSandbox
+    if (manifest.wexoraPermissions.length > 0) record.permissions = [...manifest.wexoraPermissions]
+    record.capabilities = parseCapabilities(manifest.wexoraCapabilities, record.permissions)
+    const clientRel =
+      manifest.wexoraClient ??
+      manifest.wexoraClientPath ??
+      manifest.exportsClient ??
+      manifest.topClient ??
+      'client.js'
+    const hostRel =
+      manifest.wexoraHost ?? manifest.topHost ?? manifest.exportsMain ?? manifest.main ?? 'index.js'
+    const platformOk =
+      manifest.wexoraPlatform === null ||
+      manifest.wexoraPlatform === '' ||
+      manifest.wexoraPlatform === 'web'
+    const clientFull = platformOk ? safeEntryPath(record.path, clientRel) : null
+    const hostFull = safeEntryPath(record.path, hostRel)
+    const patchFull =
+      manifest.wexoraBundlePatch !== null
+        ? safeEntryPath(record.path, manifest.wexoraBundlePatch)
+        : null
+    record.client = clientFull !== null && fs.existsSync(clientFull) ? clientRel : null
+    record.host = hostFull !== null && fs.existsSync(hostFull) ? hostRel : null
+    record.patch =
+      patchFull !== null && fs.existsSync(patchFull) ? (manifest.wexoraBundlePatch as string) : null
   }
 
   /** 插件安全审计（P6-18）：权限声明 / 静态扫描 / 签名。 */
@@ -1390,18 +2003,38 @@ export class PluginMarketService {
       if (error instanceof RpcFailure) throw error
       throw new RpcFailure('not-found', `读取 client bundle 失败：${messageOf(error)}`)
     }
+    // 文本校验：bundle 会以 Blob classic script 在浏览器里执行，二进制 / 含
+    // NUL 的文件（误把图片、wasm 当入口）必须拒绝，否则浏览器只会报一行
+    // 难以定位的语法错误。
+    const head = buffer.subarray(0, 4096)
+    if (head.includes(0)) {
+      throw new RpcFailure('bundle-invalid', 'client bundle 不是文本（含 NUL 字节）')
+    }
+    const code = buffer.toString('utf8')
+    // loader-format 契约：bundle 必须调用 `__ModuleLoader__.load({ id, factory })`
+    // 注册自身；不校验的话，浏览器端 `modules.import` 会抛「未注册」。
+    if (!/__ModuleLoader__\s*\.\s*load\s*\(/.test(code)) {
+      throw new RpcFailure(
+        'bundle-invalid',
+        'client bundle 不是 loader-format（缺少 __ModuleLoader__.load 调用）',
+      )
+    }
     return {
       id,
       rev: crypto.createHash('sha1').update(buffer).digest('hex').slice(0, 12),
-      code: buffer.toString('utf8'),
+      code,
     }
   }
 
   /** 关闭：拆卸 host 插件树。 */
   async dispose(): Promise<void> {
     await this.opening
+    // 等进行中的变更结束，避免 dispose 与 install 并发拆同一棵树。
+    await this.mutation.catch(() => undefined)
     for (const id of [...this.fibers.keys()]) await this.unloadHost(id)
     for (const id of [...this.sandboxes.keys()]) await this.unloadHost(id)
+    for (const entry of this.installs.values()) entry.controller.abort()
+    this.installs.clear()
     const ctx = this.hostContext
     this.hostContext = null
     if (ctx !== null) await ctx.fiber.dispose().catch(() => undefined)
@@ -1505,18 +2138,70 @@ export class PluginMarketService {
       allowed === null
         ? [...SANDBOX_SERVICES]
         : [...allowed].filter((service) => (SANDBOX_SERVICES as readonly string[]).includes(service))
-    const host = new PluginSandboxHost({
+    const allowedSet = new Set(services)
+    // 插件工具名占用表：两个插件注册同名工具时后者会静默覆盖前者（registry
+    // 是 Map.set 语义），表现为「装了 A 之后 B 的工具不见了」。这里直接拒绝。
+    const pluginToolNames = new Set<string>()
+    for (const other of this.sandboxes.values()) {
+      for (const name of other.toolNames()) pluginToolNames.add(name)
+    }
+    const baseOptions = {
       entry,
       config: record.config,
       permissions: record.permissions,
       services,
-      callService: (service, method, args) => this.callHostService(service, method, args),
-      tools: this.hostServices.tools as unknown as { register(tool: ToolDefinition): void } | undefined,
+      // 父进程侧二次校验：子进程可以直接写 IPC 帧（绕过 host.ts 的代理白名单），
+      // 所以这里必须按插件声明的能力再拦一次，否则 `permissions: ['tools']`
+      // 的插件也能调用 credentials / sessions 等宿主服务。
+      callService: (service: string, method: string, args: unknown[]) => {
+        if (!allowedSet.has(service)) {
+          auditLog.record({
+            type: 'plugin.sandbox-service-denied',
+            actor: record.id,
+            target: service,
+            outcome: 'rejected',
+            data: { method },
+            alert: true,
+          })
+          throw new Error(`沙箱服务未授权：${service}`)
+        }
+        return this.callHostService(service, method, args)
+      },
+      tools:
+        this.hostServices.tools === undefined
+          ? undefined
+          : {
+              register: (tool: ToolDefinition) => {
+                if (pluginToolNames.has(tool.name)) {
+                  throw new Error(`沙箱工具名已被其它插件占用：${tool.name}`)
+                }
+                pluginToolNames.add(tool.name)
+                ;(this.hostServices.tools as { register(tool: ToolDefinition): void }).register(tool)
+              },
+            },
       webServer: this.hostServices.webServer,
       events: this.hostServices.events,
       dataDir: ensureDataDir(),
       pluginDir: record.path,
-    })
+      workspaceDir: path.join(ensureDataDir(), 'workspace'),
+      capabilities: record.capabilities,
+    }
+    let host: PluginSandboxHost
+    // P0-7：OS 沙箱默认开启。只有显式 `WEXORA_OS_SANDBOX=0` 才退回普通
+    // 子进程（用于辅助进程缺失的开发环境或排查问题）。辅助进程启动失败
+    // 时仍然回退，但会打一条 warn——沙箱降级必须是可观测的。
+    if (process.env.WEXORA_OS_SANDBOX === '0') {
+      console.warn('[wexora-server] 已显式关闭 OS 沙箱（WEXORA_OS_SANDBOX=0），插件仅受 preload 能力护栏约束')
+      host = new PluginSandboxHost(baseOptions)
+    } else {
+      try {
+        host = new PluginSandboxHost({ ...baseOptions, osSandbox: true })
+      } catch (error) {
+        // 辅助进程缺失 / 启动失败：回退到普通子进程，不阻断插件加载。
+        console.warn('[wexora-server] OS 沙箱不可用，回退到普通子进程：', messageOf(error))
+        host = new PluginSandboxHost({ ...baseOptions, osSandbox: false })
+      }
+    }
     try {
       await host.ready
       this.sandboxes.set(record.id, host)
@@ -1802,9 +2487,29 @@ export class PluginMarketService {
     const link = path.join(pluginDir, 'node_modules', safe)
     try {
       fs.mkdirSync(path.dirname(link), { recursive: true })
-      if (!fs.existsSync(link)) {
-        fs.symlinkSync(pluginDir, link, process.platform === 'win32' ? 'junction' : 'dir')
+      // 同样用 lstat 判断条目本身：坏自链（目标目录被移动 / 删除）必须重建，
+      // 否则 `req.resolve(record.moduleId)` 会一直失败。
+      let current: string | null = null
+      if (linkEntryExists(link)) {
+        try {
+          current = path.resolve(pluginDir, fs.readlinkSync(link))
+        } catch {
+          current = null
+        }
       }
+      if (current !== null && path.resolve(current) === path.resolve(pluginDir)) return
+      if (linkEntryExists(link)) {
+        try {
+          fs.unlinkSync(link)
+        } catch {
+          try {
+            fs.rmdirSync(link)
+          } catch {
+            return
+          }
+        }
+      }
+      fs.symlinkSync(pluginDir, link, process.platform === 'win32' ? 'junction' : 'dir')
     } catch (error) {
       console.warn('[wexora-server] 插件自身包链接失败（自引用 patch 可能不可用）：', messageOf(error))
     }
@@ -1860,6 +2565,31 @@ export class PluginMarketService {
       'plugins.json',
     )
   }
+}
+
+/**
+ * 旧记录（没有 installSpec）的来源参数兜底：从 sourceRef 反解。
+ * 只用于更新 / 回滚，不改变已落盘清单的字段。
+ */
+function deriveInstallSpec(record: InstalledPluginRecord): Record<string, unknown> {
+  const ref = record.sourceRef ?? ''
+  if (record.source === 'npm') {
+    // `name@version`；scope 包以 `@scope/name` 开头，@ 只在首个字符时是 scope。
+    const at = ref.lastIndexOf('@')
+    if (at > 0) {
+      return { source: 'npm', name: ref.slice(0, at), version: ref.slice(at + 1) }
+    }
+    return { source: 'npm', name: ref.length > 0 ? ref : record.name }
+  }
+  if (record.source === 'github') {
+    const at = ref.lastIndexOf('@')
+    if (at > 0) {
+      return { source: 'github', repo: ref.slice(0, at), ref: ref.slice(at + 1) }
+    }
+    return { source: 'github', repo: ref }
+  }
+  if (record.source === 'url') return { source: 'url', url: ref }
+  return { source: 'local', path: ref }
 }
 
 function cloneRecord(record: InstalledPluginRecord): InstalledPluginRecord {

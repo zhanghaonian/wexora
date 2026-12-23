@@ -37,6 +37,18 @@ const cases = [
   ['agentPreset.list', {}],
   ['agentPreset.read', { agentPreset: 'default' }],
   ['agentPreset.openDocument', { agentPreset: 'default' }],
+  ['bot.list', {}],
+  ['bot.item.counts', { botId: 'bot-smoke' }],
+  ['bot.automation.list', {}],
+  ['bot.connector.list', {}],
+  ['bot.worker.list', {}],
+  ['bot.room.list', {}],
+  ['bot.folder.list', {}],
+  ['bot.template.list', {}],
+  ['bot.search', { query: 'x' }],
+  ['bot.usage', { botId: 'bot-smoke' }],
+  ['bot.audit', {}],
+  ['bot.reload', {}],
 ]
 
 const results = []

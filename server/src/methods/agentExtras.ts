@@ -13,7 +13,7 @@
  *   - 错误码只用 `rpcErrorSchema` 里已有的 code（一律 `bad-request` + `{issues}`）。
  */
 import type { GoalService, GoalRef } from '../services/goals.js'
-import type { PlanService, PlanItem, PlanProposal, PlanItemStatus, PlanStatus } from '../services/plans.js'
+import type { PlanService, PlanItem, PlanProposal, PlanItemStatus, PlanStatus, PlanNodeType } from '../services/plans.js'
 import type { TaskService, TaskItem, TaskStatus } from '../services/tasks.js'
 import { registerMethods } from '../rpc/router.js'
 import { RpcFailure } from '../rpc/protocol.js'
@@ -50,6 +50,25 @@ function sessionIdOf(payload: unknown): string {
 function optionalString(payload: unknown, key: string): string | undefined {
   const value = typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>)[key] : undefined
   return value === undefined ? undefined : String(value)
+}
+
+/** P2-1：计划项的扩展字段（阶段 / 优先级 / 节点类型 / 元数据）。 */
+function planItemExtras(raw: unknown): {
+  phase?: string
+  priority?: number
+  nodeType?: PlanNodeType
+  metadata?: Record<string, unknown>
+} {
+  if (typeof raw !== 'object' || raw === null) return {}
+  const record = raw as Record<string, unknown>
+  return {
+    ...(typeof record.phase === 'string' ? { phase: record.phase } : {}),
+    ...(typeof record.priority === 'number' ? { priority: record.priority } : {}),
+    ...(typeof record.nodeType === 'string' ? { nodeType: record.nodeType as PlanNodeType } : {}),
+    ...(record.metadata !== null && typeof record.metadata === 'object'
+      ? { metadata: record.metadata as Record<string, unknown> }
+      : {}),
+  }
 }
 
 function optionalNumber(payload: unknown, key: string): number | undefined {
@@ -97,7 +116,16 @@ export function registerAgentExtrasMethods(deps: AgentExtrasDeps): void {
         sessionId,
         title,
         optionalString(payload, 'summary') ?? '',
-        (optionalItems(payload, 'items') ?? []) as Array<{ content: string; status?: PlanItemStatus; dependsOn?: string[]; note?: string }>,
+        (optionalItems(payload, 'items') ?? []) as Array<{
+          content: string
+          status?: PlanItemStatus
+          dependsOn?: string[]
+          note?: string
+          phase?: string
+          priority?: number
+          nodeType?: PlanNodeType
+          metadata?: Record<string, unknown>
+        }>,
       )
     },
     'plan.get': async (payload) => {
@@ -122,6 +150,7 @@ export function registerAgentExtrasMethods(deps: AgentExtrasDeps): void {
         ...(typeof (raw as Record<string, unknown>).status === 'string' ? { status: (raw as Record<string, unknown>).status as PlanItemStatus } : {}),
         ...(Array.isArray((raw as Record<string, unknown>).dependsOn) ? { dependsOn: ((raw as Record<string, unknown>).dependsOn as unknown[]).map((entry) => String(entry)) } : {}),
         ...(typeof (raw as Record<string, unknown>).note === 'string' ? { note: String((raw as Record<string, unknown>).note) } : {}),
+        ...planItemExtras(raw),
       })
     },
     'plan.updateItem': async (payload) => {
@@ -132,11 +161,22 @@ export function registerAgentExtrasMethods(deps: AgentExtrasDeps): void {
       const status = optionalString(payload, 'status')
       const dependsOn = optionalStringArray(payload, 'dependsOn')
       const note = optionalString(payload, 'note')
+      const phase = optionalString(payload, 'phase')
+      const priority = optionalNumber(payload, 'priority')
+      const nodeType = optionalString(payload, 'nodeType')
+      const metadata =
+        typeof payload === 'object' && payload !== null && (payload as Record<string, unknown>).metadata !== null && typeof (payload as Record<string, unknown>).metadata === 'object'
+          ? ((payload as Record<string, unknown>).metadata as Record<string, unknown>)
+          : undefined
       return plans.updateItem(sessionId, proposalId, itemId, {
         ...(content === undefined ? {} : { content }),
         ...(status === undefined ? {} : { status: status as PlanItemStatus }),
         ...(dependsOn === undefined ? {} : { dependsOn }),
         ...(note === undefined ? {} : { note }),
+        ...(phase === undefined ? {} : { phase }),
+        ...(priority === undefined ? {} : { priority }),
+        ...(nodeType === undefined ? {} : { nodeType: nodeType as PlanNodeType }),
+        ...(metadata === undefined ? {} : { metadata }),
       })
     },
     'plan.removeItem': async (payload) => {
@@ -149,7 +189,16 @@ export function registerAgentExtrasMethods(deps: AgentExtrasDeps): void {
       return plans.replaceItems(
         sessionId,
         proposalId,
-        (optionalItems(payload, 'items') ?? []) as Array<{ content: string; status?: PlanItemStatus; dependsOn?: string[]; note?: string }>,
+        (optionalItems(payload, 'items') ?? []) as Array<{
+          content: string
+          status?: PlanItemStatus
+          dependsOn?: string[]
+          note?: string
+          phase?: string
+          priority?: number
+          nodeType?: PlanNodeType
+          metadata?: Record<string, unknown>
+        }>,
       )
     },
     'plan.approve': async (payload) => {
@@ -164,6 +213,16 @@ export function registerAgentExtrasMethods(deps: AgentExtrasDeps): void {
       const sessionId = sessionIdOf(payload)
       return plans.cancel(sessionId, optionalString(payload, 'proposalId') ?? '', optionalString(payload, 'reason') ?? '')
     },
+    // P2-1：计划 DAG（节点 + 依赖边 + 阶段）。
+    'plan.dag': async (payload) => plans.dag(sessionIdOf(payload)),
+    // P2-1：人工检查点（human-checkpoint 节点）。
+    'plan.checkpoint': async (payload) => ({ checkpoint: plans.checkpoint(sessionIdOf(payload)) }),
+    'plan.answerCheckpoint': async (payload) =>
+      plans.answerCheckpoint(
+        sessionIdOf(payload),
+        optionalString(payload, 'itemId') ?? '',
+        optionalString(payload, 'answer') ?? '',
+      ),
 
     // ---------------------------------------------------------- 工具审批
     'approval.request': async (payload) => {

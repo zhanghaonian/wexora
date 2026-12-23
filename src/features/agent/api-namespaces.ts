@@ -68,6 +68,11 @@ export const AGENT_API_NAMESPACES = {
     reset: 'toolPermission.reset',
     describe: 'toolPermission.describe',
   },
+  /** 网络出站策略（networkPolicy 域，后端 `methods/tools.ts`）。 */
+  networkPolicy: {
+    get: 'networkPolicy.get',
+    set: 'networkPolicy.set',
+  },
   /** 记忆：跨会话的长期记忆条目（memory 域，后端 `methods/memory.ts`）。 */
   memory: {
     list: 'memory.list',

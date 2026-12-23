@@ -16,7 +16,7 @@
 
 import { setFocusMode } from '@/features/layout/focus-mode'
 
-export type RightTabKind = 'guide' | 'files' | 'preview' | 'deliverables' | 'terminal' | 'browser' | 'tools'
+export type RightTabKind = 'guide' | 'files' | 'preview' | 'deliverables' | 'terminal' | 'browser' | 'tools' | 'bot' | 'room'
 
 export interface RightTab {
   id: string
@@ -29,6 +29,10 @@ export interface RightTab {
   sessionId?: string
   /** 浏览器标签：当前 URL。 */
   url?: string
+  /** bot 标签：bot id。 */
+  botId?: string
+  /** 群聊标签：room id。 */
+  roomId?: string
 }
 
 type Listener = () => void
@@ -41,6 +45,12 @@ interface RightPanelState {
   activeId: string | null
   /** 当前会话 id：面板的「开始」指南 / 交付物页在没有显式 sessionId 时用它。 */
   sessionId: string | undefined
+  /**
+   * P3-5：分屏。开启后右栏并排渲染两个标签（主 + 次），
+   * 例如左边文件预览、右边终端。
+   */
+  split: boolean
+  secondaryId: string | null
   listeners: Set<Listener>
 }
 
@@ -54,6 +64,8 @@ function ensureState(): RightPanelState {
       tabs: [],
       activeId: null,
       sessionId: undefined,
+      split: false,
+      secondaryId: null,
       listeners: new Set<Listener>(),
     }
   }
@@ -79,9 +91,12 @@ interface Snapshot {
   fullscreen: boolean
   tabs: RightTab[]
   activeId: string | null
+  /** P3-5：分屏状态（快照的一部分，UI 据此渲染两栏）。 */
+  split: boolean
+  secondaryId: string | null
 }
 
-let snapshot: Snapshot = { open: false, fullscreen: false, tabs: [], activeId: null }
+let snapshot: Snapshot = { open: false, fullscreen: false, tabs: [], activeId: null, split: false, secondaryId: null }
 
 function emit(): void {
   const state = ensureState()
@@ -91,6 +106,8 @@ function emit(): void {
     fullscreen: state.fullscreen,
     tabs: state.tabs,
     activeId: state.activeId,
+    split: state.split,
+    secondaryId: state.secondaryId,
   }
   // 停靠：面板打开时给对话列让出宽度（对齐 0.2.3 的右侧停靠列），会话头因此
   // 不被遮挡，右上角控制组始终可点。属性挂在 body 上，避开框架对 frame 的重渲染。
@@ -147,6 +164,44 @@ export function setFullscreen(value: boolean): void {
 /** 切换全屏。 */
 export function toggleFullscreen(): void {
   setFullscreen(!ensureState().fullscreen)
+}
+
+/**
+ * P3-5：切换分屏。
+ *
+ * 开启时把「当前激活标签」作为主栏，另一个标签（优先非 guide）作为次栏。
+ * 只有一个标签时不分屏（没有可并排的内容）。
+ */
+export function toggleSplit(): void {
+  const state = ensureState()
+  if (state.split) {
+    state.split = false
+    state.secondaryId = null
+    emit()
+    return
+  }
+  if (state.tabs.length < 2) return
+  const primary = state.activeId ?? state.tabs[0]?.id ?? null
+  const secondary = state.tabs.find((tab) => tab.id !== primary)?.id ?? null
+  if (primary === null || secondary === null) return
+  state.split = true
+  state.secondaryId = secondary
+  emit()
+}
+
+/** 设置次栏标签（分屏时点另一个标签）。 */
+export function setSecondaryTab(id: string): void {
+  const state = ensureState()
+  if (!state.split) return
+  if (state.tabs.some((tab) => tab.id === id)) {
+    state.secondaryId = id
+    emit()
+  }
+}
+
+export function getSplitState(): { split: boolean; secondaryId: string | null } {
+  const state = ensureState()
+  return { split: state.split, secondaryId: state.secondaryId }
 }
 
 function ensureGuideTab(): void {
@@ -243,14 +298,43 @@ export function openBrowserTab(url?: string): void {
 }
 
 /** 打开「更多工具」页（入口汇总）。 */
-export function openToolsTab(): void {
-  const state = ensureState()
+export function openToolsTab(): void {  const state = ensureState()
   const existing = state.tabs.find((tab) => tab.kind === 'tools')
   if (existing !== undefined) {
     activate(existing)
     return
   }
   const tab: RightTab = { id: 'tools', kind: 'tools', title: '更多工具' }
+  state.tabs.push(tab)
+  activate(tab)
+}
+
+/** 打开 bot 的 Home 面板（右栏「bot」标签）。 */
+export function openBotTab(botId: string, title?: string): void {
+  const state = ensureState()
+  const id = `bot:${botId}`
+  const existing = state.tabs.find((tab) => tab.id === id)
+  if (existing !== undefined) {
+    if (title !== undefined) existing.title = title
+    activate(existing)
+    return
+  }
+  const tab: RightTab = { id, kind: 'bot', title: title ?? 'Bot', botId }
+  state.tabs.push(tab)
+  activate(tab)
+}
+
+/** 打开群聊房间标签。 */
+export function openRoomTab(roomId: string, title?: string): void {
+  const state = ensureState()
+  const id = `room:${roomId}`
+  const existing = state.tabs.find((tab) => tab.id === id)
+  if (existing !== undefined) {
+    if (title !== undefined) existing.title = title
+    activate(existing)
+    return
+  }
+  const tab: RightTab = { id, kind: 'room', title: title ?? '群聊', roomId }
   state.tabs.push(tab)
   activate(tab)
 }
@@ -299,6 +383,8 @@ function baseName(path: string): string {
   openTerminal: openTerminalTab,
   openBrowser: openBrowserTab,
   openTools: openToolsTab,
+  openBot: openBotTab,
+  openRoom: openRoomTab,
   setCurrentSession,
   getCurrentSession,
   // 供会话头入口反映开合态（`chrome-components.tsx` 的 HeaderUtilities）。

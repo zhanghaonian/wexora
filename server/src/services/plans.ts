@@ -20,18 +20,26 @@
  * `server.ts` 把回执落进这里，本服务再落 `approval/decided` 并发 resolved 帧。
  */
 import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import { RpcFailure } from '../rpc/protocol.js'
 import { eventBus } from './events.js'
 import { questionService } from './questions.js'
 import { redactValue } from '../utils/redact.js'
 import { auditLog } from './audit.js'
 import { setPlanMode } from './toolPermissions.js'
+import { ensureDataDir } from '../store/paths.js'
+import { migrateFile, withSchemaVersion } from '../store/schema.js'
+import { startStateSync } from './state-persist.js'
 
 // ------------------------------------------------------------------ 词汇
 
 export type PlanStatus = 'pending' | 'approved' | 'rejected' | 'cancelled'
 
 export type PlanItemStatus = 'pending' | 'in_progress' | 'completed' | 'blocked'
+
+/** P2-1：计划节点类型。`human-checkpoint` 执行到该节点时暂停等输入。 */
+export type PlanNodeType = 'task' | 'phase' | 'human-checkpoint' | 'condition' | 'loop'
 
 export interface PlanItem {
   id: string
@@ -42,6 +50,14 @@ export interface PlanItem {
   dependsOn: string[]
   /** 备注（可选）。 */
   note?: string
+  /** P2-1：阶段名（同一 phase 的任务在 UI 上归组）。 */
+  phase?: string
+  /** P2-1：优先级（数字越小越靠前）。 */
+  priority?: number
+  /** P2-1：节点类型；缺省 `task`。 */
+  nodeType?: PlanNodeType
+  /** P2-1：节点元数据（人工检查点的提示 / 选项等）。 */
+  metadata?: Record<string, unknown>
 }
 
 export interface PlanProposal {
@@ -79,6 +95,10 @@ export interface PlanItemData {
   status: PlanItemStatus
   dependsOn: string[]
   note?: string
+  phase?: string
+  priority?: number
+  nodeType?: PlanNodeType
+  metadata?: Record<string, unknown>
 }
 
 export interface PlanEndData {
@@ -106,6 +126,17 @@ export interface PendingApproval {
    * Wexora 自己的审批页展示「模型到底想做什么」。
    */
   arguments?: Record<string, unknown>
+  /**
+   * 变更预览（P0-2）：`write_file` / `edit_file` 的 unified diff。
+   * 审批页据此渲染行级 diff，用户不用先点「允许」才知道改了什么。
+   */
+  diff?: string
+  /** 副作用标签（`overwrite-file` / `edit-file` / `execute-command` / `network-request` …）。 */
+  effects?: string[]
+  /** 影响对象：文件路径 / 命令 / URL。 */
+  target?: string
+  /** 命令风险分级（仅 run_command / job_start）。 */
+  risk?: { risk: string; reason: string }
   /** requested 帧的 rpcId：客户端回执要原样带回来。 */
   rpcId: string
   outcome?: ApprovalOutcome
@@ -127,6 +158,18 @@ export interface PlanSessionEvent {
 const proposals = new Map<string, PlanProposal[]>()
 const pending = new Map<string, PendingApproval>()
 const eventLogs = new Map<string, PlanSessionEvent[]>()
+
+// P4-4：落盘。计划审批到一半重启，计划不能丢。
+// `pending` 里的 rpcId 是进程内有效的（客户端回执要原样带回），重启后这些
+// 审批已经无法被响应，所以只恢复 proposals，pending 清空。
+const PLANS_FILE = path.join(ensureDataDir(), 'plans.json')
+const plansMigration = migrateFile(PLANS_FILE, [], () => ({ proposals: {} }))
+for (const [sessionId, list] of Object.entries(
+  (plansMigration.data.proposals ?? {}) as Record<string, PlanProposal[]>,
+)) {
+  if (Array.isArray(list)) proposals.set(sessionId, list)
+}
+startStateSync(PLANS_FILE, () => withSchemaVersion({ proposals: Object.fromEntries(proposals) }))
 /** 工具审批默认超时：挂起本轮等人工点，超时按拒绝处理。 */
 const DEFAULT_APPROVAL_TIMEOUT_MS = 10 * 60_000
 let itemSeq = 0
@@ -227,11 +270,122 @@ export class PlanService {
 
   // -------------------------------------------------------------- 提案
 
+  /**
+   * P1-6：回合结束但计划未完成。返回未完成项统计，供 session 层发
+   * `plan/stop` 事件并进入 `stopped` 终态。
+   *
+   * `openSteps > 0` 才算 stopped；全部完成时返回 0，调用方不应造停止条。
+   */
+  markStopped(sessionId: string): {
+    openSteps: number
+    done: number
+    total: number
+    focusStep?: string
+    items: PlanItem[]
+  } {
+    const proposal = list(sessionId).at(-1)
+    if (proposal === undefined) return { openSteps: 0, done: 0, total: 0, items: [] }
+    const done = proposal.items.filter((item) => item.status === 'completed').length
+    const open = proposal.items.filter((item) => item.status !== 'completed')
+    const focus = open[0]
+    return {
+      openSteps: open.length,
+      done,
+      total: proposal.items.length,
+      ...(focus === undefined ? {} : { focusStep: focus.content }),
+      items: proposal.items.map((item) => ({ ...item, dependsOn: [...item.dependsOn] })),
+    }
+  }
+
+  /**
+   * P2-1：计划 DAG（节点 + 依赖边 + 阶段）。给前端的 DAG / 时间线视图用。
+   */
+  dag(sessionId: string): {
+    nodes: Array<{
+      id: string
+      content: string
+      status: PlanItemStatus
+      phase?: string
+      priority?: number
+      nodeType: PlanNodeType
+    }>
+    edges: Array<{ from: string; to: string }>
+    phases: string[]
+  } {
+    const proposal = list(sessionId).at(-1)
+    if (proposal === undefined) return { nodes: [], edges: [], phases: [] }
+    const nodes = proposal.items.map((item) => ({
+      id: item.id,
+      content: item.content,
+      status: item.status,
+      ...(item.phase === undefined ? {} : { phase: item.phase }),
+      ...(item.priority === undefined ? {} : { priority: item.priority }),
+      nodeType: item.nodeType ?? 'task',
+    }))
+    const edges = proposal.items.flatMap((item) => item.dependsOn.map((from) => ({ from, to: item.id })))
+    const phases = [
+      ...new Set(
+        proposal.items
+          .map((item) => item.phase)
+          .filter((phase): phase is string => phase !== undefined && phase.length > 0),
+      ),
+    ]
+    return { nodes, edges, phases }
+  }
+
+  /**
+   * P2-1：当前等待人工输入的检查点（`human-checkpoint` 节点且状态 blocked）。
+   * 没有返回 undefined。
+   */
+  checkpoint(sessionId: string): {
+    itemId: string
+    content: string
+    metadata?: Record<string, unknown>
+  } | undefined {
+    const proposal = list(sessionId).at(-1)
+    const item = proposal?.items.find(
+      (row) => row.nodeType === 'human-checkpoint' && row.status === 'blocked',
+    )
+    if (item === undefined) return undefined
+    return {
+      itemId: item.id,
+      content: item.content,
+      ...(item.metadata === undefined ? {} : { metadata: item.metadata }),
+    }
+  }
+
+  /** P2-1：回答人工检查点；节点转 completed，计划可以继续。 */
+  answerCheckpoint(sessionId: string, itemId: string, answer: string): { item: PlanItem } {
+    const proposal = list(sessionId).at(-1)
+    if (proposal === undefined) {
+      throw new RpcFailure('bad-request', 'no plan for session', { issues: ['no plan for session'] })
+    }
+    const item = proposal.items.find((row) => row.id === itemId)
+    if (item === undefined) {
+      throw new RpcFailure('bad-request', `plan item "${itemId}" not found`, { issues: [`plan item "${itemId}" not found`] })
+    }
+    item.status = 'completed'
+    item.note = answer.trim().length > 0 ? answer.trim().slice(0, 2_000) : item.note
+    proposal.updatedAt = Date.now()
+    append(sessionId, 'plan/checkpoint-answered', { proposalId: proposal.id, itemId, answer: answer.slice(0, 2_000) })
+    publishProjection(sessionId)
+    return { item: { ...item, dependsOn: [...item.dependsOn] } }
+  }
+
   start(
     sessionId: string,
     title: string,
     summary = '',
-    items: Array<{ content: string; status?: PlanItemStatus; dependsOn?: string[]; note?: string }> = [],
+    items: Array<{
+      content: string
+      status?: PlanItemStatus
+      dependsOn?: string[]
+      note?: string
+      phase?: string
+      priority?: number
+      nodeType?: PlanNodeType
+      metadata?: Record<string, unknown>
+    }> = [],
   ): { proposal: PlanProposal } {
     const id = requireSession(sessionId)
     const trimmedTitle = title.trim()
@@ -283,6 +437,10 @@ export class PlanService {
         status: item.status,
         dependsOn: item.dependsOn,
         ...(item.note === undefined ? {} : { note: item.note }),
+        ...(item.phase === undefined ? {} : { phase: item.phase }),
+        ...(item.priority === undefined ? {} : { priority: item.priority }),
+        ...(item.nodeType === undefined ? {} : { nodeType: item.nodeType }),
+        ...(item.metadata === undefined ? {} : { metadata: item.metadata }),
       } satisfies PlanItemData)
     }
     publishProjection(id)
@@ -292,7 +450,16 @@ export class PlanService {
   addItem(
     sessionId: string,
     proposalId: string,
-    raw: { content: string; status?: PlanItemStatus; dependsOn?: string[]; note?: string },
+    raw: {
+      content: string
+      status?: PlanItemStatus
+      dependsOn?: string[]
+      note?: string
+      phase?: string
+      priority?: number
+      nodeType?: PlanNodeType
+      metadata?: Record<string, unknown>
+    },
   ): { item: PlanItem } {
     const id = requireSession(sessionId)
     const proposal = this.get(id, proposalId)
@@ -307,6 +474,10 @@ export class PlanService {
       status: item.status,
       dependsOn: item.dependsOn,
       ...(item.note === undefined ? {} : { note: item.note }),
+      ...(item.phase === undefined ? {} : { phase: item.phase }),
+      ...(item.priority === undefined ? {} : { priority: item.priority }),
+      ...(item.nodeType === undefined ? {} : { nodeType: item.nodeType }),
+      ...(item.metadata === undefined ? {} : { metadata: item.metadata }),
     } satisfies PlanItemData)
     publishProjection(id)
     return { item }
@@ -316,7 +487,16 @@ export class PlanService {
     sessionId: string,
     proposalId: string,
     itemId: string,
-    patch: { content?: string; status?: PlanItemStatus; dependsOn?: string[]; note?: string },
+    patch: {
+      content?: string
+      status?: PlanItemStatus
+      dependsOn?: string[]
+      note?: string
+      phase?: string
+      priority?: number
+      nodeType?: PlanNodeType
+      metadata?: Record<string, unknown>
+    },
   ): { item: PlanItem } {
     const id = requireSession(sessionId)
     const proposal = this.get(id, proposalId)
@@ -329,6 +509,10 @@ export class PlanService {
     if (patch.status !== undefined) item.status = requireItemStatus(patch.status)
     if (patch.dependsOn !== undefined) item.dependsOn = resolveDependencies(patch.dependsOn, proposal.items, item.id)
     if (patch.note !== undefined) item.note = patch.note.trim().length > 0 ? patch.note.trim() : undefined
+    if (patch.phase !== undefined) item.phase = patch.phase.trim().length > 0 ? patch.phase.trim() : undefined
+    if (patch.priority !== undefined) item.priority = patch.priority
+    if (patch.nodeType !== undefined) item.nodeType = patch.nodeType
+    if (patch.metadata !== undefined) item.metadata = patch.metadata
     proposal.updatedAt = Date.now()
     append(id, 'plan/item', {
       proposalId,
@@ -337,6 +521,10 @@ export class PlanService {
       status: item.status,
       dependsOn: item.dependsOn,
       ...(item.note === undefined ? {} : { note: item.note }),
+      ...(item.phase === undefined ? {} : { phase: item.phase }),
+      ...(item.priority === undefined ? {} : { priority: item.priority }),
+      ...(item.nodeType === undefined ? {} : { nodeType: item.nodeType }),
+      ...(item.metadata === undefined ? {} : { metadata: item.metadata }),
     } satisfies PlanItemData)
     publishProjection(id)
     return { item: { ...item, dependsOn: [...item.dependsOn] } }
@@ -405,7 +593,17 @@ export class PlanService {
    * 发起一次工具审批：发 `approval/requested` 帧并登记未决项。
    * 返回的 rpcId 是这一帧的稳定 id，客户端回执时原样带回。
    */
-  requestApproval(input: { sessionId: string; toolName: string; callId?: string; reason?: string; arguments?: Record<string, unknown> }): PendingApproval {
+  requestApproval(input: {
+    sessionId: string
+    toolName: string
+    callId?: string
+    reason?: string
+    arguments?: Record<string, unknown>
+    diff?: string
+    effects?: string[]
+    target?: string
+    risk?: { risk: string; reason: string }
+  }): PendingApproval {
     const sessionId = requireSession(input.sessionId)
     if (input.toolName.trim().length === 0) {
       throw new RpcFailure('bad-request', 'toolName is required', { issues: ['toolName is required'] })
@@ -417,6 +615,11 @@ export class PlanService {
       ...(input.callId === undefined ? {} : { callId: input.callId }),
       ...(input.reason === undefined || input.reason.trim().length === 0 ? {} : { reason: input.reason.trim() }),
       ...(input.arguments === undefined ? {} : { arguments: redactValue(input.arguments) as Record<string, unknown> }),
+      // P0-2：影响面随审批一起登记，`approval.pending` 直接带回前端。
+      ...(input.diff === undefined ? {} : { diff: input.diff }),
+      ...(input.effects === undefined ? {} : { effects: input.effects }),
+      ...(input.target === undefined ? {} : { target: input.target }),
+      ...(input.risk === undefined ? {} : { risk: input.risk }),
       rpcId: '',
       createdAt: Date.now(),
     }
@@ -625,7 +828,16 @@ function resolveDependencies(value: unknown, items: PlanItem[], selfId: string):
 }
 
 function normalizeItem(
-  raw: { content: string; status?: PlanItemStatus; dependsOn?: string[]; note?: string },
+  raw: {
+    content: string
+    status?: PlanItemStatus
+    dependsOn?: string[]
+    note?: string
+    phase?: string
+    priority?: number
+    nodeType?: PlanNodeType
+    metadata?: Record<string, unknown>
+  },
   existing: PlanItem[],
 ): PlanItem {
   const id = nextItemId()
@@ -636,6 +848,10 @@ function normalizeItem(
     status: raw.status === undefined ? 'pending' : requireItemStatus(raw.status),
     dependsOn: deps,
     ...(raw.note === undefined || raw.note.trim().length === 0 ? {} : { note: raw.note.trim() }),
+    ...(raw.phase === undefined || raw.phase.trim().length === 0 ? {} : { phase: raw.phase.trim() }),
+    ...(typeof raw.priority === 'number' && Number.isFinite(raw.priority) ? { priority: raw.priority } : {}),
+    ...(raw.nodeType === undefined ? {} : { nodeType: raw.nodeType }),
+    ...(raw.metadata === undefined ? {} : { metadata: raw.metadata }),
   }
 }
 

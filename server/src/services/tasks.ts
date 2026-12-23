@@ -13,8 +13,13 @@
  *       依赖被删时自动清掉悬空引用。
  */
 import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import { RpcFailure } from '../rpc/protocol.js'
 import { eventBus } from './events.js'
+import { ensureDataDir } from '../store/paths.js'
+import { migrateFile, withSchemaVersion } from '../store/schema.js'
+import { startStateSync } from './state-persist.js'
 
 export type TaskStatus = 'pending' | 'in_progress' | 'completed' | 'blocked'
 export type TaskScope = 'session' | 'workspace' | 'global'
@@ -69,6 +74,20 @@ const boards = new Map<string, TaskItem[]>()
 const eventLogs = new Map<string, TaskSessionEvent[]>()
 /** 跨会话任务板：不挂在某个会话的投影上，由 RPC / UI 直接读写。 */
 const crossSession: TaskItem[] = []
+
+// P4-4：落盘。任务板（含依赖 / 截止时间 / 优先级）重启后恢复。
+const TASKS_FILE = path.join(ensureDataDir(), 'tasks.json')
+const tasksMigration = migrateFile(TASKS_FILE, [], () => ({ boards: {}, crossSession: [] }))
+for (const [scope, list] of Object.entries(
+  (tasksMigration.data.boards ?? {}) as Record<string, TaskItem[]>,
+)) {
+  if (Array.isArray(list)) boards.set(scope, list)
+}
+const crossSessionRestored = tasksMigration.data.crossSession
+if (Array.isArray(crossSessionRestored)) crossSession.push(...(crossSessionRestored as TaskItem[]))
+startStateSync(TASKS_FILE, () =>
+  withSchemaVersion({ boards: Object.fromEntries(boards), crossSession }),
+)
 
 function requireSession(sessionId: string): string {
   if (sessionId.trim().length === 0) {

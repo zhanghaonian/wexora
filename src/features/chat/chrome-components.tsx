@@ -22,20 +22,83 @@ import { getFocusMode, subscribeFocusMode } from '@/features/layout/focus-mode'
 import { toggleFocusMode, toggleLeftSidebar, toggleRightSidebar } from '@/features/layout/layout-controls'
 import {
   getRightPanel,
+  getCurrentSession,
+  openBrowserTab,
+  openRightPanel,
+  openTerminalTab,
   subscribeRightPanel,
   toggleFullscreen,
 } from '@/features/preview/right-panel-store'
 
 /**
- * Agent Bridge 视图占位。Wexora 没有该 view 的数据源，这里只渲染一个说明卡，
- * 让 tabs 行可切换、可验证；真正的 Bridge 内容由后续接入。
+ * Agent Bridge 视图（P3-15）。
+ *
+ * 之前是纯占位（「该视图尚未接入数据源」）。现在接真实数据：当前会话的
+ * 上下文占用、累计用量、最近工具调用。数据走 `rpc-bridge`，与命令面板
+ * 同一套出口。
  */
 export function AgentBridgeView(): React.JSX.Element {
+  const [state, setState] = React.useState<{
+    sessionId?: string
+    context?: { used?: number; window?: number; percent?: number }
+    usage?: { total?: number; byModel?: Array<{ model?: string; count?: number }> }
+    error?: string
+  }>({})
+
+  React.useEffect(() => {
+    let alive = true
+    const load = async (): Promise<void> => {
+      try {
+        const { callRpc } = await import('./rpc-bridge')
+        const sessionId = getCurrentSession()
+        const context = sessionId === undefined
+          ? undefined
+          : ((await callRpc('session.contextUsage', { sessionId })) as { usage?: { used?: number; window?: number; percent?: number } } | undefined)?.usage
+        const usage = (await callRpc('usage.summary', {})) as { total?: number; byModel?: Array<{ model?: string; count?: number }> } | undefined
+        if (!alive) return
+        setState({ ...(sessionId === undefined ? {} : { sessionId }), ...(context === undefined ? {} : { context }), ...(usage === undefined ? {} : { usage }) })
+      } catch (error) {
+        if (alive) setState({ error: error instanceof Error ? error.message : String(error) })
+      }
+    }
+    void load()
+    const timer = window.setInterval(() => void load(), 5_000)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+    }
+  }, [])
+
+  const percent = state.context?.percent ?? (state.context?.used !== undefined && state.context?.window !== undefined && state.context.window > 0
+    ? Math.round((state.context.used / state.context.window) * 100)
+    : undefined)
+
   return (
     <div className="wx-agent-bridge" data-agent-bridge-view="">
       <div className="wx-agent-bridge__card">
-        <div className="wx-agent-bridge__title">Agent Bridge</div>
-        <div className="wx-agent-bridge__desc">该视图尚未接入数据源，暂时仅作占位。</div>
+        <div className="wx-agent-bridge__title">会话概览</div>
+        {state.error !== undefined ? (
+          <div className="wx-agent-bridge__desc">{state.error}</div>
+        ) : (
+          <>
+            <div className="wx-agent-bridge__desc">
+              当前会话：{state.sessionId ?? '（未选择）'}
+            </div>
+            {percent !== undefined && (
+              <div className="wx-agent-bridge__desc">
+                上下文占用：{state.context?.used ?? 0} / {state.context?.window ?? 0} token（{percent}%）
+              </div>
+            )}
+            {state.usage?.total !== undefined && (
+              <div className="wx-agent-bridge__desc">累计调用：{state.usage.total} 次</div>
+            )}
+            {state.usage?.byModel !== undefined && state.usage.byModel.length > 0 && (
+              <div className="wx-agent-bridge__desc">
+                按模型：{state.usage.byModel.map((item) => `${item.model ?? '?'} ${item.count ?? 0}`).join(' · ')}
+              </div>
+            )}
+          </>
+        )}
       </div>
     </div>
   )
@@ -175,8 +238,8 @@ function useSidebarCollapsed(): boolean {
   return collapsed
 }
 
-/** 全局快捷键：右栏开关 / 专注模式 / 右栏全屏 / Esc 退出专注模式。 */
-function useLayoutShortcuts(): void {
+/** 全局快捷键：右栏开关 / 专注模式 / 右栏全屏 / 浏览器 / 终端 / Esc 退出专注模式。 */
+export function useLayoutShortcuts(): void {
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
@@ -185,6 +248,22 @@ function useLayoutShortcuts(): void {
           toggleFocusMode()
         }
         return
+      }
+      // 指南页 advertised 的 Ctrl+T（浏览器）/ Ctrl+`（终端）：不带 Alt，
+      // 所以要在上面的 Ctrl+Alt 分支之前单独判断。
+      if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
+        if (event.code === 'KeyT') {
+          event.preventDefault()
+          openRightPanel()
+          openBrowserTab()
+          return
+        }
+        if (event.code === 'Backquote') {
+          event.preventDefault()
+          openRightPanel()
+          openTerminalTab(getCurrentSession())
+          return
+        }
       }
       if (!event.ctrlKey || !event.altKey || event.metaKey) return
       if (event.code === 'KeyB') {
@@ -208,7 +287,8 @@ export function HeaderUtilities(): React.JSX.Element {
   const state = useRightPanel()
   const focus = useFocusMode()
   const sidebarCollapsed = useSidebarCollapsed()
-  useLayoutShortcuts()
+  // 快捷键在 `App` 里统一挂（见 App.tsx）：这里只在有会话时渲染，挂在这里
+  // 会让空白态下的 Ctrl+T / Ctrl+` 失效。
 
   const sidebarLabel = sidebarCollapsed ? '展开左栏' : '收起左栏'
   const focusLabel = focus.focus ? '退出专注模式' : '专注模式（隐藏左右栏）'

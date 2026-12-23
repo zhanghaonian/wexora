@@ -16,6 +16,7 @@ import {
   messageOf,
   type Translate,
 } from './shared'
+import { formatDateTime } from './format'
 
 export interface BackupTabProps {
   host: AgentHost
@@ -24,7 +25,7 @@ export interface BackupTabProps {
 
 function formatTime(timestamp: number): string {
   try {
-    return new Date(timestamp).toLocaleString()
+    return formatDateTime(timestamp)
   } catch {
     return ''
   }

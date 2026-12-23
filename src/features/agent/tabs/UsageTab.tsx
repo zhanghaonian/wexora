@@ -4,6 +4,7 @@
 import React from 'react'
 import type { AgentHost } from '../host'
 import { AgentButton, EmptyState, ErrorText, Hint, StatusChip, messageOf, type Translate } from './shared'
+import { formatDateTime } from './format'
 
 export interface UsageTabProps {
   host: AgentHost
@@ -197,7 +198,7 @@ export function UsageTab(props: UsageTabProps): React.ReactNode {
                 <div key={crash.id} className="wx-agent-row">
                   <div className="wx-agent-row-main">
                     <span className="wx-agent-row-title">{crash.message}</span>
-                    <span className="wx-agent-row-meta">{new Date(crash.at).toLocaleString()}</span>
+                    <span className="wx-agent-row-meta">{formatDateTime(crash.at)}</span>
                   </div>
                 </div>
               ))}

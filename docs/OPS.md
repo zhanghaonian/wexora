@@ -91,6 +91,28 @@ node server/scripts/verify-p8.mjs
 
 ## 8. 更新
 
-- 版本号：`host.updateInfo`。
+- 版本号：`host.updateInfo`（后端）/ 设置 → 系统 → 版本更新（壳）。
 - 签名：`npm run sign:all`；发布前 `WEXORA_REQUIRE_SIGNED=1 npm run dist`。
-- 自动更新通道待接入；当前手动替换安装包。
+- 自动更新：`electron-updater` + GitHub Releases（`package.json` 的 `build.publish`）。
+  打包时生成 `dist/latest.yml` 与 `resources/app-update.yml`；应用启动 60s 后静默
+  检查一次，也可在「应用 → 检查更新」或设置 → 系统里手动检查。
+- 发布流程：
+  1. `git push github main`（远端 `github` = `https://github.com/zhanghaonian/wexora.git`）；
+  2. `npm run dist` 产出 `dist/Wexora Setup <version>.exe` + `latest.yml`；
+  3. `GH_TOKEN=<pat> npx electron-builder --win --publish always` 上传 Release
+     （或手动在 GitHub Releases 里上传 `*.exe` / `latest.yml` / `*.blockmap`）；
+  4. 下次启动时应用即可检测到新版本并下载安装。
+- 更新源只认 GitHub Releases 的 `latest.yml`；换源改 `build.publish` 后重新打包。
+- **签名校验已关闭**（`build.win.verifyUpdateCodeSignature: false`），与 DSH 桌面版
+  同一套做法：DSH 的 exe 全部未签名，其 `resources/app-update.yml` 也没有
+  `publisherName`。项目用自签证书（`CN=Wexora`，不在系统受信任根里），
+  `Get-AuthenticodeSignature` 会返回 `UntrustedRoot`，electron-updater 的 publisher
+  校验会拒绝安装包。关掉后只校验 `latest.yml` 里的 sha512。
+  换成受信任的 OV/EV 证书后，删掉该字段即可恢复校验。
+- 最终 `resources/app-update.yml` 形如：
+  ```yaml
+  owner: zhanghaonian
+  repo: wexora
+  provider: github
+  updaterCacheDirName: wexora-updater
+  ```

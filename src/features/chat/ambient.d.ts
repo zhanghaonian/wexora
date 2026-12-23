@@ -69,6 +69,8 @@ interface WexoraServerBridgeInfo {
   port: number
   localPort: number
   managed: boolean
+  /** 内置浏览器反向代理端口；0 表示未启动。 */
+  browserProxyPort?: number
 }
 
 interface WexoraServerBridge {
@@ -84,14 +86,14 @@ interface WexoraServerBridge {
   /** 顶部应用栏：弹原生菜单。 */
   openMenu(name: 'application' | 'edit', x: number, y: number): Promise<void>
   /** 顶部应用栏命令。 */
-  command(command: 'settings' | 'reload' | 'restart'): Promise<void>
+  command(command: 'settings' | 'reload' | 'restart' | 'check-update'): Promise<void>
   /**
    * 回报当前主题的实际计算色（窗口背景 / Windows caption 按钮色）。
    * 色值来自渲染进程的 `--wx-*` 计算值，主进程据此套用，不硬编码。
    */
   setThemeMode(mode: { background: string; foreground: string }): void
-  /** 主进程请求打开设置面板。 */
-  onOpenSettings(callback: () => void): () => void
+  /** 主进程请求打开设置面板（可带分区名，如「系统」）。 */
+  onOpenSettings(callback: (section?: string) => void): () => void
   /** 首次运行引导是否已看过。 */
   getOnboardingSeen(): Promise<boolean>
   setOnboardingSeen(): void
@@ -109,6 +111,38 @@ interface WexoraServerBridge {
     defaultPath?: string
     multiSelections?: boolean
   }): Promise<{ canceled: boolean; paths: string[] }>
+  /** P3-9：当前安装版本。 */
+  appVersion(): Promise<string>
+  /** P3-9：当前更新状态（面板首次渲染时取）。 */
+  getUpdateState(): Promise<WexoraUpdateState>
+  /** P3-9：检查更新（GitHub Releases）。 */
+  checkUpdate(): Promise<WexoraUpdateState>
+  /** P3-9：下载更新（进度经 onUpdateState 推送）。 */
+  downloadUpdate(): Promise<WexoraUpdateState>
+  /** P3-9：退出并安装（已下载完成）。 */
+  installUpdate(): void
+  /** P3-9：更新状态推送。 */
+  onUpdateState(callback: (state: WexoraUpdateState) => void): () => void
+}
+
+/** 更新状态（与 `shell/src/preload.ts` 的 `UpdateState` 同形）。 */
+interface WexoraUpdateState {
+  phase:
+    | 'idle'
+    | 'unsupported'
+    | 'checking'
+    | 'available'
+    | 'not-available'
+    | 'downloading'
+    | 'downloaded'
+    | 'error'
+  currentVersion: string
+  version?: string
+  notes?: string
+  percent?: number
+  received?: number
+  total?: number
+  error?: string
 }
 
 /** `index.html` 内联启动页的句柄。 */

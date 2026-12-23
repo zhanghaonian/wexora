@@ -390,6 +390,12 @@ html body[data-wexora-focus][data-wexora-right-panel-open]
   white-space: nowrap;
 }
 
+/* 运行中摘要跟随最新一行：关掉 ellipsis，让行尾（最新内容）不被截断，
+   配合 GroupReasoning 把 scrollLeft 滚到行尾。 */
+.wx-group-reasoning__summary[data-follow-end] {
+  text-overflow: clip;
+}
+
 .wx-group-reasoning__body {
   padding: 4px 0 4px 22px;
   color: var(--dsw-alias-label-tertiary);
@@ -661,9 +667,8 @@ button[aria-label^='Access mode, current']:not(.wx-access-mode__trigger) {
 /* 回合尾部的产出文件行。 */
 .wx-deliverables {
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 8px;
-  flex-wrap: wrap;
   padding: 4px 0;
   font-family: var(--wx-font-sans);
   font-size: 12px;
@@ -673,87 +678,248 @@ button[aria-label^='Access mode, current']:not(.wx-access-mode__trigger) {
 
 .wx-deliverables__label {
   flex: none;
+  color: var(--dsw-alias-label-dimmed, var(--dsw-alias-label-tertiary));
 }
 
 .wx-deliverables__list {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
   min-width: 0;
 }
 
-.wx-deliverable-card {
-  display: inline-flex;
-  align-items: center;
-  max-width: 240px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 6px;
-  background: var(--dsw-alias-bg-module-platform, transparent);
-  color: var(--dsw-alias-label-secondary);
-  font-family: inherit;
-  font-size: 12px;
-  line-height: 18px;
+/* ------------------------------------------------------------------ *
+ * 模板库（输入框下方）
+ * ------------------------------------------------------------------ */
+
+.wx-template-dock {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--dsh-composer-card-max-width, 780px);
+  margin: 0 auto;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 12px;
+  background: var(--dsw-specific-tip, var(--dsw-alias-bg-base));
+  overflow: hidden;
 }
 
-.wx-deliverable-card:hover {
+.wx-template-dock__header {
+  box-sizing: border-box;
+  width: 100%;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  border: none;
+  background: none;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+}
+
+.wx-template-dock__header:hover {
   background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-primary);
 }
 
-.wx-deliverable-card__main {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+.wx-template-dock__icon {
+  display: grid;
+  place-items: center;
+  color: var(--dsw-alias-label-tertiary);
+  flex: none;
+}
+
+.wx-template-dock__title {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  flex: none;
+}
+
+.wx-template-dock__hint {
   min-width: 0;
-  padding: 3px 8px;
-  border: none;
-  background: none;
-  color: inherit;
-  cursor: pointer;
-  font: inherit;
-}
-
-.wx-deliverable-card__open {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  padding: 3px 6px;
-  border: none;
-  border-left: 1px solid var(--dsw-alias-border-l2);
-  background: none;
-  color: var(--dsw-alias-label-caption);
-  cursor: pointer;
-}
-
-.wx-deliverable-card__open:hover {
-  color: var(--dsw-alias-label-primary);
-}
-
-.wx-deliverable-card__thumb {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-}
-
-.wx-deliverable-card__thumbImg {
-  width: 16px;
-  height: 16px;
-  border-radius: 3px;
-  object-fit: cover;
-}
-
-.wx-deliverable-card__name {
+  flex: auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--dsw-alias-label-caption);
+  font-size: 12px;
+  line-height: 20px;
 }
 
-.wx-deliverable-card__size {
+.wx-template-dock__chevron {
+  display: grid;
+  place-items: center;
+  color: var(--dsw-alias-label-tertiary);
   flex: none;
+}
+
+.wx-template-dock__body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 10px 10px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+}
+
+.wx-template-dock__tabs {
+  display: flex;
+  gap: 4px;
+  padding-top: 8px;
+  overflow-x: auto;
+}
+
+.wx-template-dock__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: none;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.wx-template-dock__tab:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.wx-template-dock__tab[data-active] {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.wx-template-dock__tab-icon {
+  display: grid;
+  place-items: center;
+}
+
+.wx-template-dock__tab-hint {
   color: var(--dsw-alias-label-caption);
+  font-size: 11px;
+}
+
+.wx-template-dock__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding-bottom: 2px;
+}
+
+.wx-template-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+  text-align: left;
+  padding: 9px 10px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.wx-template-card:hover {
+  border-color: var(--dsw-alias-state-business-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.wx-template-card[data-picked] {
+  border-color: var(--dsw-alias-state-success-primary);
+}
+
+.wx-template-card__name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+}
+
+.wx-template-card__ok {
+  color: var(--dsw-alias-state-success-primary);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.wx-template-card__desc {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.wx-template-card__tags {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.wx-template-card__tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-base);
+  border: 1px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-caption);
+  font-size: 10px;
+  line-height: 15px;
+}
+
+/* 过程组里的中间正文（进度说明） */
+
+.wx-process-group__text {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 2px 0 2px 22px;
+}
+
+/* 对话里的交付物卡片 */
+
+.wx-deliverables {
+  margin: 12px 0 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.wx-deliverables__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.wx-deliverables__icon {
+  display: grid;
+  place-items: center;
+  color: var(--dsw-alias-state-success-primary);
+}
+
+.wx-deliverables__title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.wx-deliverables__count {
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-dimmed, var(--dsw-alias-label-caption));
 }

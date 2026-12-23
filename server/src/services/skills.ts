@@ -18,8 +18,11 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { ensureDataDir } from '../store/paths.js'
 import { listSkills, skillsDirectory, type SkillDirectoryEntry } from './skillDir.js'
+import { findSkillMarketEntry } from './skillMarket.js'
+import type { ResourceRegistry } from './resourceRegistry.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 
 export interface SkillRecord {
@@ -47,6 +50,14 @@ export interface SkillRecord {
   editable: boolean
   created_at: number
   updated_at: number
+  /** P2-6：安装时的上游正文（三方合并的 base）。 */
+  installedInstruction?: string
+  /** P2-6：安装 / 更新时的内容哈希。 */
+  contentHash?: string
+  /** P2-6：上游版本。 */
+  upstreamVersion?: string
+  /** P2-6：本地是否改过（与 installedInstruction 比较）。 */
+  localModified?: boolean
 }
 
 /** 框架 skill.list 的一行。 */
@@ -113,6 +124,12 @@ export class SkillService {
   private readonly localCache = new Map<string, SkillCacheBucket>()
   /** 上次扫描跳过的坏文件（`skill.rescan` 的诊断输出）。 */
   private scanErrors: Array<{ path: string; error: string }> = []
+  /** P3-2：资源回执台账（可选；由 index.ts 注入）。 */
+  private resourceRegistry: ResourceRegistry | undefined
+
+  setResourceRegistry(registry: ResourceRegistry): void {
+    this.resourceRegistry = registry
+  }
   /**
    * 全局技能目录 `<dataDir>/skills` 的条目缓存（按 path 的 mtime + size 逐文件
    * 失效）。这一目录由「MCP 与技能」页导入，条目形态与 Agent Desktop 的
@@ -431,13 +448,15 @@ export class SkillService {
     const hits = this.resolveFor(text, workspace)
     if (hits.length === 0) return { constrained: false, allowed: [], declared: [] }
     const declared = hits
-      .filter((skill) => skill.allowed_tools.length > 0)
-      .map((skill) => ({ name: skill.name, tools: [...skill.allowed_tools] }))
-    const declaredHits = hits.filter((skill) => skill.allowed_tools.length > 0)
-    // 有技能没写 allowed_tools → 它不参与约束。
-    if (declaredHits.length !== hits.length) return { constrained: false, allowed: [], declared }
-    const sets = declaredHits.map((skill) => new Set(skill.allowed_tools.map(normalizeToolName)))
-    let intersection = [...sets[0]!]
+      .map((skill) => ({ name: skill.name, tools: skillToolSet(skill) ?? [] }))
+      .filter((item) => item.tools.length > 0)
+    const declaredHits = hits.filter((skill) => (skillToolSet(skill)?.length ?? 0) > 0)
+    // 有技能没写 allowed_tools / permissions → 它不参与约束。
+    if (declaredHits.length !== hits.length) {
+      return { constrained: false, allowed: declared.flatMap((item) => item.tools), declared }
+    }
+    const sets = declaredHits.map((skill) => new Set((skillToolSet(skill) ?? []).map(normalizeToolName)))
+    let intersection = [...(sets[0] ?? [])]
     for (const set of sets.slice(1)) intersection = intersection.filter((name) => set.has(name))
     if (intersection.length === 0) return { constrained: false, allowed: [], declared }
     return { constrained: true, allowed: intersection, declared }
@@ -530,6 +549,8 @@ export class SkillService {
     // 去重会让用户新建的那条被静默丢弃。
     if (this.list().some((skill) => skill.name === name)) throw new Error(`技能「${name}」已存在`)
     const now = Date.now() / 1000
+    // P2-6：从市场安装时记下上游正文 / 版本 / 哈希，供更新检查与三方合并。
+    const market = findSkillMarketEntry(name)
     const record: SkillRecord = {
       id: `skill-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
       name,
@@ -552,9 +573,25 @@ export class SkillService {
       editable: true,
       created_at: now,
       updated_at: now,
+      ...(market === undefined
+        ? {}
+        : {
+            installedInstruction: market.instruction,
+            contentHash: hashSkillText(market.instruction),
+            upstreamVersion: market.version,
+            localModified: false,
+          }),
     }
     this.userSkills.push(record)
     this.persist()
+    // P3-2：登记资源回执。
+    this.resourceRegistry?.record({
+      id: `skill:${record.id}`,
+      kind: 'skill',
+      version: record.version || '0.0.0',
+      contentHash: hashSkillText(record.instruction),
+      source: record.source,
+    })
     return record
   }
 
@@ -562,12 +599,24 @@ export class SkillService {
     const record = this.userSkills.find((skill) => skill.id === id)
     if (record === undefined) throw new Error(`技能「${id}」不存在`)
     const next: SkillRecord = { ...record, ...patch, id: record.id, updated_at: Date.now() / 1000 }
+    // P2-6：本地改了正文就标记 localModified，更新检查 / 三方合并据此提示。
+    if (patch.instruction !== undefined && patch.instruction !== record.installedInstruction) {
+      next.localModified = true
+    }
     if (next.name.trim().length === 0) throw new Error('技能名称不能为空')
     next.triggers = dedupe(next.triggers)
     next.allowed_tools = dedupe(next.allowed_tools)
     next.tags = dedupe(next.tags)
     Object.assign(record, next)
     this.persist()
+    this.resourceRegistry?.record({
+      id: `skill:${record.id}`,
+      kind: 'skill',
+      version: record.version || '0.0.0',
+      contentHash: hashSkillText(record.instruction),
+      source: record.source,
+      status: 'updated',
+    })
     return record
   }
 
@@ -576,8 +625,242 @@ export class SkillService {
     if (index < 0) throw new Error(`技能「${id}」不存在`)
     this.userSkills.splice(index, 1)
     this.persist()
+    this.resourceRegistry?.remove(`skill:${id}`)
     return { removed: true }
   }
+
+  // ------------------------------------------------------------------ P6-09 技能管理增强
+
+  /** 搜索 / 过滤技能（名称 / 描述 / 标签 / 分类 / 备注）。 */
+  search(
+    query: string,
+    options?: { category?: string; tag?: string; source?: 'local' | 'user'; enabled?: boolean },
+  ): { skills: SkillRecord[]; total: number } {
+    const needle = String(query ?? '').trim().toLowerCase()
+    const filtered = this.list().filter((skill) => {
+      if (options?.enabled !== undefined && skill.enabled !== options.enabled) return false
+      if (options?.source !== undefined && skill.source !== options.source) return false
+      if (options?.category !== undefined && options.category.length > 0 && skill.category !== options.category) return false
+      if (options?.tag !== undefined && options.tag.length > 0 && !skill.tags.includes(options.tag)) return false
+      if (needle.length === 0) return true
+      const haystack = `${skill.name} ${skill.description} ${skill.tags.join(' ')} ${skill.category} ${skill.note}`.toLowerCase()
+      return haystack.includes(needle)
+    })
+    return { skills: filtered, total: filtered.length }
+  }
+
+  /** 启用 / 停用技能。 */
+  setEnabled(id: string, enabled: boolean): SkillRecord {
+    const record = this.userSkills.find((skill) => skill.id === id)
+    if (record === undefined) throw new Error(`技能「${id}」不存在`)
+    record.enabled = enabled
+    record.updated_at = Date.now() / 1000
+    this.persist()
+    return record
+  }
+
+  /** 复制技能（新 id / 新名字）。 */
+  duplicate(id: string, name?: string): SkillRecord {
+    const source = this.userSkills.find((skill) => skill.id === id)
+    if (source === undefined) throw new Error(`技能「${id}」不存在`)
+    const nextName = (name ?? `${source.name}-copy`).trim()
+    if (nextName.length === 0) throw new Error('技能名称不能为空')
+    if (this.list().some((skill) => skill.name === nextName)) throw new Error(`技能「${nextName}」已存在`)
+    const now = Date.now() / 1000
+    const copy: SkillRecord = {
+      ...source,
+      id: `skill-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      name: nextName,
+      hit_count: 0,
+      last_used_at: 0,
+      created_at: now,
+      updated_at: now,
+    }
+    this.userSkills.push(copy)
+    this.persist()
+    return copy
+  }
+
+  /** 导出为 SKILL.md。 */
+  exportSkill(id: string): { markdown: string; filename: string } {
+    const skill = this.list().find((item) => item.id === id)
+    if (skill === undefined) throw new Error(`技能「${id}」不存在`)
+    const lines = [
+      '---',
+      `name: ${skill.name}`,
+      ...(skill.description.length > 0 ? [`description: ${skill.description}`] : []),
+      ...(skill.triggers.length > 0 ? [`triggers: [${skill.triggers.join(', ')}]`] : []),
+      ...(skill.allowed_tools.length > 0 ? [`allowed-tools: [${skill.allowed_tools.join(', ')}]`] : []),
+      ...(skill.category.length > 0 ? [`category: ${skill.category}`] : []),
+      ...(skill.tags.length > 0 ? [`tags: [${skill.tags.join(', ')}]`] : []),
+      ...(skill.priority !== 0 ? [`priority: ${skill.priority}`] : []),
+      ...(skill.version.length > 0 ? [`version: ${skill.version}`] : []),
+      ...(skill.dependencies.length > 0 ? [`dependencies: [${skill.dependencies.join(', ')}]`] : []),
+      ...(skill.permissions.length > 0 ? [`permissions: [${skill.permissions.join(', ')}]`] : []),
+      '---',
+      '',
+      skill.instruction,
+    ]
+    return { markdown: lines.join('\n'), filename: `${skill.name}.md` }
+  }
+
+  /** 校验 SKILL.md 文本（不写盘）。 */
+  validate(text: string): { ok: boolean; errors: string[]; parsed?: ParsedSkill } {
+    try {
+      const parsed = parseSkillMarkdown(text)
+      const errors: string[] = []
+      if (parsed.name.trim().length === 0) errors.push('缺少 name')
+      if (parsed.description.trim().length === 0 && parsed.instruction.trim().length === 0) {
+        errors.push('缺少 description 或正文')
+      }
+      return { ok: errors.length === 0, errors, ...(errors.length === 0 ? { parsed } : {}) }
+    } catch (error) {
+      return { ok: false, errors: [error instanceof Error ? error.message : String(error)] }
+    }
+  }
+
+  /** 依赖校验：列出缺失的技能。 */
+  validateDependencies(): { missing: Array<{ skill: string; dependency: string }> } {
+    const names = new Set(this.list().map((skill) => skill.name))
+    const missing: Array<{ skill: string; dependency: string }> = []
+    for (const skill of this.list()) {
+      for (const dependency of skill.dependencies) {
+        if (!names.has(dependency)) missing.push({ skill: skill.name, dependency })
+      }
+    }
+    return { missing }
+  }
+
+  // ------------------------------------------------------------------ P2-6 技能商店
+
+  /** 检查更新：对比市场目录的版本 / 内容哈希。 */
+  checkUpdates(): {
+    updates: Array<{ id: string; name: string; installedVersion?: string; upstreamVersion: string; localModified: boolean }>
+  } {
+    const updates: Array<{ id: string; name: string; installedVersion?: string; upstreamVersion: string; localModified: boolean }> = []
+    for (const skill of this.userSkills) {
+      const entry = findSkillMarketEntry(skill.name)
+      if (entry === undefined) continue
+      const upstreamHash = hashSkillText(entry.instruction)
+      if (skill.contentHash === upstreamHash) continue
+      updates.push({
+        id: skill.id,
+        name: skill.name,
+        ...(skill.upstreamVersion === undefined ? {} : { installedVersion: skill.upstreamVersion }),
+        upstreamVersion: entry.version,
+        localModified: skill.localModified === true,
+      })
+    }
+    return { updates }
+  }
+
+  /**
+   * 更新技能：三方合并（base = 安装时正文，ours = 本地，theirs = 上游）。
+   * `strategy` 决定冲突怎么解：ours（保留本地）/ theirs（用上游）/ manual（手选）。
+   */
+  merge(
+    id: string,
+    strategy: 'ours' | 'theirs' | 'manual',
+    manualText?: string,
+  ): { skill: SkillRecord; conflicts: number } {
+    const skill = this.userSkills.find((item) => item.id === id)
+    if (skill === undefined) throw new Error(`技能「${id}」不存在`)
+    const entry = findSkillMarketEntry(skill.name)
+    if (entry === undefined) throw new Error(`技能市场里没有「${skill.name}」`)
+    const base = skill.installedInstruction ?? entry.instruction
+    const ours = skill.instruction
+    const theirs = entry.instruction
+    let merged = theirs
+    let conflicts = 0
+    if (strategy === 'ours') {
+      merged = ours
+    } else if (strategy === 'manual') {
+      merged = String(manualText ?? ours)
+    } else {
+      const result = threeWayMerge(base, ours, theirs)
+      merged = result.text
+      conflicts = result.conflicts
+    }
+    skill.instruction = merged
+    skill.installedInstruction = theirs
+    skill.contentHash = hashSkillText(theirs)
+    skill.upstreamVersion = entry.version
+    skill.localModified = merged !== theirs
+    skill.updated_at = Date.now() / 1000
+    this.persist()
+    return { skill, conflicts }
+  }
+
+  /** 回滚到安装时的上游正文。 */
+  rollback(id: string): { skill: SkillRecord } {
+    const skill = this.userSkills.find((item) => item.id === id)
+    if (skill === undefined) throw new Error(`技能「${id}」不存在`)
+    const entry = findSkillMarketEntry(skill.name)
+    if (entry === undefined) throw new Error(`技能市场里没有「${skill.name}」`)
+    skill.instruction = skill.installedInstruction ?? entry.instruction
+    skill.contentHash = hashSkillText(entry.instruction)
+    skill.localModified = false
+    skill.updated_at = Date.now() / 1000
+    this.persist()
+    return { skill }
+  }
+}
+
+/** P2-6：技能正文哈希（sha256 前 16 位）。 */
+export function hashSkillText(text: string): string {
+  return createHash('sha256').update(text).digest('hex').slice(0, 16)
+}
+
+/**
+ * P2-6：行级三方合并。
+ *
+ * 规则：
+ *   - ours === base → 取 theirs；
+ *   - theirs === base → 取 ours；
+ *   - ours === theirs → 取 ours；
+ *   - 其余逐行比对，冲突处插入 `<<<<<<< / ======= / >>>>>>>` 标记。
+ *
+ * 不是 diff3 的完整实现，但能覆盖「上游改了一段、本地改了另一段」的常见
+ * 场景；冲突时保留双方内容，交给用户手选。
+ */
+export function threeWayMerge(
+  base: string,
+  ours: string,
+  theirs: string,
+): { text: string; conflicts: number } {
+  if (ours === base) return { text: theirs, conflicts: 0 }
+  if (theirs === base) return { text: ours, conflicts: 0 }
+  if (ours === theirs) return { text: ours, conflicts: 0 }
+  const baseLines = base.split('\n')
+  const oursLines = ours.split('\n')
+  const theirsLines = theirs.split('\n')
+  const max = Math.max(baseLines.length, oursLines.length, theirsLines.length)
+  const out: string[] = []
+  let conflicts = 0
+  for (let index = 0; index < max; index += 1) {
+    const b = baseLines[index]
+    const o = oursLines[index]
+    const t = theirsLines[index]
+    if (o === t) {
+      if (o !== undefined) out.push(o)
+      continue
+    }
+    if (o === b) {
+      if (t !== undefined) out.push(t)
+      continue
+    }
+    if (t === b) {
+      if (o !== undefined) out.push(o)
+      continue
+    }
+    conflicts += 1
+    out.push('<<<<<<< 本地')
+    if (o !== undefined) out.push(o)
+    out.push('=======')
+    if (t !== undefined) out.push(t)
+    out.push('>>>>>>> 上游')
+  }
+  return { text: out.join('\n'), conflicts }
 }
 
 // ------------------------------------------------------------------ 排序
@@ -641,6 +924,11 @@ export interface ParsedSkill {
   version: string
   dependencies: string[]
   permissions: string[]
+  /** P6-09：扩展元数据（license / author / homepage / metadata）。 */
+  license?: string
+  author?: string
+  homepage?: string
+  metadata?: Record<string, string>
 }
 
 export class SkillParseError extends Error {}
@@ -651,6 +939,31 @@ const TAG_KEYS = ['tags', 'tag', 'labels']
 const VERSION_KEYS = ['version']
 const DEPENDENCY_KEYS = ['dependencies', 'requires', 'depends']
 const PERMISSION_KEYS = ['permissions', 'permission']
+
+/**
+ * P6-09：技能 permissions → 工具名。
+ *
+ * `permissions` 是能力类别（fs / net / shell / mcp），`allowed_tools` 是
+ * 具体工具名。两者都写时取交集；只写一个时用它。
+ */
+const PERMISSION_TOOLS: Record<string, string[]> = {
+  fs: ['read_file', 'write_file', 'edit_file', 'list_dir', 'glob', 'search_text'],
+  net: ['web_fetch', 'web_search'],
+  shell: ['run_command'],
+  mcp: [],
+}
+
+/** 技能声明的工具集；没有声明返回 undefined（不约束）。 */
+function skillToolSet(skill: SkillRecord): string[] | undefined {
+  const fromPermissions =
+    skill.permissions.length > 0
+      ? [...new Set(skill.permissions.flatMap((permission) => PERMISSION_TOOLS[permission] ?? []))]
+      : undefined
+  if (skill.allowed_tools.length === 0) return fromPermissions
+  if (fromPermissions === undefined) return [...skill.allowed_tools]
+  const allowed = new Set(skill.allowed_tools.map(normalizeToolName))
+  return fromPermissions.filter((tool) => allowed.has(normalizeToolName(tool)))
+}
 
 /**
  * 解析 SKILL.md（frontmatter + 正文）。
@@ -689,22 +1002,46 @@ export function parseSkillMarkdown(text: string): ParsedSkill {
   if (end < 0) throw new SkillParseError('frontmatter 没有闭合（缺少第二个 ---）')
 
   const meta: Record<string, unknown> = {}
+  /** 当前正在累积的键（列表 / 嵌套 map）。 */
   let currentKey: string | undefined
+  /** 当前嵌套 map 的键（`metadata:` 这类）。 */
+  let mapKey: string | undefined
   for (const raw of lines.slice(1, end)) {
+    if (raw.trim().length === 0 || raw.trim().startsWith('#')) continue
+    const indent = raw.length - raw.trimStart().length
     const stripped = raw.trim()
-    if (stripped.length === 0 || stripped.startsWith('#')) continue
-    if (stripped.startsWith('- ') && currentKey !== undefined) {
-      const bucket = meta[currentKey]
-      if (!Array.isArray(bucket)) meta[currentKey] = []
+    // 缩进的 `key: value` 属于上一个空值键的嵌套 map。
+    if (indent > 0 && mapKey !== undefined) {
+      const colon = stripped.indexOf(':')
+      if (colon >= 0) {
+        const bucket = meta[mapKey]
+        if (bucket !== null && typeof bucket === 'object' && !Array.isArray(bucket)) {
+          ;(bucket as Record<string, string>)[stripped.slice(0, colon).trim()] = unquote(stripped.slice(colon + 1))
+        }
+        continue
+      }
+    }
+    if (stripped.startsWith('- ')) {
+      if (currentKey === undefined) continue
+      // 空值键先建成对象（可能是嵌套 map）；遇到列表项就升级成数组。
+      if (!Array.isArray(meta[currentKey])) meta[currentKey] = []
       ;(meta[currentKey] as unknown[]).push(unquote(stripped.slice(2)))
       continue
     }
     const colon = stripped.indexOf(':')
-    if (colon < 0) continue
-    const key = stripped.slice(0, colon).trim().toLowerCase()
-    currentKey = key
+    mapKey = undefined
+    if (colon < 0) {
+      currentKey = undefined
+      continue
+    }
+    currentKey = stripped.slice(0, colon).trim().toLowerCase()
     const value = stripped.slice(colon + 1).trim()
-    meta[key] = value.length > 0 ? parseValue(value) : []
+    if (value.length === 0) {
+      meta[currentKey] = {}
+      mapKey = currentKey
+    } else {
+      meta[currentKey] = parseValue(value)
+    }
   }
   const body = lines.slice(end + 1).join('\n').trim()
   const triggers = dedupe(flatMap(TRIGGER_KEYS.map((key) => asList(meta[key]))))
@@ -728,6 +1065,18 @@ export function parseSkillMarkdown(text: string): ParsedSkill {
     version: VERSION_KEYS.map((key) => asScalar(meta[key])).find((value) => value.length > 0) ?? '',
     dependencies: dedupe(flatMap(DEPENDENCY_KEYS.map((key) => asList(meta[key])))),
     permissions: dedupe(flatMap(PERMISSION_KEYS.map((key) => asList(meta[key])))),
+    ...(asScalar(meta.license).length > 0 ? { license: asScalar(meta.license) } : {}),
+    ...(asScalar(meta.author).length > 0 ? { author: asScalar(meta.author) } : {}),
+    ...(asScalar(meta.homepage).length > 0 ? { homepage: asScalar(meta.homepage) } : {}),
+    ...(meta.metadata !== null && typeof meta.metadata === 'object' && !Array.isArray(meta.metadata)
+      ? {
+          metadata: Object.fromEntries(
+            Object.entries(meta.metadata as Record<string, unknown>)
+              .filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+              .map(([key, value]) => [key, value]),
+          ),
+        }
+      : {}),
   }
 }
 

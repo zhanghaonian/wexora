@@ -26,6 +26,7 @@ import {
   type ProjectionFaceResolver,
   type Translate,
 } from './shared'
+import { formatDateTime } from './format'
 
 export interface GoalTabProps {
   host: AgentHost
@@ -89,7 +90,7 @@ function parseRounds(value: string, t: Translate): number | undefined {
 
 function formatTime(timestamp: number): string {
   try {
-    return new Date(timestamp).toLocaleTimeString()
+    return formatDateTime(timestamp)
   } catch {
     return ''
   }

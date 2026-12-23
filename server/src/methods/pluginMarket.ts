@@ -33,8 +33,31 @@ export function registerPluginMarketMethods(service: PluginMarketService): void 
         ...(request.overwrite === true ? { overwrite: true } : {}),
         ...(typeof request.enabled === 'boolean' ? { enabled: request.enabled } : {}),
         ...(typeof request.integrity === 'string' ? { integrity: request.integrity } : {}),
+        // 签名 / 公钥：旧实现漏传，导致 RPC 安装的验签分支永远走不到。
+        ...(typeof request.signature === 'string' ? { signature: request.signature } : {}),
+        ...(typeof request.publicKey === 'string' ? { publicKey: request.publicKey } : {}),
+        ...(typeof request.requestId === 'string' ? { requestId: request.requestId } : {}),
       })
       return { entry }
+    },
+
+    /** 取消进行中的安装（按 requestId；缺省时取消最早的一个）。 */
+    'pluginMarket.cancel': async (payload) => {
+      const record = (payload ?? {}) as Record<string, unknown>
+      const requestId = typeof record.requestId === 'string' ? record.requestId : undefined
+      return service.cancel(requestId)
+    },
+
+    /** 进行中的安装快照（进度轮询）。 */
+    'pluginMarket.installStatus': async () => ({ installs: service.installStatus() }),
+
+    /** 插件 web 路由快照（诊断 / UI 展示）。 */
+    'pluginMarket.routes': async () => ({ routes: service.webServerRoutes() }),
+
+    /** 读取宿主上下文里某个插件服务的状态（诊断用）。 */
+    'pluginMarket.serviceStatus': async (payload) => {
+      const name = typeof payload?.name === 'string' ? payload.name : ''
+      return { status: name.length === 0 ? null : service.serviceStatus(name) }
     },
 
     'pluginMarket.uninstall': async (payload) => {

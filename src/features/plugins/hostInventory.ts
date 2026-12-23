@@ -25,6 +25,12 @@ export interface HostInventoryState {
   error: string | null
 }
 
+export const emptyHostInventoryState: HostInventoryState = {
+  status: 'idle',
+  entries: [],
+  error: null,
+}
+
 interface InventoryResult {
   ok: boolean
   value?: { entries?: readonly HostInventoryEntry[] }

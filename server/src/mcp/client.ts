@@ -53,9 +53,15 @@ class StdioTransport {
   private sendChain: Promise<void> = Promise.resolve()
   /** 服务端 -> 客户端请求处理（roots/list / sampling…，P6-03）。 */
   private requestHandler: ((method: string, params: Record<string, unknown>) => Promise<unknown>) | undefined
+  /** 服务端 -> 客户端通知（tools/list_changed 等，P6-09）。 */
+  private notificationHandler: ((method: string, params: Record<string, unknown>) => void) | undefined
 
   setRequestHandler(handler: ((method: string, params: Record<string, unknown>) => Promise<unknown>) | undefined): void {
     this.requestHandler = handler
+  }
+
+  setNotificationHandler(handler: ((method: string, params: Record<string, unknown>) => void) | undefined): void {
+    this.notificationHandler = handler
   }
 
   constructor(
@@ -122,13 +128,18 @@ class StdioTransport {
             continue
           }
           const id = message.id
-          if (typeof id !== 'number') continue
           // 服务端主动请求（roots/list / sampling/createMessage）：先处理，
-          // 再回 result / error。
+          // 再回 result / error。没有 id 的是通知（tools/list_changed 等）。
           if (typeof message.method === 'string') {
+            const method = message.method
+            const params = (message.params ?? {}) as Record<string, unknown>
+            if (typeof id !== 'number') {
+              this.notificationHandler?.(method, params)
+              return
+            }
             void (async () => {
               try {
-                const result = await this.requestHandler?.(message.method as string, (message.params ?? {}) as Record<string, unknown>)
+                const result = await this.requestHandler?.(method, params)
                 this.send({ jsonrpc: '2.0', id, result: result ?? null })
               } catch (error) {
                 this.send({
@@ -140,6 +151,7 @@ class StdioTransport {
             })()
             return
           }
+          if (typeof id !== 'number') continue
           const entry = this.pending.get(id)
           if (entry === undefined) continue
           this.pending.delete(id)
@@ -272,11 +284,22 @@ class HttpTransport {
   private nextId = 0
   /** initialize 后按服务端返回值协商，不再固定 2024-11-05。 */
   private protocolVersion = PROTOCOL_VERSION
+  /** 服务端 -> 客户端通知（tools/list_changed 等，P6-09）。 */
+  private notificationHandler: ((method: string, params: Record<string, unknown>) => void) | undefined
 
   constructor(
     private readonly url: string,
     private readonly headers: Record<string, string>,
   ) {}
+
+  setNotificationHandler(handler: ((method: string, params: Record<string, unknown>) => void) | undefined): void {
+    this.notificationHandler = handler
+  }
+
+  /** HTTP 传输的服务端请求需要 GET SSE 流；当前未实现，保留接口。 */
+  setRequestHandler(_handler: ((method: string, params: Record<string, unknown>) => Promise<unknown>) | undefined): void {
+    /* no-op */
+  }
 
   /** 会话失效时清空，下一次请求会走无 session-id 的 initialize。 */
   clearSession(): void {
@@ -322,7 +345,14 @@ class HttpTransport {
             : ''
       throw new McpError(`MCP 服务返回 ${response.status}：${body}${hint}`, false, response.status)
     }
-    const message = await parseResponse(response)
+    const messages = await parseResponse(response)
+    // 通知（无 id）先派发；响应按 id 找，找不到退回最后一条。
+    for (const item of messages) {
+      if (typeof item.method === 'string' && item.id === undefined) {
+        this.notificationHandler?.(item.method, (item.params ?? {}) as Record<string, unknown>)
+      }
+    }
+    const message = messages.find((item) => item.id === id) ?? messages.at(-1)
     if (message === undefined) throw new McpError('MCP 响应里没有可解析的 JSON-RPC 消息')
     if (message.error !== undefined) {
       const err = message.error as { message?: unknown }
@@ -368,11 +398,224 @@ class HttpTransport {
   }
 }
 
-async function parseResponse(response: Response): Promise<Record<string, unknown> | undefined> {
+/**
+ * 旧版 MCP SSE 传输（P2-11）。
+ *
+ * 与 Streamable HTTP 的区别：客户端先 `GET` 一条长连接，服务端在
+ * `endpoint` 事件里给出 POST 地址；之后的 JSON-RPC 都 POST 到那个地址，
+ * 响应从长连接上回来。
+ *
+ * 大量存量 MCP 服务器（尤其是 Python 生态）仍然只提供这一种传输，
+ * 所以不能只支持 Streamable HTTP。
+ */
+class SseTransport {
+  private endpoint: string | undefined
+  private nextId = 0
+  private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>()
+  private notificationHandler: ((method: string, params: Record<string, unknown>) => void) | undefined
+  private requestHandler: ((method: string, params: Record<string, unknown>) => Promise<unknown>) | undefined
+  private abort: AbortController | undefined
+  private connecting: Promise<void> | undefined
+  private connected = false
+
+  constructor(
+    private readonly url: string,
+    private readonly headers: Record<string, string>,
+  ) {}
+
+  setNotificationHandler(handler: ((method: string, params: Record<string, unknown>) => void) | undefined): void {
+    this.notificationHandler = handler
+  }
+
+  setRequestHandler(handler: ((method: string, params: Record<string, unknown>) => Promise<unknown>) | undefined): void {
+    this.requestHandler = handler
+  }
+
+  isAlive(): boolean {
+    return this.connected
+  }
+
+  private async ensureConnected(): Promise<void> {
+    if (this.endpoint !== undefined) return
+    if (this.connecting === undefined) {
+      this.connecting = this.connect().catch((error) => {
+        this.connecting = undefined
+        throw error
+      })
+    }
+    await this.connecting
+  }
+
+  private async connect(): Promise<void> {
+    const controller = new AbortController()
+    this.abort = controller
+    const response = await fetch(this.url, {
+      headers: { accept: 'text/event-stream', ...this.headers },
+      signal: controller.signal,
+    })
+    if (!response.ok || response.body === null) {
+      throw new McpError(`MCP SSE 连接失败：HTTP ${response.status}`, false, response.status)
+    }
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let resolveReady: (() => void) | undefined
+    let rejectReady: ((error: Error) => void) | undefined
+    const ready = new Promise<void>((resolve, reject) => {
+      resolveReady = resolve
+      rejectReady = reject
+    })
+    void (async () => {
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          buffer = buffer.replace(/\r\n/g, '\n')
+          let boundary: number
+          while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+            const frame = buffer.slice(0, boundary)
+            buffer = buffer.slice(boundary + 2)
+            const parsed = parseSseFrame(frame)
+            if (parsed.event === 'endpoint' && parsed.data !== undefined) {
+              try {
+                this.endpoint = new URL(parsed.data, this.url).toString()
+              } catch {
+                rejectReady?.(new McpError(`MCP SSE endpoint 非法：${parsed.data}`))
+                return
+              }
+              this.connected = true
+              resolveReady?.()
+              continue
+            }
+            if (parsed.data !== undefined) this.onMessage(parsed.data)
+          }
+        }
+        this.connected = false
+        this.failAll(new McpError('MCP SSE 连接已关闭'))
+      } catch (error) {
+        this.connected = false
+        this.failAll(error instanceof Error ? error : new McpError(String(error)))
+        rejectReady?.(error instanceof Error ? error : new McpError(String(error)))
+      }
+    })()
+    await ready
+  }
+
+  private onMessage(raw: string): void {
+    let message: Record<string, unknown>
+    try {
+      message = JSON.parse(raw) as Record<string, unknown>
+    } catch {
+      return
+    }
+    const method = typeof message.method === 'string' ? message.method : ''
+    const id = typeof message.id === 'number' ? message.id : undefined
+    // 服务端 -> 客户端请求（roots/list / sampling / elicitation）。
+    if (method.length > 0 && id !== undefined) {
+      void (async () => {
+        try {
+          const result = await (this.requestHandler?.(method, (message.params ?? {}) as Record<string, unknown>) ?? Promise.resolve(null))
+          await this.post({ jsonrpc: '2.0', id, result })
+        } catch (error) {
+          await this.post({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32603, message: error instanceof Error ? error.message : String(error) },
+          })
+        }
+      })()
+      return
+    }
+    if (method.length > 0 && id === undefined) {
+      this.notificationHandler?.(method, (message.params ?? {}) as Record<string, unknown>)
+      return
+    }
+    if (id !== undefined) {
+      const entry = this.pending.get(id)
+      if (entry === undefined) return
+      clearTimeout(entry.timer)
+      this.pending.delete(id)
+      if (message.error !== undefined) {
+        const err = message.error as { message?: unknown }
+        entry.reject(new McpError(String(err.message ?? message.error)))
+      } else {
+        entry.resolve(message.result)
+      }
+    }
+  }
+
+  private async post(payload: Record<string, unknown>): Promise<void> {
+    await this.ensureConnected()
+    const endpoint = this.endpoint
+    if (endpoint === undefined) throw new McpError('MCP SSE 尚未拿到 endpoint')
+    await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...this.headers },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT),
+    })
+  }
+
+  async request(method: string, params: Record<string, unknown>, timeout: number): Promise<unknown> {
+    await this.ensureConnected()
+    this.nextId += 1
+    const id = this.nextId
+    return await new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new McpError(`MCP 请求超时：${method}`))
+      }, timeout)
+      this.pending.set(id, { resolve, reject, timer })
+      void this.post({ jsonrpc: '2.0', id, method, params }).catch((error) => {
+        const entry = this.pending.get(id)
+        if (entry === undefined) return
+        clearTimeout(entry.timer)
+        this.pending.delete(id)
+        entry.reject(error instanceof Error ? error : new McpError(String(error)))
+      })
+    })
+  }
+
+  async notify(method: string, params: Record<string, unknown>): Promise<void> {
+    try {
+      await this.post({ jsonrpc: '2.0', method, params })
+    } catch {
+      /* 通知失败不影响主流程 */
+    }
+  }
+
+  private failAll(error: Error): void {
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer)
+      entry.reject(error)
+    }
+    this.pending.clear()
+  }
+
+  async close(): Promise<void> {
+    this.connected = false
+    this.abort?.abort()
+    this.failAll(new McpError('MCP SSE 连接已关闭'))
+  }
+}
+
+/** 解析一帧 SSE（`event:` / `data:` 多行）。 */
+function parseSseFrame(frame: string): { event?: string; data?: string } {
+  let event: string | undefined
+  const dataLines: string[] = []
+  for (const line of frame.split('\n')) {
+    if (line.startsWith('event:')) event = line.slice(6).trim()
+    else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
+  }
+  return { ...(event === undefined ? {} : { event }), ...(dataLines.length === 0 ? {} : { data: dataLines.join('\n') }) }
+}
+
+async function parseResponse(response: Response): Promise<Record<string, unknown>[]> {
   const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
   const text = await response.text()
+  const out: Record<string, unknown>[] = []
   if (contentType.includes('text/event-stream')) {
-    let found: Record<string, unknown> | undefined
     for (const raw of text.split('\n')) {
       const line = raw.trim()
       if (!line.startsWith('data:')) continue
@@ -380,24 +623,25 @@ async function parseResponse(response: Response): Promise<Record<string, unknown
       if (chunk.length === 0) continue
       try {
         const parsed = JSON.parse(chunk) as unknown
-        if (typeof parsed === 'object' && parsed !== null) found = parsed as Record<string, unknown>
+        if (typeof parsed === 'object' && parsed !== null) out.push(parsed as Record<string, unknown>)
       } catch {
         /* 跳过非 JSON 帧 */
       }
     }
-    return found
+    return out
   }
   try {
     const parsed = JSON.parse(text) as unknown
-    return typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : undefined
+    if (typeof parsed === 'object' && parsed !== null) out.push(parsed as Record<string, unknown>)
   } catch {
-    return undefined
+    /* 非 JSON 响应 */
   }
+  return out
 }
 
 // ------------------------------------------------------------------ 会话
 export class McpSession {
-  private constructor(private readonly transport: StdioTransport | HttpTransport) {}
+  private constructor(private readonly transport: StdioTransport | HttpTransport | SseTransport) {}
 
   static forStdio(command: string, args: string[], env: Record<string, string>): McpSession {
     return new McpSession(new StdioTransport(command, args, env))
@@ -405,6 +649,11 @@ export class McpSession {
 
   static forHttp(url: string, headers: Record<string, string>): McpSession {
     return new McpSession(new HttpTransport(url, headers))
+  }
+
+  /** P2-11：旧版 SSE 传输（`GET` 长连接 + `endpoint` 事件）。 */
+  static forSse(url: string, headers: Record<string, string>): McpSession {
+    return new McpSession(new SseTransport(url, headers))
   }
 
   serverInfo: Record<string, unknown> = {}
@@ -417,7 +666,12 @@ export class McpSession {
 
   /** 服务端 -> 客户端请求处理（roots/list / sampling，P6-03）。 */
   setRequestHandler(handler: ((method: string, params: Record<string, unknown>) => Promise<unknown>) | undefined): void {
-    if (this.transport instanceof StdioTransport) this.transport.setRequestHandler(handler)
+    this.transport.setRequestHandler(handler)
+  }
+
+  /** 服务端 -> 客户端通知（tools/list_changed 等，P6-09）。 */
+  setNotificationHandler(handler: ((method: string, params: Record<string, unknown>) => void) | undefined): void {
+    this.transport.setNotificationHandler(handler)
   }
 
   /**
@@ -495,17 +749,45 @@ export class McpSession {
     return this.request('tools/call', { name, arguments: args }, timeout)
   }
 
-  /** MCP resources（P6-02）。 */
+  /** MCP resources（P6-02）：支持 nextCursor 分页。 */
   async listResources(timeout = DEFAULT_TIMEOUT): Promise<Array<{ uri: string; name: string; mimeType?: string }>> {
-    const result = (await this.request('resources/list', {}, timeout)) as
-      | { resources?: Array<Record<string, unknown>> }
+    const out: Array<{ uri: string; name: string; mimeType?: string }> = []
+    const seen = new Set<string>()
+    let cursor: string | undefined
+    for (let page = 0; page < 50; page += 1) {
+      const params = cursor === undefined ? {} : { cursor }
+      const result = (await this.request('resources/list', params, timeout)) as
+        | { resources?: Array<Record<string, unknown>>; nextCursor?: string }
+        | undefined
+      for (const item of result?.resources ?? []) {
+        if (typeof item.uri !== 'string') continue
+        out.push({
+          uri: String(item.uri),
+          name: typeof item.name === 'string' ? item.name : String(item.uri),
+          ...(typeof item.mimeType === 'string' ? { mimeType: item.mimeType } : {}),
+        })
+      }
+      const next = result?.nextCursor
+      if (next === undefined || next.length === 0 || seen.has(next)) break
+      seen.add(next)
+      cursor = next
+    }
+    return out
+  }
+
+  /** MCP resource templates（P6-02）：`resources/templates/list`。 */
+  async listResourceTemplates(
+    timeout = DEFAULT_TIMEOUT,
+  ): Promise<Array<{ uriTemplate: string; name: string; description?: string }>> {
+    const result = (await this.request('resources/templates/list', {}, timeout)) as
+      | { resourceTemplates?: Array<Record<string, unknown>> }
       | undefined
-    return (result?.resources ?? [])
-      .filter((item) => typeof item.uri === 'string')
+    return (result?.resourceTemplates ?? [])
+      .filter((item) => typeof item.uriTemplate === 'string')
       .map((item) => ({
-        uri: String(item.uri),
-        name: typeof item.name === 'string' ? item.name : String(item.uri),
-        ...(typeof item.mimeType === 'string' ? { mimeType: item.mimeType } : {}),
+        uriTemplate: String(item.uriTemplate),
+        name: typeof item.name === 'string' ? item.name : String(item.uriTemplate),
+        ...(typeof item.description === 'string' ? { description: item.description } : {}),
       }))
   }
 
@@ -513,17 +795,41 @@ export class McpSession {
     return this.request('resources/read', { uri }, timeout)
   }
 
-  /** MCP prompts（P6-02）。 */
-  async listPrompts(timeout = DEFAULT_TIMEOUT): Promise<Array<{ name: string; description?: string }>> {
-    const result = (await this.request('prompts/list', {}, timeout)) as
-      | { prompts?: Array<Record<string, unknown>> }
-      | undefined
-    return (result?.prompts ?? [])
-      .filter((item) => typeof item.name === 'string')
-      .map((item) => ({
-        name: String(item.name),
-        ...(typeof item.description === 'string' ? { description: item.description } : {}),
-      }))
+  /** MCP prompts（P6-02）：支持 nextCursor 分页。 */
+  async listPrompts(
+    timeout = DEFAULT_TIMEOUT,
+  ): Promise<Array<{ name: string; description?: string; arguments?: Array<{ name: string; required?: boolean }> }>> {
+    const out: Array<{ name: string; description?: string; arguments?: Array<{ name: string; required?: boolean }> }> = []
+    const seen = new Set<string>()
+    let cursor: string | undefined
+    for (let page = 0; page < 50; page += 1) {
+      const params = cursor === undefined ? {} : { cursor }
+      const result = (await this.request('prompts/list', params, timeout)) as
+        | { prompts?: Array<Record<string, unknown>>; nextCursor?: string }
+        | undefined
+      for (const item of result?.prompts ?? []) {
+        if (typeof item.name !== 'string') continue
+        const args = Array.isArray(item.arguments)
+          ? item.arguments
+              .filter((arg): arg is Record<string, unknown> => typeof arg === 'object' && arg !== null)
+              .map((arg) => ({
+                name: String(arg.name ?? ''),
+                ...(arg.required === true ? { required: true } : {}),
+              }))
+              .filter((arg) => arg.name.length > 0)
+          : []
+        out.push({
+          name: String(item.name),
+          ...(typeof item.description === 'string' ? { description: item.description } : {}),
+          ...(args.length > 0 ? { arguments: args } : {}),
+        })
+      }
+      const next = result?.nextCursor
+      if (next === undefined || next.length === 0 || seen.has(next)) break
+      seen.add(next)
+      cursor = next
+    }
+    return out
   }
 
   async getPrompt(name: string, args: Record<string, unknown> = {}, timeout = DEFAULT_TIMEOUT): Promise<unknown> {
@@ -531,7 +837,9 @@ export class McpSession {
   }
 
   async close(): Promise<void> {
-    if (this.transport instanceof StdioTransport) await this.transport.close()
+    // 三种传输都要关：stdio 杀子进程，HTTP 发 DELETE 终止会话，
+    // SSE 断开长连接。之前只关 stdio，HTTP / SSE 的连接会一直挂着。
+    await this.transport.close()
   }
 }
 
