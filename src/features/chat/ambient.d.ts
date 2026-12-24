@@ -99,9 +99,6 @@ interface WexoraServerBridge {
   setOnboardingSeen(): void
   /** 重置「已看过」标记，下次启动重新显示引导。 */
   resetOnboardingSeen(): Promise<void>
-  /** 插件市场账本（主进程 userData，静态端口变化不丢）。 */
-  getMarketState(): Promise<unknown>
-  setMarketState(state: unknown): void
   /**
    * 原生文件夹选择器。`title` 自定义标题，`multiSelections` 允许多选，
    * `defaultPath` 指定初始目录。返回 `{ canceled, paths }`（绝对路径）。

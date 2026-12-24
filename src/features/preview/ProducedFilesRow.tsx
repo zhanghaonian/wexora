@@ -54,7 +54,6 @@ export function ProducedFilesRow({ sessionId, turn, openFile }: ProducedFilesRow
             key={path}
             path={path}
             sessionId={sessionId}
-            hint="点击预览"
             onClick={() => openFile(path)}
             onOpenExternal={() => void openExternally(path)}
           />

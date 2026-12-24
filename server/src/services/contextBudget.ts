@@ -60,8 +60,13 @@ export function estimateTokens(text: string): number {
 
 /** 估算一条 LlmMessage（含 tool_calls 的入参）。 */
 export function estimateMessage(message: LlmMessageLike): number {
-  const args = message.tool_calls?.reduce((sum, call) => sum + call.function.arguments.length, 0) ?? 0
-  return estimateTokens(message.content) + estimateTokens(JSON.stringify(args))
+  // P1-17：之前把「参数长度之和」这个数字再 JSON.stringify 一次，50KB 的
+  // write_file 入参只算 ~1 token，压缩永远不触发。现在逐条估算参数字符串。
+  const args = (message.tool_calls ?? []).reduce(
+    (sum, call) => sum + estimateTokens(call.function.arguments),
+    0,
+  )
+  return estimateTokens(message.content) + args
 }
 
 /** 估算一组消息。 */

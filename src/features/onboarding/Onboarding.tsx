@@ -91,8 +91,6 @@ export interface OnboardingProps {
   onClose: () => void
   /** 「配置模型」→ 打开设置面板的模型页（保留给旧调用方）。 */
   onOpenSettings: () => void
-  /** 「浏览主题插件」→ 打开插件市场。 */
-  onBrowseThemes?: () => void
 }
 
 type SetState = React.Dispatch<React.SetStateAction<UiState>>
@@ -329,11 +327,7 @@ function renderStep(
       return <RoleStep state={state} setState={setState} />
     case 2:
       return (
-        <AppearanceStep
-          state={state}
-          setState={setState}
-          onBrowseThemes={props.onBrowseThemes}
-        />
+        <AppearanceStep state={state} setState={setState} />
       )
     case 3:
       return <SoundStep state={state} setState={setState} bridge={bridge} />
@@ -416,7 +410,6 @@ const THEME_OPTIONS: Array<{ id: string; name: string; mode: 'dark' | 'light' | 
 function AppearanceStep(props: {
   state: UiState
   setState: SetState
-  onBrowseThemes?: () => void
 }): React.JSX.Element {
   const setTheme = (id: string): void => {
     props.setState((prev) => ({ ...prev, theme: id }))
@@ -480,15 +473,6 @@ function AppearanceStep(props: {
           </button>
         ))}
       </div>
-
-      <button
-        type="button"
-        className="wx-onb-link"
-        onClick={() => props.onBrowseThemes?.()}
-      >
-        浏览主题插件
-        <ArrowRightIcon />
-      </button>
     </>
   )
 }
@@ -855,12 +839,5 @@ function ArrowLeftIcon(): React.JSX.Element {
   )
 }
 
-function ArrowRightIcon(): React.JSX.Element {
-  return (
-    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M9 5l7 7-7 7" />
-    </svg>
-  )
-}
 
 

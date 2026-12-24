@@ -785,6 +785,9 @@ export function MarketPanel(props: MarketPanelProps): React.ReactNode {
       flash(formatText(t('marketConnected'), { name: server.name }))
       void host.testMcp(server.id).then(
         (result) => {
+          // 握手完成后工具面才写回（mcp.test 现在会 listTools），
+          // 这里再刷一次列表，用户立刻能看到「工具 N 个」而不是 0。
+          props.onChanged()
           if (!result.ok) flash(formatText(t('testFailed'), { message: result.error ?? t('statusError') }))
         },
         () => undefined,

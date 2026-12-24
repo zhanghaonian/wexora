@@ -62,6 +62,8 @@ const ALLOWED_ROOT = new Set([
   // afterPack 钩子把 Electron 主程序改名为 Wexora-core.exe，启动器占据
   // Wexora.exe（见 scripts/after-pack.cjs）。两者都是正常产物。
   'Wexora-core.exe',
+  // 冒烟启动创建的数据目录（WEXORA_SERVER_DATA=dist/data）。
+  'data',
 ])
 for (const entry of fs.readdirSync(dir)) {
   if (!ALLOWED_ROOT.has(entry)) problems.push(`根目录多出未登记项：${entry}`)
@@ -162,7 +164,72 @@ async function smokeStart() {
     }
     tick()
   })
-  if (!healthy) problems.push('冒烟启动失败：20s 内 /api/health 没有返回 200')
+  if (!healthy) {
+    problems.push('冒烟启动失败：20s 内 /api/health 没有返回 200')
+  } else {
+    // P5-9：验收标准是「干净机器安装后可完成『新建会话 + 一次工具调用』」。
+    // 之前只探 /api/health，等于只验证了进程能起。这里补上真实链路：
+    //   session.create → terminal.run（走工具注册中心的 run_command）。
+    // 后端要求 bearer token（写在 <dataDir>/server-token）。
+    let token = ''
+    try {
+      token = fs.readFileSync(path.join(dir, 'data', 'server-token'), 'utf8').trim()
+    } catch {
+      /* 没有 token 文件：后端可能没启用鉴权 */
+    }
+    const call = (method, payload) =>
+      new Promise((resolve, reject) => {
+        const body = JSON.stringify({ type: 'client-request', rpcId: `smoke-${method}`, method, payload })
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port,
+            path: `/api/${method}`,
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'content-length': Buffer.byteLength(body),
+              ...(token.length > 0 ? { authorization: `Bearer ${token}` } : {}),
+            },
+            timeout: 15_000,
+          },
+          (res) => {
+            const chunks = []
+            res.on('data', (chunk) => chunks.push(chunk))
+            res.on('end', () => {
+              try {
+                resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+              } catch (error) {
+                reject(error)
+              }
+            })
+          },
+        )
+        req.on('error', reject)
+        req.setTimeout(15_000, () => {
+          req.destroy(new Error('timeout'))
+        })
+        req.write(body)
+        req.end()
+      })
+    try {
+      const created = await call('session.create', { title: 'smoke' })
+      const sessionId = created?.result?.value?.sessionId
+      if (typeof sessionId !== 'string' || sessionId.length === 0) {
+        problems.push(`冒烟：session.create 未返回 sessionId（${JSON.stringify(created).slice(0, 200)}）`)
+      } else {
+        // 默认 workspace-write 下 run_command 需要人工审批；冒烟直接切完全权限。
+        await call('session.accessMode.set', { sessionId, mode: 'danger-full-access' })
+        const ran = await call('terminal.run', { sessionId, command: 'echo smoke-ok' })
+        const text = JSON.stringify(ran)
+        if (!text.includes('smoke-ok')) {
+          problems.push(`冒烟：terminal.run 没拿到 smoke-ok（${text.slice(0, 300)}）`)
+        }
+      }
+    } catch (error) {
+      problems.push(`冒烟：新建会话 / 工具调用失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
   try {
     child.kill()
   } catch {

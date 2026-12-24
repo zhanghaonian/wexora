@@ -27,6 +27,7 @@ import { ensureDataDir } from '../store/paths.js'
 import { RpcFailure } from '../rpc/protocol.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 import { extractDocumentFile } from './documentText.js'
+import { estimateTokens } from './contextBudget.js'
 
 // ------------------------------------------------------------------ 类型
 
@@ -115,8 +116,6 @@ const FRESHNESS_HALF_LIFE = 7 * 24 * 3600
 const DEFAULT_LIMIT = 12
 const DEFAULT_BUDGET_TOKENS = 900
 const MAX_FACT_CHARS = 500
-/** 粗估 token：中文 1 字 ≈ 1 token、英文 4 字符 ≈ 1 token 的折中。 */
-const CHARS_PER_TOKEN = 3
 
 const STORE_FILE = 'memory.json'
 /** 不写盘：进程重启即丢。 */
@@ -734,7 +733,9 @@ export class MemoryService {
         const keyword = overlap(fact.text, query)
         const semantic = cosine(fact.embedding ?? hashEmbedding(fact.text), hashEmbedding(query))
         // 关键词和语义都没有信号才淘汰；否则「随口一问」会把整个记忆库倒进提示词。
-        if (keyword <= 0 && semantic <= 0.05) continue
+        // P1-15：高重要性条目（偏好 / 决定 / 约定）始终保留——它们本来就
+        // 是「以后都这样」的规则，不该要求每次查询都恰好提到关键词。
+        if (keyword <= 0 && semantic <= 0.05 && (fact.importance ?? 0.5) < 0.8) continue
       }
       candidates.push(this.score(fact, options, now, false))
     }
@@ -797,7 +798,10 @@ export class MemoryService {
     const relevance = Math.min(1, Math.max(keyword, semantic * 0.8))
     const freshness = freshnessOf(fact.updated_at, now)
     const skill = skillAffinity(fact, options.skillTags ?? [])
-    const importance = Math.min(1, Math.max(0, fact.importance ?? 0.5))
+    // P1-15：weight 之前只存不参与打分（人工钉住的记忆没有实际效果）。
+    // 把它折进 importance，权重 2 相当于重要性 ×1.5，最高封顶 1。
+    const weightFactor = Math.min(1.5, Math.max(0.5, fact.weight ?? 1))
+    const importance = Math.min(1, Math.max(0, (fact.importance ?? 0.5) * weightFactor))
     const [wRel, wFresh, wSkill] = WEIGHTS
     const wImportance = 0.2
     const total = wRel + wFresh + wSkill + wImportance || 1
@@ -806,7 +810,7 @@ export class MemoryService {
     return {
       fact,
       score: Math.round(raw * 1000000) / 1000000,
-      tokens: Math.max(1, Math.ceil(fact.text.length / CHARS_PER_TOKEN)),
+      tokens: Math.max(1, estimateTokens(fact.text)),
       pinned,
     }
   }

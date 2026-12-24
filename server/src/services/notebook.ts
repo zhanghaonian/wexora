@@ -9,6 +9,8 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { ensureDataDir } from '../store/paths.js'
+import { buildToolEnv } from './toolEnv.js'
+import { findSandboxHelper, toolSandboxEnabled } from '../sandbox/helper.js'
 
 export interface NotebookResult {
   language: 'python' | 'node'
@@ -45,11 +47,24 @@ export function runNotebook(input: {
     let stderr = ''
     let timedOut = false
     let settled = false
-    const proc = spawn(command, args, {
-      cwd: input.cwd ?? dir,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
+    const helper = toolSandboxEnabled() ? findSandboxHelper() : undefined
+    const childEnv = buildToolEnv()
+    const proc =
+      helper === undefined
+        ? spawn(command, args, {
+            cwd: input.cwd ?? dir,
+            windowsHide: true,
+            // P0-8：之前不传 env，等于把主进程的全部环境变量（含 API Key）交给
+            // 每次 notebook 执行。与 run_command / jobs 用同一份白名单。
+            env: childEnv,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
+        : spawn(helper, ['--cwd', input.cwd ?? dir, '--', command, ...args], {
+            cwd: input.cwd ?? dir,
+            windowsHide: true,
+            env: childEnv,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
     const timer = setTimeout(() => {
       timedOut = true
       try {

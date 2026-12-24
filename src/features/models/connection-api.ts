@@ -80,8 +80,18 @@ export function apply(ctx: ClientContext): void {
     select: method('agentPreset.select'),
     read: method('agentPreset.read'),
     copy: method('agentPreset.copy'),
+    update: method('agentPreset.update'),
     remove: method('agentPreset.remove'),
     openDocument: method('agentPreset.openDocument'),
+    // P1-1 / P1-3：官方 agentPresets 语义。
+    resolve: method('agentPreset.resolve'),
+    roots: method('agentPreset.roots'),
+    authorable: method('agentPreset.authorable'),
+    mount: method('agentPreset.mount'),
+    composeFrom: method('agentPreset.composeFrom'),
+    composedPreset: method('agentPreset.composedPreset'),
+    recompose: method('agentPreset.recompose'),
+    validate: method('agentPreset.validate'),
   })
   // 原本没有 api 的话补回去（少数 host 形态）。
   connection.api = api

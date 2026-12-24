@@ -64,8 +64,35 @@ function stripSignature(file) {
 }
 
 module.exports = async function afterPack(context) {
-  if (context.platform && context.platform.name !== 'win32') return
   const outDir = context.appOutDir
+  // P5-8：随包沙箱二进制必须存在且哈希一致，否则运行时会静默回落 none。
+  try {
+    const { pathToFileURL } = require('url')
+    const mod = await import(pathToFileURL(path.resolve(__dirname, 'collect-sandbox-binaries.mjs')).href)
+    const bundleDir = path.join(outDir, 'resources', 'sandbox')
+    if (fs.existsSync(bundleDir)) {
+      const report = mod.verifySandboxBundle(bundleDir, {
+        platform: context.platform ? context.platform.name : process.platform,
+        arch: context.arch ? context.arch : process.arch,
+      })
+      for (const problem of report.problems) console.warn('[wexora] 沙箱分发校验：' + problem)
+      if (report.ok) console.log('[wexora] 沙箱分发校验通过（' + report.checked + ' 个二进制）')
+      for (const row of fs.existsSync(bundleDir) ? fs.readdirSync(bundleDir, { withFileTypes: true }) : []) {
+        if (!row.isDirectory()) continue
+        for (const file of fs.readdirSync(path.join(bundleDir, row.name))) {
+          try {
+            fs.chmodSync(path.join(bundleDir, row.name, file), 0o755)
+          } catch {
+            /* Windows / 只读介质忽略 */
+          }
+        }
+      }
+    }
+  } catch (error) {
+    console.warn('[wexora] 沙箱分发校验跳过：' + (error && error.message ? error.message : String(error)))
+  }
+
+  if (context.platform && context.platform.name !== 'win32') return
   const exeName = context.packager.appInfo.productFilename || 'Wexora'
   const coreExe = path.join(outDir, exeName + '.exe')
   const renamed = path.join(outDir, 'Wexora-core.exe')

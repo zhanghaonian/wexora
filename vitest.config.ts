@@ -12,7 +12,7 @@ import path from 'node:path'
  */
 export default defineConfig({
   test: {
-    include: ['server/tests/**/*.test.ts'],
+    include: ['server/tests/**/*.test.ts', 'src/features/plugins/market/sandbox.test.ts'],
     environment: 'node',
     // 覆盖率只统计纯函数模块，避免把 Electron / 网络层算进来。
     coverage: {
@@ -21,6 +21,7 @@ export default defineConfig({
       include: [
         'server/src/services/cron.ts',
         'server/src/services/contextBudget.ts',
+        'server/src/services/promptBudget.ts',
         'server/src/tools/patch.ts',
         'server/src/tools/schema.ts',
         'server/src/store/schema.ts',

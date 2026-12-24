@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Wexora · 本地优先的智能体工作台。把对话、工具调用、工作区、MCP 与模型管理收进同一个 Windows 桌面应用，数据留在本机，装好就能用。" />
+    <meta name="theme-color" content="#4176e6" />
+    <title>Wexora · 抵达未至之境</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="wrap header-inner">
+        <a class="brand" href="./" aria-label="Wexora 首页">
+          <img class="brand-mark" src="./favicon.svg" alt="" width="30" height="30" />
+          <span class="brand-name">Wexora</span>
+        </a>
+        <nav class="nav" aria-label="主导航">
+          <a href="#features">特性</a>
+          <a href="#capabilities">能力</a>
+          <a href="#download">下载</a>
+          <a href="#changelog">更新日志</a>
+          <a class="nav-repo" href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="hero-glow" aria-hidden="true"></div>
+        <div class="wrap hero-inner">
+          <div class="hero-copy">
+            <div class="hero-badge">
+              <span class="hero-badge-dot"></span>
+              本地优先 · Windows 桌面应用 · MIT 开源
+            </div>
+            <h1 class="hero-title">抵达<span>未至之境</span></h1>
+            <p class="hero-lead">
+              Wexora 把对话、工具调用、工作区、MCP 与模型管理收进同一个界面。
+              数据留在本机，能力可以一层层长出来，双击安装、启动即用。
+            </p>
+            <div class="hero-actions">
+              <a id="hero-download" class="btn btn-primary" href="https://github.com/zhanghaonian/wexora/releases/latest" target="_blank" rel="noopener noreferrer">
+                下载 Windows 安装包
+              </a>
+              <a class="btn btn-ghost" href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">
+                查看源码
+              </a>
+            </div>
+            <p class="hero-note" id="hero-version">正在获取最新版本…</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="features">
+        <div class="wrap">
+          <div class="section-head">
+            <h2>为什么是 Wexora</h2>
+            <p>不是网页套壳，也不是十几个命令行工具的拼盘</p>
+          </div>
+          <div class="feature-grid">
+            <article class="feature-card">
+              <div class="feature-icon" data-tone="blue">🔒</div>
+              <h3>本地优先，数据不出门</h3>
+              <p>后端只监听 127.0.0.1，会话、工作区、凭据、技能全部落在本机；不联网也能打开界面、翻历史、读文档。</p>
+            </article>
+            <article class="feature-card">
+              <div class="feature-icon" data-tone="green">📦</div>
+              <h3>开箱即用，一个安装包</h3>
+              <p>不用先装 Node、Python 或任何运行时，也不用配环境变量。双击安装、启动即用，升级就是覆盖安装。</p>
+            </article>
+            <article class="feature-card">
+              <div class="feature-icon" data-tone="purple">🧩</div>
+              <h3>模型自由，不被绑定</h3>
+              <p>同时支持 OpenAI 兼容、Responses、Anthropic 与 Ollama。自建网关、本地推理、第三方中转都能接，模型清单自动发现。</p>
+            </article>
+            <article class="feature-card">
+              <div class="feature-icon" data-tone="orange">🌱</div>
+              <h3>两层扩展，按需生长</h3>
+              <p>MCP 接外部工具，技能市场与技能目录沉淀自己的方法论。两层互不干扰，装了就生效，不用重启。</p>
+            </article>
+            <article class="feature-card">
+              <div class="feature-icon" data-tone="cyan">🛠️</div>
+              <h3>能力完整，不只是聊天</h3>
+              <p>工具调用、文件预览、任务编排、子智能体、记忆、工作流、审计与备份都在一个应用里。</p>
+            </article>
+            <article class="feature-card">
+              <div class="feature-icon" data-tone="slate">🖥️</div>
+              <h3>界面即桌面</h3>
+              <p>原生窗口、原生菜单、系统托盘、文件选择器、路径打开，交互细节对齐成熟桌面产品。</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section section-alt" id="capabilities">
+        <div class="wrap">
+          <div class="section-head">
+            <h2>能力全景</h2>
+            <p>一个工作台，覆盖从对话到交付的完整链路</p>
+          </div>
+          <div class="cap-grid">
+            <div class="cap-item"><strong>智能体对话</strong><span>多轮流式输出、随时中断、会话搜索与分叉、多模型并行、工具调用过程可见</span></div>
+            <div class="cap-item"><strong>工具与权限</strong><span>能力分组注册、只读 / 工作区可写 / 完全访问三档、危险操作逐次审批</span></div>
+            <div class="cap-item"><strong>MCP 与技能</strong><span>stdio 与 streamable-http 双传输、连接状态可视、技能导入即刻对智能体可见</span></div>
+            <div class="cap-item"><strong>工作区与预览</strong><span>文件树与原生路径打开、Word / Excel / PPT 与常见文本图片预览、产出自动汇入</span></div>
+            <div class="cap-item"><strong>会话与任务</strong><span>子智能体、任务队列、计划待办、目标追踪、跨会话记忆、工作流编排</span></div>
+            <div class="cap-item"><strong>设置与治理</strong><span>审计日志导出、一键备份恢复、RPC 令牌鉴权、系统通知与开机自启</span></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="download">
+        <div class="wrap">
+          <div class="section-head">
+            <h2>下载与安装</h2>
+            <p>Windows 10 22H2+（x64）· 安装包内置全部依赖</p>
+          </div>
+          <div class="download-card">
+            <div class="download-main">
+              <div class="download-badge" id="dl-version">最新版本</div>
+              <h3 id="dl-title">Wexora Windows 安装包</h3>
+              <p id="dl-desc">下载后双击安装即可。首次启动会显示引导，帮你配置模型与默认工作区。</p>
+              <div class="download-actions">
+                <a id="dl-primary" class="btn btn-primary" href="https://github.com/zhanghaonian/wexora/releases/latest" target="_blank" rel="noopener noreferrer">
+                  前往 GitHub Releases 下载
+                </a>
+                <a class="btn btn-ghost" href="https://github.com/zhanghaonian/wexora/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">
+                  构建与排障说明
+                </a>
+              </div>
+            </div>
+            <div class="download-files" id="dl-files">
+              <p class="files-hint">正在读取发布资产…</p>
+            </div>
+          </div>
+          <p class="download-tip">
+            提示：应用内「设置 → 系统 → 版本更新」会自动检查 GitHub Releases；有新版本时可直接下载并一键安装重启。
+          </p>
+        </div>
+      </section>
+
+      <section class="section section-alt" id="changelog">
+        <div class="wrap">
+          <div class="section-head">
+            <h2>更新日志</h2>
+            <p>来自 GitHub Releases 的最新发行说明</p>
+          </div>
+          <div class="changelog-card" id="changelog-body">
+            <p class="files-hint">正在加载发行说明…</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="wrap footer-inner">
+        <span>Wexora · 抵达未至之境 · MIT © Wexora</span>
+        <span class="footer-links">
+          <a href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">仓库</a>
+          <a href="https://github.com/zhanghaonian/wexora/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+          <a href="https://github.com/zhanghaonian/wexora/issues" target="_blank" rel="noopener noreferrer">反馈</a>
+        </span>
+      </div>
+    </footer>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>

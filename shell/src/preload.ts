@@ -94,9 +94,6 @@ const api = {
   setOnboardingSeen: () => ipcRenderer.send('wexora:onboarding-seen-set'),
   /** 重置「已看过」标记，下次启动重新显示引导（设置页「重新运行引导」用）。 */
   resetOnboardingSeen: () => ipcRenderer.invoke('wexora:onboarding-seen-reset') as Promise<void>,
-  /** 插件市场账本（存主进程 userData，静态端口变化不丢）。 */
-  getMarketState: (): Promise<unknown> => ipcRenderer.invoke('wexora:market-state'),
-  setMarketState: (state: unknown): void => ipcRenderer.send('wexora:market-state-set', state),
   /**
    * 原生文件夹选择器。`title` 自定义标题，`multiSelections` 允许多选，
    * `defaultPath` 指定初始目录。返回 `{ canceled, paths }`（绝对路径）。

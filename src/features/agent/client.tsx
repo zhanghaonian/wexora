@@ -91,8 +91,8 @@ export function apply(ctx: ClientContext): void {
   }
   ;(ctx as unknown as { provide(name: string, value: unknown): void }).provide('agentApi', service)
 
-  // 4. 设置面板「网络出站」分区（P0-8）。
-  //    后端 networkPolicy.get/set 早就有，但没有任何 UI 入口。
+  // 4. 设置面板「网络出站」分区（P0-8 / P3-47）。之前被 WIP 移除且未迁移，
+  //    后端 networkPolicy.get/set 有 RPC 但 UI 不可达。
   ctx.effect(
     () =>
       ctx.slots.inject('settings.section', () =>
@@ -109,7 +109,7 @@ export function apply(ctx: ClientContext): void {
       ),
     'wexora-agent: network policy settings section',
   )
-  // 5. 设置面板「上下文」分区（P1-3 / P1-4）：推理链回灌 + 推理预算。
+  // 5. 设置面板「上下文」分区（P1-3 / P1-4 / P3-47）：推理链回灌 + 推理预算。
   ctx.effect(
     () =>
       ctx.slots.inject('settings.section', () =>

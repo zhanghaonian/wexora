@@ -17,6 +17,17 @@ const KEY = 'wexora-open-tabs'
 interface SessionSummary {
   sessionId: string
   title?: string
+  running?: boolean
+  state?: 'idle' | 'running' | 'waiting-approval' | 'stopped' | 'error'
+}
+
+/** P3-44：状态点颜色。running 用主色，waiting-approval 用警示色，error 用错误色。 */
+function stateColor(state: SessionSummary['state'], running: boolean | undefined): string | undefined {
+  if (state === 'waiting-approval') return 'var(--wx-warn, #d97706)'
+  if (state === 'error') return 'var(--wx-error, #dc2626)'
+  if (state === 'stopped') return 'var(--wx-label-tertiary)'
+  if (running === true || state === 'running') return 'var(--wx-success, #16a34a)'
+  return undefined
 }
 
 function readTabs(): string[] {
@@ -42,29 +53,39 @@ export function SessionTabs(): React.ReactNode {
   const [tabs, setTabs] = React.useState<string[]>(() => readTabs())
   const [current, setCurrent] = React.useState<string | undefined>(() => getCurrentSession())
   const [titles, setTitles] = React.useState<Record<string, string>>({})
+  const [states, setStates] = React.useState<Record<string, Pick<SessionSummary, 'running' | 'state'>>>({})
 
   // 当前会话由框架驱动：右栏 store 的 currentSession 会跟着变。
   React.useEffect(() => subscribeRightPanel(() => setCurrent(getCurrentSession())), [])
 
-  // 标题：打开的标签变化时拉一次会话列表。
+  // 标题 / 状态：打开的标签变化时拉一次，之后每 5s 轮询（P3-44：运行中 /
+  // 等待审批的状态要实时反映到标签上）。
   React.useEffect(() => {
     if (tabs.length === 0) return undefined
     let alive = true
-    void callRpc('session.list', {})
-      .then((result) => {
-        if (!alive) return
-        const items = (result as { items?: SessionSummary[] } | undefined)?.items
-        if (!Array.isArray(items)) return
-        const next: Record<string, string> = {}
-        for (const item of items) {
-          if (typeof item.sessionId !== 'string') continue
-          next[item.sessionId] = item.title ?? item.sessionId
-        }
-        setTitles(next)
-      })
-      .catch(() => undefined)
+    const load = (): void => {
+      void callRpc('session.list', {})
+        .then((result) => {
+          if (!alive) return
+          const items = (result as { items?: SessionSummary[] } | undefined)?.items
+          if (!Array.isArray(items)) return
+          const nextTitles: Record<string, string> = {}
+          const nextStates: Record<string, Pick<SessionSummary, 'running' | 'state'>> = {}
+          for (const item of items) {
+            if (typeof item.sessionId !== 'string') continue
+            nextTitles[item.sessionId] = item.title ?? item.sessionId
+            nextStates[item.sessionId] = { running: item.running, state: item.state }
+          }
+          setTitles(nextTitles)
+          setStates(nextStates)
+        })
+        .catch(() => undefined)
+    }
+    load()
+    const timer = window.setInterval(load, 5_000)
     return () => {
       alive = false
+      window.clearInterval(timer)
     }
   }, [tabs.length])
 
@@ -106,6 +127,8 @@ export function SessionTabs(): React.ReactNode {
     >
       {tabs.map((id) => {
         const active = id === current
+        const status = states[id]
+        const dot = stateColor(status?.state, status?.running)
         return (
           <div
             key={id}
@@ -127,6 +150,18 @@ export function SessionTabs(): React.ReactNode {
               flex: 'none',
             }}
           >
+            {dot === undefined ? null : (
+              <span
+                aria-hidden="true"
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 999,
+                  background: dot,
+                  flex: 'none',
+                }}
+              />
+            )}
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
               {titles[id] ?? id}
             </span>

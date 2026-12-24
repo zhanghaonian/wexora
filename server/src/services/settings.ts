@@ -60,6 +60,11 @@ export class SettingsService {
     this.specs.set(spec.ns, spec)
   }
 
+  /** 注销命名空间（插件卸载时撤掉 contributes.settings 注册的 schema）。 */
+  unregister(ns: string): void {
+    this.specs.delete(ns)
+  }
+
   private file(ns: string): string {
     const safe = ns.replace(/[^A-Za-z0-9._-]+/g, '_')
     return path.join(ensureDataDir(), 'settings', `${safe}.json`)

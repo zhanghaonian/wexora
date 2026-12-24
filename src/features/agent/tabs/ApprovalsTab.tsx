@@ -88,6 +88,41 @@ export function ApprovalsTab(props: ApprovalsTabProps): React.ReactNode {
       .finally(() => setBusy(false))
   }
 
+  /**
+   * P3-41：从这次调用推导一条 allow 规则并落库。之后同一工具 / 同类参数
+   * 不再询问；当前这次仍需在对话卡上批准。
+   */
+  const alwaysAllow = (row: PendingApproval): void => {
+    if (busy) return
+    setBusy(true)
+    void (async () => {
+      try {
+        const suggestion = await host.permissionSuggestRule({
+          tool: row.toolName,
+          ...(row.arguments === undefined ? {} : { args: row.arguments }),
+          effect: 'allow',
+        })
+        if (suggestion === null) {
+          setNotice(t('approvalAlwaysAllowFailed'))
+          return
+        }
+        await host.permissionSetRule({
+          tool: suggestion.tool,
+          effect: suggestion.effect,
+          pattern: suggestion.pattern,
+          ...(suggestion.field === undefined ? {} : { field: suggestion.field }),
+          ...(suggestion.reason === undefined ? {} : { reason: suggestion.reason }),
+        })
+        setNotice(t('approvalAlwaysAllowDone'))
+        return await load()
+      } catch (cause) {
+        setError(messageOf(cause, t))
+      } finally {
+        setBusy(false)
+      }
+    })()
+  }
+
   if (sessionId === undefined) {
     return (
       <section className="wx-agent-section">
@@ -149,6 +184,7 @@ export function ApprovalsTab(props: ApprovalsTabProps): React.ReactNode {
                 )}
               </div>
               <StatusChip label={t('planStatusPending')} color="var(--wx-state-business-primary)" />
+              <AgentButton label={t('approvalAlwaysAllow')} disabled={busy} onClick={() => alwaysAllow(row)} />
               <AgentButton label={t('approvalCancel')} variant="danger" disabled={busy} onClick={() => cancel(row.approvalId)} />
             </div>
           ))}

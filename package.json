@@ -8,11 +8,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://gitee.com/ss-132121242/wexora.git"
+    "url": "https://github.com/zhanghaonian/wexora.git"
   },
-  "homepage": "https://gitee.com/ss-132121242/wexora",
+  "homepage": "https://zhanghaonian.github.io/wexora/",
   "bugs": {
-    "url": "https://gitee.com/ss-132121242/wexora/issues"
+    "url": "https://github.com/zhanghaonian/wexora/issues"
   },
   "keywords": [
     "agent",
@@ -35,7 +35,14 @@
     "server:verify": "node server/scripts/verify.mjs",
     "agent-loop:verify": "node server/scripts/verify-agent-loop.mjs",
     "verify:browser": "node --no-warnings scripts/verify-browser-http.mjs",
-    "p0:verify": "node server/scripts/verify-p0.mjs && node server/scripts/verify-plugin-sandbox.mjs && node server/scripts/verify-plugin-capabilities.mjs",
+    "p0:verify": "node server/scripts/verify-p0.mjs",
+    "agent-p0:verify": "node server/scripts/verify-agent-p0.mjs",
+    "agent-p1:verify": "node server/scripts/verify-agent-p1.mjs && node server/scripts/verify-agent-p1-mcp.mjs",
+    "agent-p2:verify": "node server/scripts/verify-agent-p2-governance.mjs && node server/scripts/verify-agent-p2-sbom.mjs",
+    "agent-p3:verify": "node server/scripts/verify-agent-p3-governance-ui.mjs && node server/scripts/verify-agent-p3-eval-tools.mjs && node server/scripts/verify-agent-p3-release-gate.mjs",
+    "agent-p4:verify": "node server/scripts/verify-agent-p4.mjs && node server/scripts/verify-p4-fixes.mjs",
+    "agent-p5:verify": "node server/scripts/verify-agent-p5.mjs",
+    "agent-p6:verify": "node server/scripts/verify-agent-p6.mjs",
     "p1:verify": "node server/scripts/verify-p1.mjs",
     "p2:verify": "node server/scripts/verify-p2.mjs",
     "p3:verify": "node server/scripts/verify-p3-delivery.mjs",
@@ -45,6 +52,7 @@
     "e2e": "node e2e/run.mjs",
     "verify:dist": "node scripts/verify-dist.mjs",
     "sca": "node scripts/sca.mjs",
+    "release:gate": "node scripts/release-gate.mjs --strict",
     "sign": "powershell -ExecutionPolicy Bypass -File scripts/sign-exe.ps1",
     "sign:all": "powershell -ExecutionPolicy Bypass -File scripts/sign-dist.ps1",
     "selfsign": "powershell -ExecutionPolicy Bypass -File scripts/selfsign.ps1",
@@ -55,15 +63,19 @@
     "build:web": "vite build",
     "build:shell": "tsc -p shell/tsconfig.json && node -e \"require('fs').copyFileSync('shell/package.json','shell/dist/package.json')\"",
     "collect:server": "node scripts/collect-server-deps.mjs",
+    "sandbox:collect": "node scripts/collect-sandbox-binaries.mjs --optional",
     "icon": "node scripts/make-icon.mjs",
     "build:launcher": "rustc -O --edition 2021 shell/launcher/main.rs -o shell/launcher/wexora-launcher.exe",
     "build:sandbox": "cargo build --offline --release --manifest-path shell/sandbox-helper/Cargo.toml && node -e \"require('fs').copyFileSync('shell/sandbox-helper/target/release/wexora-sandbox.exe','shell/launcher/wexora-sandbox.exe')\"",
     "pack": "powershell -ExecutionPolicy Bypass -File scripts/build-exe.ps1 -Dir",
+    "pack:dir": "npm run collect:server && electron-builder --dir",
+    "pack:linux": "npm run collect:server && electron-builder --linux AppImage",
+    "pack:mac": "npm run collect:server && electron-builder --mac dmg",
     "dist": "powershell -ExecutionPolicy Bypass -File scripts/build-exe.ps1",
     "dist:publish": "powershell -ExecutionPolicy Bypass -File scripts/build-exe.ps1 -Publish",
     "alpha:smoke": "node scripts/run-alpha-backend.mjs --smoke",
     "docs:check": "node scripts/check-docs.mjs",
-    "verify:all": "node scripts/check-docs.mjs && node server/scripts/verify-tools.mjs && node server/scripts/verify-agent-extras.mjs && node server/scripts/verify-git.mjs && node server/scripts/verify-audit-chain.mjs && node server/scripts/verify-tool-sandbox.mjs && node server/scripts/verify-p1-protocols.mjs && node server/scripts/verify-p1-session.mjs && node server/scripts/verify-p2-tools.mjs && node server/scripts/verify-p2-mcp.mjs && node server/scripts/verify-p4.mjs && node server/scripts/verify-p2-scale.mjs --files 2000",
+    "verify:all": "node scripts/check-docs.mjs && node server/scripts/verify-tools.mjs && node server/scripts/verify-agent-extras.mjs && node server/scripts/verify-git.mjs && node server/scripts/verify-audit-chain.mjs && node server/scripts/verify-tool-sandbox.mjs && node server/scripts/verify-p1-protocols.mjs && node server/scripts/verify-p1-session.mjs && node server/scripts/verify-p2-tools.mjs && node server/scripts/verify-p2-mcp.mjs && node server/scripts/verify-p4.mjs && node server/scripts/verify-agent-p4.mjs && node server/scripts/verify-p4-fixes.mjs && node server/scripts/verify-agent-p5.mjs && node server/scripts/verify-agent-p6.mjs && node server/scripts/verify-p2-scale.mjs --files 2000",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
@@ -174,7 +186,9 @@
     "node-pty": "1.2.0-beta.15",
     "pptx-preview": "^1.0.7",
     "react": "18.3.1",
-    "react-dom": "18.3.1"
+    "react-dom": "18.3.1",
+    "semver": "^6.3.2",
+    "yauzl": "^2.10.0"
   },
   "devDependencies": {
     "@rollup/rollup-win32-x64-msvc": "4.71.0",
@@ -189,7 +203,8 @@
     "electron-builder": "25.1.8",
     "typescript": "5.6.3",
     "vite": "^6.4.6",
-    "vitest": "^2.1.9"
+    "vitest": "^2.1.9",
+    "@types/yauzl": "^2.10.3"
   },
   "build": {
     "appId": "com.wexora.app",
@@ -204,6 +219,7 @@
       "repo": "wexora"
     },
     "afterPack": "scripts/after-pack.cjs",
+    "beforePack": "scripts/before-pack.cjs",
     "afterSign": "scripts/after-sign.cjs",
     "files": [
       "shell/dist/**",
@@ -224,12 +240,20 @@
         "to": "server/package.json"
       },
       {
+        "from": "server/data",
+        "to": "server/data"
+      },
+      {
         "from": "server/node_modules",
         "to": "server/node_modules"
       },
       {
         "from": "shell/launcher/wexora-sandbox.exe",
         "to": "sandbox/wexora-sandbox.exe"
+      },
+      {
+        "from": "dist/sandbox",
+        "to": "sandbox"
       }
     ],
     "win": {

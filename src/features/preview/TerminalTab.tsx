@@ -11,6 +11,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
+import { callPreviewRpc } from './rpc'
 
 type ShellKind = 'cmd' | 'powershell' | 'pwsh' | 'bash'
 
@@ -31,6 +32,9 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
   const [status, setStatus] = useState('正在连接…')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  /** 后端要求先授权 run_command（会话不是「完全权限」时）。 */
+  const [needsApproval, setNeedsApproval] = useState(false)
+  const [approving, setApproving] = useState(false)
 
   const hostRef = useRef<HTMLDivElement | null>(null)
   const termRef = useRef<Terminal | null>(null)
@@ -49,6 +53,7 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
 
     setBusy(true)
     setError('')
+    setNeedsApproval(false)
     setStatus('正在连接…')
     shellRef.current = kind
 
@@ -96,10 +101,15 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
           setStatus(`已退出（code ${message.code ?? '?'}）`)
           term.write(`\r\n\x1b[33m[进程已退出 code=${message.code ?? '?'}]\x1b[0m\r\n`)
           break
-        case 'error':
-          setError(message.message ?? '终端出错')
+        case 'error': {
+          const text = message.message ?? '终端出错'
+          setError(text)
           setStatus('连接失败')
+          // 后端在「会话不是完全权限且 run_command 未授权」时拒绝 open。
+          // 之前这里只显示一行红字，用户没有任何按钮可点，终端就永久卡死。
+          setNeedsApproval(text.includes('授权') || text.includes('审批'))
           break
+        }
         default:
           break
       }
@@ -193,6 +203,23 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
     termRef.current?.write('\x1b[3J\x1b[H')
   }
 
+  // 授权后重连：`terminal.approve` 把 run_command 授权给本会话（与 agent
+  // 的审批同一份授权表），随后重新 open 即可拿到真 pty。
+  const approveAndRun = async (): Promise<void> => {
+    setApproving(true)
+    setError('')
+    try {
+      await callPreviewRpc('terminal.approve', { sessionId: sessionIdRef.current ?? '' })
+      setNeedsApproval(false)
+      connect(shellRef.current)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+      setStatus('授权失败')
+    } finally {
+      setApproving(false)
+    }
+  }
+
   return (
     <div className="wxrp-term">
       <div className="wxrp-termBar">
@@ -232,6 +259,17 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
         <p className="wxrp-termHint" style={{ color: 'var(--wx-error)' }}>
           {error}
         </p>
+      )}
+
+      {needsApproval && (
+        <button
+          type="button"
+          className="wxrp-termRun"
+          disabled={approving}
+          onClick={() => void approveAndRun()}
+        >
+          {approving ? '授权中…' : '授权并运行'}
+        </button>
       )}
 
       <div className="wxrp-termXterm" ref={hostRef} />

@@ -109,7 +109,7 @@ console.log(`  写入耗时 ${Date.now() - started}ms`)
 
 try {
   console.log('建立索引…')
-  const indexed = codeIndex.indexWorkspace(workspace)
+  const indexed = await codeIndex.indexWorkspace(workspace)
   console.log(`  ${indexed.files} 文件 / ${indexed.chunks} 块 / ${indexed.durationMs}ms`)
   check('索引覆盖全部文件', indexed.files === FILE_COUNT, `${indexed.files}/${FILE_COUNT}`)
 
@@ -139,7 +139,7 @@ try {
   // 增量：改一个文件后重建，块数应保持不变（只更新该文件）。
   const target = path.join(workspace, 'src', 'auth', 'file-0.ts')
   fs.writeFileSync(target, '// changed\nexport const changed = true\n', 'utf8')
-  const rein = codeIndex.indexWorkspace(workspace)
+  const rein = await codeIndex.indexWorkspace(workspace)
   check('增量索引块数稳定', Math.abs(rein.chunks - indexed.chunks) < 5, `${rein.chunks} vs ${indexed.chunks}`)
 } catch (error) {
   check('执行未抛异常', false, String(error))

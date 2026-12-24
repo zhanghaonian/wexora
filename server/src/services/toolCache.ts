@@ -17,7 +17,7 @@ const CACHEABLE = new Set([
   'glob',
   'search_text',
   'job_list',
-  'job_output',
+  // P2-33：job_output 是实时流，缓存会让轮询拿到旧输出。
   'workflow_list',
   'workflow_status',
 ])

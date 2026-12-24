@@ -22,6 +22,8 @@ import { formatDateTime } from './format'
 export interface WorkflowTabProps {
   host: AgentHost
   t: Translate
+  /** P4：运行工作流时带上当前会话，节点里的写 / 执行工具才能过闸门。 */
+  sessionId?: string
 }
 
 interface WorkflowSummary {
@@ -50,6 +52,19 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
   const [source, setSource] = React.useState('')
   const [runs, setRuns] = React.useState<RunSummary[]>([])
   const [selectedRun, setSelectedRun] = React.useState<Record<string, unknown> | null>(null)
+  const [checkpoint, setCheckpoint] = React.useState<
+    | {
+        runId: string
+        workflowId: string
+        status: string
+        savedAt: number
+        total: number
+        completed: string[]
+        pending: string[]
+        failed: string[]
+      }
+    | undefined
+  >(undefined)
   const [events, setEvents] = React.useState<unknown[]>([])
   const [templates, setTemplates] = React.useState<Array<{ id: string; name: string; description: string }>>([])
   const [history, setHistory] = React.useState<WorkflowHistoryEntry[]>([])
@@ -235,6 +250,11 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
     try {
       setSelectedRun(await host.workflowRunGet(runId))
       setEvents(await host.workflowRunEvents(runId))
+      try {
+        setCheckpoint(await host.workflowCheckpoint(runId))
+      } catch {
+        setCheckpoint(undefined)
+      }
     } catch (cause) {
       setError(messageOf(cause, t))
     }
@@ -245,7 +265,7 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
     setBusy(true)
     void (async () => {
       try {
-        const result = await host.workflowRun(selectedId, {})
+        const result = await host.workflowRun(selectedId, {}, props.sessionId)
         await loadRuns(selectedId)
         await showRun(result.runId)
       } catch (cause) {
@@ -414,6 +434,22 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
               </span>
             </div>
           </div>
+          {checkpoint !== undefined && (
+            <details className="wx-agent-approval-args" open>
+              <summary>
+                {t('workflowCheckpoint') +
+                  (checkpoint.savedAt > 0
+                    ? ' · ' + t('workflowCheckpointSavedAt') + ' ' + formatDateTime(checkpoint.savedAt)
+                    : '')}
+              </summary>
+              <p className="wx-agent-row-meta">
+                {t('workflowCheckpointCompleted') + ': ' + checkpoint.completed.length + '/' + checkpoint.total}
+                {' · ' + t('workflowCheckpointPending') + ': ' + checkpoint.pending.length}
+                {' · ' + t('workflowCheckpointFailed') + ': ' + checkpoint.failed.length}
+              </p>
+              <pre>{JSON.stringify(checkpoint, null, 2)}</pre>
+            </details>
+          )}
           <details className="wx-agent-approval-args">
             <summary>{t('workflowOutputs')}</summary>
             <pre>{JSON.stringify(selectedRun.outputs ?? {}, null, 2)}</pre>

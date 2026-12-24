@@ -20,7 +20,6 @@ import { AgentBridgeView, HeaderUtilities, ModeChip } from './chrome-components'
 import type { AgentPresetApi } from './chrome-components'
 import type { ConversationLayoutService } from './header-types'
 import { setLocaleBridge, setOpenSessionBridge, setRpcBridge } from './rpc-bridge'
-import { AppearanceSection } from './appearance-section'
 import { SystemSection } from './system-section'
 
 /** cordis 服务依赖（服务名，不是包名）。 */
@@ -89,20 +88,8 @@ export function apply(ctx: Context): void {
     ),
   )
 
-  // P3-13：设置面板「外观」分区（明 / 暗 / 跟随系统 + 密度 / 字号 / 语言）。
-  ctx.slots.inject('settings.section', () =>
-    ctx.slots.register(
-      {
-        name: 'settings.section',
-        id: 'appearance',
-        order: 5,
-        label: () => '外观',
-      },
-      AppearanceSection as never,
-    ),
-  )
-
-  // P3-8 / P3-10：设置面板「系统」分区（通知 + 开机自启）。
+  // P3-8 / P3-10：设置面板「系统」分区（通知 + 开机自启 + 版本更新）。
+  // 外观分区已并入框架「通用设置」，不再单独占一个 tab。
   ctx.slots.inject('settings.section', () =>
     ctx.slots.register(
       {

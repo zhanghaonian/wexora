@@ -323,6 +323,162 @@ export function agentCallFromConnectionOrOrigin(connection: unknown): AgentCall 
 // ------------------------------------------------------------------ 宿主面
 
 /** 页面用到的全部宿主操作。 */
+/** Agent 预设摘要（`agentPreset.list`）。 */
+export interface AgentPresetSummary {
+  id: string
+  trust: string
+  isDefault: boolean
+  name?: string
+  description?: string
+  broken?: string
+  format: string
+  schema?: string
+  root: string
+  hasDocument: boolean
+  compatible: boolean
+  status?: 'draft' | 'pending' | 'published' | 'archived'
+  version?: number
+  publishedAt?: number
+}
+
+/** 预设完整文档（`agentPreset.read`）。 */
+export interface AgentPresetDocument {
+  agentPreset: string
+  trust: string
+  content: string
+  format: string
+  composition: string
+  config: Record<string, unknown>
+  layers: Record<string, string>
+  name?: string
+  description?: string
+  broken?: string
+  status?: 'draft' | 'pending' | 'published' | 'archived'
+  version?: number
+  versions: Array<{ version: number; at: number; by: string; hash: string; note?: string }>
+}
+
+export interface AgentPresetRootInfo {
+  id: string
+  label?: string
+  path?: string
+  writable?: boolean
+  exists?: boolean
+  [key: string]: unknown
+}
+
+export interface AgentPresetDryRun {
+  agentPreset: string
+  preset: string
+  mounted: string | null
+  ok: boolean
+  checks: Array<{ id: string; ok: boolean; detail: string }>
+  estimatedPromptTokens: number
+  estimatedEvalTokens: number
+  tools: { allow: string[]; deny: string[]; requireApproval: string[] }
+  skills: { include: string[]; exclude: string[]; allowedTools: string[] }
+  mcp: { servers: unknown[] }
+  plugins: { enabled: string[] }
+  limits: { maxTurns: number | null; maxCostUsd: number | null }
+  evals: Array<{ id: string; prompt: string; expect?: string; tags: string[] }>
+}
+
+/** P3-1：预设 eval suite（与 presetGovernance.ts 同形）。 */
+export interface PresetEvalCase {
+  id: string
+  prompt: string
+  expect?: string
+  tags?: string[]
+  safety?: boolean
+}
+
+export interface PresetEvalSuite {
+  id: string
+  name: string
+  cases: PresetEvalCase[]
+  thresholds: {
+    passRate: number
+    maxAvgCostUsd: number
+    maxAvgLatencyMs: number
+    maxToolDenialRate: number
+  }
+}
+
+export interface PresetEvalResult {
+  caseId: string
+  prompt: string
+  text: string
+  score: number
+  passed: boolean
+  durationMs: number
+  tokens?: number
+  costUsd?: number
+  toolCalls?: number
+  deniedTools?: string[]
+  error?: string
+}
+
+export interface PresetEvalRun {
+  id: string
+  presetId: string
+  version: number
+  suiteId: string
+  mode: 'live' | 'offline'
+  at: number
+  ok: boolean
+  reason?: string
+  results: PresetEvalResult[]
+  passed: number
+  total: number
+  passRate: number
+  avgLatencyMs: number
+  totalCostUsd: number
+  toolDenialRate: number
+}
+
+export interface PresetCanaryState {
+  presetId: string
+  baselinePresetId: string
+  percent: number
+  enabled: boolean
+  baselineVersion: number
+  startedAt: number
+  rolledBackAt?: number
+  reason?: string
+  autoRollback: {
+    minSessions: number
+    errorRateLimit: number
+    maxAvgCostUsd: number
+    maxAvgTurns: number
+  }
+}
+
+export interface PresetTelemetryAggregate {
+  presetId: string
+  sessions: number
+  avgTurns: number
+  avgCostUsd: number
+  totalTokens: number
+  errorRate: number
+  toolDenialRate: number
+  failures: Array<{ reason: string; count: number }>
+}
+
+export interface PresetTelemetry {
+  aggregates: PresetTelemetryAggregate[]
+  recent: Array<{
+    at: number
+    presetId: string
+    sessionId: string
+    turn: number
+    tokens: number
+    costUsd: number
+    error: boolean
+    toolDenials: number
+    failure?: string
+  }>
+}
+
 export interface AgentHost {
   // 计划
   planCurrent(sessionId: string): Promise<PlanProjection | null>
@@ -384,6 +540,11 @@ export interface AgentHost {
   permissionTemplates(): Promise<PermissionTemplateId[]>
   permissionApplyTemplate(template: PermissionTemplateId): Promise<{ template: PermissionTemplateId; applied: number }>
   permissionListRules(): Promise<PermissionRule[]>
+  permissionSuggestRule(input: {
+    tool: string
+    args?: Record<string, unknown>
+    effect: 'allow' | 'ask' | 'deny'
+  }): Promise<PermissionRule | null>
   permissionSetRule(input: {
     tool: string
     effect: 'allow' | 'ask' | 'deny'
@@ -448,16 +609,95 @@ export interface AgentHost {
     events: unknown[]
     toolCalls: Array<{ callId: string; name: string; arguments: unknown }>
     tokens: number
+    cost: number
+    budget: { budgetTokens?: number; budgetCost?: number }
   }>
   subagentPromote(childSessionId: string): Promise<void>
+  /** P5-3：子智能体树（直接子 + 全部后代，带 depth）。 */
+  subagentDescendants(parentSessionId: string): Promise<{
+    entries: Array<{
+      childSessionId: string
+      parentSessionId: string
+      depth: number
+      label: string
+      status: string
+      mode: SubagentMode
+      hasChildren: boolean
+    }>
+  }>
+  /** P5-3：向子智能体追加一条消息（continuable）。 */
+  subagentSend(input: { parentSessionId: string; childSessionId: string; message: string }): Promise<void>
+  /** P5-3：子智能体向父会话回报。 */
+  subagentReport(childSessionId: string, text: string): Promise<void>
+  /** P5-3：按子智能体聚合用量（token / 成本 / 耗时 / 预算）。 */
+  subagentUsage(parentSessionId: string): Promise<{
+    agents: Array<{
+      childSessionId: string
+      label: string
+      status: string
+      tokens: number
+      cost: number
+      durationMs: number
+      budget: { budgetTokens?: number; budgetCost?: number }
+    }>
+    totals: { agents: number; tokens: number; cost: number; durationMs: number; failed: number }
+  }>
+  // Agent 预设（P1-2 Agent Studio）
+  presetList(): Promise<{ presets: AgentPresetSummary[]; authorable: boolean; hasDocument: boolean }>
+  presetSelect(sessionId: string, id: string): Promise<{ agentPreset: string }>
+  presetRoots(): Promise<{ roots: AgentPresetRootInfo[] }>
+  presetRead(id: string): Promise<AgentPresetDocument>
+  presetConfig(id: string): Promise<Record<string, unknown> | null>
+  presetValidate(dsl: string, id?: string): Promise<{ ok: boolean; config: Record<string, unknown>; issues: string[] }>
+  presetImport(dsl: string): Promise<{ agentPreset: string }>
+  presetCopy(from: string, id: string, name?: string): Promise<{ agentPreset: string }>
+  presetUpdate(id: string, patch: { name?: string; description?: string; content?: string; config?: unknown }): Promise<{ agentPreset: string; status: string; version: number }>
+  presetRemove(id: string): Promise<void>
+  presetPublish(id: string): Promise<{ agentPreset: string; version: number }>
+  presetArchive(id: string): Promise<{ agentPreset: string }>
+  presetRollback(id: string, version: number): Promise<{ agentPreset: string; version: number }>
+  presetExport(id: string): Promise<{ dsl: string }>
+  presetOpenDocument(id: string): Promise<{ opened: boolean; hasDocument: boolean; path: string }>
+  presetDryRun(id: string): Promise<AgentPresetDryRun>
+  // P3-1：预设治理（eval / 灰度 / 遥测）。
+  presetEvalSuites(): Promise<{ suites: PresetEvalSuite[] }>
+  presetEvalSuiteSave(input: {
+    id?: string
+    name?: string
+    cases?: PresetEvalCase[]
+    thresholds?: Partial<PresetEvalSuite['thresholds']>
+  }): Promise<{ suite: PresetEvalSuite }>
+  presetEvalRun(id: string, options?: { suiteId?: string; limit?: number }): Promise<PresetEvalRun>
+  presetEvalRuns(id?: string, limit?: number): Promise<{ runs: PresetEvalRun[] }>
+  presetPublishGate(id: string): Promise<{ ok: boolean; reason: string; run: PresetEvalRun | null }>
+  presetCanarySet(input: {
+    presetId: string
+    baselinePresetId?: string
+    percent: number
+    enabled?: boolean
+    autoRollback?: Partial<PresetCanaryState['autoRollback']>
+  }): Promise<{ canary: PresetCanaryState }>
+  presetCanaryStatus(id?: string): Promise<{ canaries: PresetCanaryState[] }>
+  presetTelemetry(id?: string): Promise<PresetTelemetry>
   // 工作流
   workflowList(): Promise<Array<Record<string, unknown>>>
   workflowGet(id: string): Promise<Record<string, unknown>>
   workflowSave(workflow: Record<string, unknown>): Promise<Record<string, unknown>>
-  workflowRun(id: string, inputs?: Record<string, unknown>): Promise<{ runId: string; status: string }>
+  workflowRun(id: string, inputs?: Record<string, unknown>, sessionId?: string): Promise<{ runId: string; status: string }>
   workflowRuns(id?: string): Promise<Array<Record<string, unknown>>>
   workflowRunGet(runId: string): Promise<Record<string, unknown> | null>
   workflowRunEvents(runId: string): Promise<unknown[]>
+  /** P5-6：checkpoint 摘要（已完成 / 待执行 / 失败节点）。 */
+  workflowCheckpoint(runId: string): Promise<{
+    runId: string
+    workflowId: string
+    status: string
+    savedAt: number
+    total: number
+    completed: string[]
+    pending: string[]
+    failed: string[]
+  }>
   workflowTemplateList(): Promise<Array<{ id: string; name: string; description: string; tags: string[] }>>
   workflowTemplateApply(id: string): Promise<void>
   workflowValidate(workflow: Record<string, unknown>): Promise<WorkflowValidation>
@@ -667,6 +907,12 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
       const value = (await guard()('toolPermission.listRules', {})) as { rules?: PermissionRule[] } | undefined
       return Array.isArray(value?.rules) ? value.rules : []
     },
+    async permissionSuggestRule(input) {
+      const value = (await guard()('toolPermission.suggestRule', input)) as
+        | { suggestion?: PermissionRule | null }
+        | undefined
+      return value?.suggestion ?? null
+    },
     async permissionSetRule(input) {
       const value = (await guard()('toolPermission.setRule', input)) as { rule?: PermissionRule } | undefined
       if (value?.rule === undefined) throw new Error('toolPermission.setRule 未返回规则')
@@ -856,6 +1102,8 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
         events?: unknown[]
         toolCalls?: Array<{ callId: string; name: string; arguments: unknown }>
         tokens?: number
+        cost?: number
+        budget?: { budgetTokens?: number; budgetCost?: number }
       } | undefined
       if (value?.entry === undefined) throw new Error('subagent.trace 未返回条目')
       return {
@@ -863,10 +1111,69 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
         events: Array.isArray(value.events) ? value.events : [],
         toolCalls: Array.isArray(value.toolCalls) ? value.toolCalls : [],
         tokens: typeof value.tokens === 'number' ? value.tokens : 0,
+        cost: typeof value.cost === 'number' ? value.cost : 0,
+        budget: value.budget ?? {},
       }
     },
     async subagentPromote(childSessionId) {
       await guard()('subagent.promote', { childSessionId })
+    },
+    async subagentDescendants(parentSessionId) {
+      const value = (await guard()('subagent.descendants', { parentSessionId })) as
+        | { entries?: Array<Record<string, unknown>> }
+        | undefined
+      const entries = Array.isArray(value?.entries) ? value.entries : []
+      return {
+        entries: entries.map((item) => ({
+          childSessionId: String(item.childSessionId ?? ''),
+          parentSessionId: String(item.parentSessionId ?? ''),
+          depth: typeof item.depth === 'number' ? item.depth : 1,
+          label: String(item.label ?? ''),
+          status: String(item.status ?? ''),
+          mode: item.mode === 'one-shot' ? ('one-shot' as const) : ('continuable' as const),
+          hasChildren: item.hasChildren === true,
+        })),
+      }
+    },
+    async subagentSend(input) {
+      await guard()('subagent.send', {
+        parentSessionId: input.parentSessionId,
+        childSessionId: input.childSessionId,
+        content: [{ type: 'text', text: input.message }],
+      })
+    },
+    async subagentReport(childSessionId, text) {
+      await guard()('subagent.report', { childSessionId, text })
+    },
+    async subagentUsage(parentSessionId) {
+      const value = (await guard()('subagent.usage', { parentSessionId })) as
+        | {
+            agents?: Array<Record<string, unknown>>
+            totals?: { agents?: number; tokens?: number; cost?: number; durationMs?: number; failed?: number }
+          }
+        | undefined
+      const agents = Array.isArray(value?.agents) ? value.agents : []
+      return {
+        agents: agents.map((item) => ({
+          childSessionId: String(item.childSessionId ?? ''),
+          label: String(item.label ?? ''),
+          status: String(item.status ?? ''),
+          tokens: typeof item.tokens === 'number' ? item.tokens : 0,
+          cost: typeof item.cost === 'number' ? item.cost : 0,
+          durationMs: typeof item.durationMs === 'number' ? item.durationMs : 0,
+          budget:
+            item.budget !== null && typeof item.budget === 'object'
+              ? (item.budget as { budgetTokens?: number; budgetCost?: number })
+              : {},
+        })),
+        totals: {
+          agents: typeof value?.totals?.agents === 'number' ? value.totals.agents : agents.length,
+          tokens: typeof value?.totals?.tokens === 'number' ? value.totals.tokens : 0,
+          cost: typeof value?.totals?.cost === 'number' ? value.totals.cost : 0,
+          durationMs: typeof value?.totals?.durationMs === 'number' ? value.totals.durationMs : 0,
+          failed: typeof value?.totals?.failed === 'number' ? value.totals.failed : 0,
+        },
+      }
     },
     // -------------------------------------------------------------- 工作流
     async workflowList() {
@@ -885,8 +1192,12 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
       if (value === undefined) throw new Error('workflow.save 未返回工作流')
       return value
     },
-    async workflowRun(id, inputs) {
-      const value = (await guard()('workflow.run', { id, inputs: inputs ?? {} })) as
+    async workflowRun(id, inputs, sessionId) {
+      const value = (await guard()('workflow.run', {
+        id,
+        inputs: inputs ?? {},
+        ...(sessionId === undefined ? {} : { sessionId }),
+      })) as
         | { runId?: string; status?: string }
         | undefined
       if (value?.runId === undefined) throw new Error('workflow.run 未返回 runId')
@@ -905,6 +1216,31 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
     async workflowRunEvents(runId) {
       const value = (await guard()('workflow.runEvents', { runId })) as { events?: unknown[] } | undefined
       return Array.isArray(value?.events) ? value.events : []
+    },
+    async workflowCheckpoint(runId) {
+      const value = (await guard()('workflow.checkpoint', { runId })) as
+        | {
+            runId?: string
+            workflowId?: string
+            status?: string
+            savedAt?: number
+            total?: number
+            completed?: string[]
+            pending?: string[]
+            failed?: string[]
+          }
+        | undefined
+      if (value === undefined) throw new Error('workflow.checkpoint 未返回结果')
+      return {
+        runId: String(value.runId ?? runId),
+        workflowId: String(value.workflowId ?? ''),
+        status: String(value.status ?? ''),
+        savedAt: typeof value.savedAt === 'number' ? value.savedAt : 0,
+        total: typeof value.total === 'number' ? value.total : 0,
+        completed: Array.isArray(value.completed) ? value.completed : [],
+        pending: Array.isArray(value.pending) ? value.pending : [],
+        failed: Array.isArray(value.failed) ? value.failed : [],
+      }
     },
     async workflowTemplateList() {
       const value = (await guard()('workflowTemplate.list', {})) as
@@ -961,6 +1297,142 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
     async feedbackStats() {
       const value = (await guard()('feedback.stats', {})) as Awaited<ReturnType<AgentHost['feedbackStats']>> | undefined
       return value ?? { total: 0, up: 0, down: 0, withComment: 0 }
+    },
+    // -------------------------------------------------------------- Agent 预设
+    async presetSelect(sessionId, id) {
+      const value = (await guard()('agentPreset.select', { sessionId, agentPreset: id })) as
+        | { agentPreset?: string }
+        | undefined
+      if (value?.agentPreset === undefined) throw new Error('agentPreset.select 未返回预设')
+      return { agentPreset: value.agentPreset }
+    },
+    async presetList() {
+      const value = (await guard()('agentPreset.list', {})) as
+        | { presets?: AgentPresetSummary[]; authorable?: boolean; hasDocument?: boolean }
+        | undefined
+      return {
+        presets: Array.isArray(value?.presets) ? value.presets : [],
+        authorable: value?.authorable === true,
+        hasDocument: value?.hasDocument === true,
+      }
+    },
+    async presetRoots() {
+      const value = (await guard()('agentPreset.roots', {})) as { roots?: AgentPresetRootInfo[] } | undefined
+      return { roots: Array.isArray(value?.roots) ? value.roots : [] }
+    },
+    async presetRead(id) {
+      const value = (await guard()('agentPreset.read', { agentPreset: id })) as AgentPresetDocument | undefined
+      if (value === undefined) throw new Error('agentPreset.read 未返回预设')
+      return { ...value, versions: Array.isArray(value.versions) ? value.versions : [] }
+    },
+    async presetConfig(id) {
+      const value = (await guard()('agentPreset.config', { agentPreset: id })) as { config?: Record<string, unknown> | null } | undefined
+      return value?.config ?? null
+    },
+    async presetValidate(dsl, id) {
+      const value = (await guard()('agentPreset.validate', { dsl, ...(id === undefined ? {} : { id }) })) as
+        | { ok?: boolean; config?: Record<string, unknown>; issues?: string[] }
+        | undefined
+      return { ok: value?.ok === true, config: value?.config ?? {}, issues: value?.issues ?? [] }
+    },
+    async presetImport(dsl) {
+      const value = (await guard()('agentPreset.import', { dsl })) as { agentPreset?: string } | undefined
+      if (value?.agentPreset === undefined) throw new Error('agentPreset.import 未返回 id')
+      return { agentPreset: value.agentPreset }
+    },
+    async presetCopy(from, id, name) {
+      const value = (await guard()('agentPreset.copy', { from, agentPreset: id, ...(name === undefined ? {} : { name }) })) as { agentPreset?: string } | undefined
+      if (value?.agentPreset === undefined) throw new Error('agentPreset.copy 未返回 id')
+      return { agentPreset: value.agentPreset }
+    },
+    async presetUpdate(id, patch) {
+      const value = (await guard()('agentPreset.update', { agentPreset: id, ...patch })) as
+        | { agentPreset?: string; status?: string; version?: number }
+        | undefined
+      return { agentPreset: value?.agentPreset ?? id, status: value?.status ?? 'draft', version: value?.version ?? 0 }
+    },
+    async presetRemove(id) {
+      await guard()('agentPreset.remove', { agentPreset: id })
+    },
+    async presetPublish(id) {
+      const value = (await guard()('agentPreset.publish', { agentPreset: id })) as
+        | { agentPreset?: string; version?: number }
+        | undefined
+      return { agentPreset: value?.agentPreset ?? id, version: value?.version ?? 0 }
+    },
+    async presetArchive(id) {
+      const value = (await guard()('agentPreset.archive', { agentPreset: id })) as { agentPreset?: string } | undefined
+      return { agentPreset: value?.agentPreset ?? id }
+    },
+    async presetRollback(id, version) {
+      const value = (await guard()('agentPreset.rollback', { agentPreset: id, version })) as
+        | { agentPreset?: string; version?: number }
+        | undefined
+      return { agentPreset: value?.agentPreset ?? id, version: value?.version ?? version }
+    },
+    async presetExport(id) {
+      const value = (await guard()('agentPreset.export', { agentPreset: id })) as { dsl?: string } | undefined
+      return { dsl: value?.dsl ?? '' }
+    },
+    async presetOpenDocument(id) {
+      const value = (await guard()('agentPreset.openDocument', { agentPreset: id })) as
+        | { opened?: boolean; hasDocument?: boolean; path?: string }
+        | undefined
+      return { opened: value?.opened === true, hasDocument: value?.hasDocument === true, path: value?.path ?? '' }
+    },
+    async presetDryRun(id) {
+      const value = (await guard()('agentPreset.dryRun', { agentPreset: id })) as AgentPresetDryRun | undefined
+      if (value === undefined) throw new Error('agentPreset.dryRun 未返回结果')
+      return value
+    },
+    // ---------------------------------------------------------- P3-1 预设治理
+    async presetEvalSuites() {
+      const value = (await guard()('agentPreset.evalSuites', {})) as { suites?: PresetEvalSuite[] } | undefined
+      return { suites: Array.isArray(value?.suites) ? value.suites : [] }
+    },
+    async presetEvalSuiteSave(input) {
+      const value = (await guard()('agentPreset.evalSuiteSave', input)) as { suite?: PresetEvalSuite } | undefined
+      if (value?.suite === undefined) throw new Error('agentPreset.evalSuiteSave 未返回 suite')
+      return { suite: value.suite }
+    },
+    async presetEvalRun(id, options) {
+      const value = (await guard()('agentPreset.evalRun', {
+        agentPreset: id,
+        ...(options?.suiteId === undefined ? {} : { suiteId: options.suiteId }),
+        ...(options?.limit === undefined ? {} : { limit: options.limit }),
+      })) as PresetEvalRun | undefined
+      if (value === undefined) throw new Error('agentPreset.evalRun 未返回结果')
+      return value
+    },
+    async presetEvalRuns(id, limit = 20) {
+      const value = (await guard()('agentPreset.evalRuns', {
+        ...(id === undefined ? {} : { agentPreset: id }),
+        limit,
+      })) as { runs?: PresetEvalRun[] } | undefined
+      return { runs: Array.isArray(value?.runs) ? value.runs : [] }
+    },
+    async presetPublishGate(id) {
+      const value = (await guard()('agentPreset.publishGate', { agentPreset: id })) as
+        | { ok?: boolean; reason?: string; run?: PresetEvalRun | null }
+        | undefined
+      return { ok: value?.ok === true, reason: value?.reason ?? '', run: value?.run ?? null }
+    },
+    async presetCanarySet(input) {
+      const value = (await guard()('agentPreset.canarySet', input)) as { canary?: PresetCanaryState } | undefined
+      if (value?.canary === undefined) throw new Error('agentPreset.canarySet 未返回 canary')
+      return { canary: value.canary }
+    },
+    async presetCanaryStatus(id) {
+      const value = (await guard()('agentPreset.canaryStatus', id === undefined ? {} : { presetId: id })) as
+        | { canaries?: PresetCanaryState[] }
+        | undefined
+      return { canaries: Array.isArray(value?.canaries) ? value.canaries : [] }
+    },
+    async presetTelemetry(id) {
+      const value = (await guard()('agentPreset.telemetry', id === undefined ? {} : { presetId: id })) as
+        | PresetTelemetry
+        | undefined
+      return { aggregates: value?.aggregates ?? [], recent: value?.recent ?? [] }
     },
     async evalRun(provider, model, limit) {
       const value = (await guard()('eval.run', { provider, model, ...(limit === undefined ? {} : { limit }) })) as

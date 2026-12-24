@@ -91,9 +91,20 @@ function resultText(block: SettledBlock): string {
     .trim()
 }
 
+/** P3-42：从工具结果正文里提取 unified diff（`--- ` 起）。 */
+function diffOf(block: SettledBlock): string | undefined {
+  const text = resultText(block)
+  const index = text.indexOf('\n--- ')
+  const start = index >= 0 ? index + 1 : text.startsWith('--- ') ? 0 : -1
+  return start < 0 ? undefined : text.slice(start)
+}
+
 export function DeliverableToolView(props: ToolCallOwnerProps): React.JSX.Element {
   const { toolName, block, sessionId } = props
   const verb = RUNNING_VERBS[toolName] ?? '正在生成'
+  // 改动默认折叠：过程组里一次会话可能有几十处补丁，整段 diff 会把正文
+  // 冲得看不清。用户点「查看改动」再展开。
+  const [showDiff, setShowDiff] = React.useState(false)
 
   const settled = isSettled(block)
   const running = isRunning(block)
@@ -104,19 +115,54 @@ export function DeliverableToolView(props: ToolCallOwnerProps): React.JSX.Elemen
   const description = failed ? resultText(block) || '请检查参数后重试' : undefined
   const canOpen = settled && !failed && path !== undefined
   const activeSessionId = sessionId ?? getCurrentSession()
+  const diff = settled && !failed ? diffOf(block) : undefined
 
   return (
-    <FileCard
-      path={path ?? '交付物'}
-      name={name}
-      description={description}
-      compact
-      loading={!settled && !failed}
-      error={failed}
-      hint={canOpen ? '点击预览' : undefined}
-      onClick={canOpen ? () => openPreviewTab(path, activeSessionId) : undefined}
-      onOpenExternal={canOpen ? () => void openExternally(path) : undefined}
-      title={path ?? name}
-    />
+    <>
+      <FileCard
+        path={path ?? '交付物'}
+        name={name}
+        description={description}
+        compact
+        loading={!settled && !failed}
+        error={failed}
+        onClick={canOpen ? () => openPreviewTab(path, activeSessionId) : undefined}
+        onOpenExternal={canOpen ? () => void openExternally(path) : undefined}
+        title={path ?? name}
+      />
+      {diff === undefined ? null : (
+        <div className="wx-deliverable-diff">
+          <button
+            type="button"
+            className="wx-deliverable-diff__toggle"
+            aria-expanded={showDiff}
+            onClick={() => setShowDiff((value) => !value)}
+          >
+            {showDiff ? '收起改动' : '查看改动'}
+          </button>
+          {showDiff && (
+            <pre data-deliverable-diff="" style={diffStyle}>
+              {diff}
+            </pre>
+          )}
+        </div>
+      )}
+    </>
   )
+}
+
+const diffStyle: React.CSSProperties = {
+  margin: '6px 0 0',
+  padding: '8px 10px',
+  borderRadius: 8,
+  background: 'var(--wx-bg-layer-2, rgba(127,127,127,0.08))',
+  border: '1px solid var(--wx-border-l2, rgba(127,127,127,0.18))',
+  fontFamily: 'var(--ds-font-family-code, monospace)',
+  fontSize: 11.5,
+  lineHeight: '17px',
+  overflowX: 'auto',
+  maxHeight: 220,
+  overflowY: 'auto',
+  whiteSpace: 'pre',
+  color: 'var(--wx-label-secondary)',
 }

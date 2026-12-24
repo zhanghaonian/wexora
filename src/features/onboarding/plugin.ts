@@ -126,7 +126,25 @@ export function apply(ctx: ClientContext): void {
   }
 
   const scope = settingsScope.bind({ namespace: 'wexora-onboarding' })
-  const settings = (): OnboardingSettings => ({ ...DEFAULT_SETTINGS, ...(scope.getSnapshot().value ?? {}) })
+  // 官方 dsh-client-ui-agent-preset 使用 agent-presets.default；旧键保留兜底，
+  // 双写让官方 General 设置行与问境引导设置页看到同一个默认值。
+  const presetScope = settingsScope.bind({ namespace: 'agent-presets' })
+  const settings = (): OnboardingSettings => {
+    const legacy = { ...DEFAULT_SETTINGS, ...(scope.getSnapshot().value ?? {}) }
+    const presetValue = (presetScope.getSnapshot().value as { default?: string } | undefined)?.default
+    return {
+      ...legacy,
+      defaultAgentPreset:
+        typeof presetValue === 'string' && presetValue.length > 0
+          ? presetValue
+          : legacy.defaultAgentPreset,
+    }
+  }
+
+  const writeDefaultPreset = async (id: string): Promise<void> => {
+    await presetScope.set('default', id)
+    await scope.set('defaultAgentPreset', id)
+  }
 
   const call = async <T>(namespace: string, method: string, payload: unknown): Promise<T | undefined> => {
     const fn = connection.api?.[namespace]?.[method]
@@ -188,7 +206,7 @@ export function apply(ctx: ClientContext): void {
     if (current !== undefined) {
       await call('agentPresets', 'select', { sessionId: current, agentPreset: id })
     }
-    await scope.set('defaultAgentPreset', id)
+    await writeDefaultPreset(id)
   }
 
   const createWorkspace = async (path: string): Promise<OnboardingWorkspace> => {
@@ -211,7 +229,7 @@ export function apply(ctx: ClientContext): void {
     setLocale: async (id) => locale.setLocale(id),
     setTheme: async (id) => theme.setTheme(id),
     selectAgentPreset,
-    setDefaultAgentPreset: async (id) => scope.set('defaultAgentPreset', id),
+    setDefaultAgentPreset: writeDefaultPreset,
     setAddress: async (address) => scope.set('address', address),
     setSound: async (profile, enabled) => {
       await scope.set('sound', profile)

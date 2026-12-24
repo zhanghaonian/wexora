@@ -19,7 +19,10 @@ import { CredentialsService } from './services/credentials.js'
 import { LlmService } from './services/llm.js'
 import { WorkspaceService } from './services/workspace.js'
 import { SessionService, type LlmExecutor, type SessionEnhancements, type SessionTitleGenerator } from './services/sessions.js'
-import { AgentPresetService } from './services/agent-presets.js'
+import { AgentPresetService, resolveDefaultAgentPreset } from './services/agent-presets.js'
+import { PresetGovernanceService } from './services/presetGovernance.js'
+import { createPresetEvalRunner } from './services/presetEvalRunner.js'
+import type { AgentPresetConfig } from './services/agentPresetSchema.js'
 import { GoalService, setGoalSessionEventSink } from './services/goals.js'
 import { SkillService } from './services/skills.js'
 import { McpService } from './services/mcp.js'
@@ -56,15 +59,17 @@ import { findSubagentTemplate } from './services/subagentTemplates.js'
 import { intersectCapabilities, isNarrowed, type SubagentCapabilities } from './services/subagentCaps.js'
 import { JobService } from './services/jobs.js'
 import { WorkflowService } from './services/workflows.js'
-import { ToolRegistry, runWithToolRoot, runWithWriteScope } from './tools/registry.js'
+import { ToolRegistry, mcpToolPrefix, runWithToolRoot, runWithWriteScope } from './tools/registry.js'
 import {
   DEFAULT_SESSION_ACCESS_MODE,
   checkExecutionGate,
   currentToolSession,
+  currentToolSignal,
   getAgentDepth,
   getSessionAccessMode,
   grantApproval,
   isApproved,
+  matchesToolPattern,
   restoreSessionAccessModes,
   runWithAccessModeSession,
   setJsonMode,
@@ -83,13 +88,13 @@ import { startupProfiler } from './services/startupProfile.js'
 import { Updater } from './services/updater.js'
 import { ResourceRegistry } from './services/resourceRegistry.js'
 import { filterTools } from './services/memory.js'
-import { setPlanSessionEventSink } from './services/plans.js'
+import { setPlanSessionEventSink, type PlanItemStatus } from './services/plans.js'
 import { TODO_TOOL, setTodoSessionEventSink, runWithTodoSession, todoService } from './services/todos.js'
-import { QUESTION_TOOL, runWithQuestionSession, getCurrentQuestionSession, questionService } from './services/questions.js'
+import { QUESTION_TOOL, runWithQuestionSession, questionService } from './services/questions.js'
 import { HOST_VERSION, registerAllMethods } from './methods.js'
-import { PluginMarketService } from './services/pluginMarket.js'
-import { PluginWebServerService } from './services/pluginWebServer.js'
-import { registerPluginMarketMethods } from './methods/pluginMarket.js'
+import { SbomService } from './services/sbom.js'
+import { AdvisorySyncService } from './services/advisorySync.js'
+import { assertTenantId, tenantInfo } from './services/tenant.js'
 import { BotService } from './services/bots.js'
 import { BotItemService } from './services/botItems.js'
 import { BotAutomationService } from './services/botAutomations.js'
@@ -196,13 +201,19 @@ function str(value: unknown): string {
 
 async function main(): Promise<void> {
   startupProfiler.mark('server:start')
+  // P5-7：非法租户 id 直接失败，避免半启动后写到错误目录。
+  assertTenantId()
+  const tenant = tenantInfo()
+  if (tenant.isolated) console.log(`[wexora-server] 租户 ${tenant.tenantId}：${tenant.dataDir}`)
   const host = process.env.WEXORA_SERVER_HOST ?? '127.0.0.1'
   const port = envNumber('WEXORA_SERVER_PORT', 8000)
 
   // 清理上次异常退出 / rename 失败残留的 `.*.tmp`，避免下次写撞上仍被占用的旧文件。
   cleanupStaleTmp(dataDir())
+  startupProfiler.mark('tmp:cleaned')
 
   const settings = new SettingsService()
+  startupProfiler.mark('settings:created')
   const credentials = new CredentialsService()
   // 已导出的环境变量作为凭据来源，省去重复填写。
   credentials.seedFromEnvironment([
@@ -327,6 +338,24 @@ async function main(): Promise<void> {
     },
     applies: 'live',
   })
+  // Agent 预设默认值：官方 dsh-client-ui-agent-preset 读写的是
+  // `agent-presets.default`；旧键 `wexora-onboarding.defaultAgentPreset`
+  // 保留读取，启动时迁移一次，避免两边各写各的。
+  settings.register({
+    ns: 'agent-presets',
+    schema: compileSchema(objectNode({ default: { type: 'string', meta: {} } })),
+    base: { default: '' },
+    applies: 'live',
+  })
+  try {
+    const legacy = settings.value<{ defaultAgentPreset?: string }>('wexora-onboarding').defaultAgentPreset
+    const current = settings.value<{ default?: string }>('agent-presets').default
+    if (typeof legacy === 'string' && legacy.length > 0 && (typeof current !== 'string' || current.length === 0)) {
+      settings.update('agent-presets', { default: legacy })
+    }
+  } catch (error) {
+    console.warn('[wexora-server] Agent 预设默认值迁移失败：', error)
+  }
   // 工作流 LLM 选择（engine.ts 的 llm 节点用）；未配置时用第一个已登记供应商的默认模型。
   settings.register({
     ns: 'workflow',
@@ -358,14 +387,22 @@ async function main(): Promise<void> {
 
   const workspace = new WorkspaceService()
   const agentPresets = new AgentPresetService()
+  // P1-3：工作区根目录也参与预设发现（<workspace>/agent-presets）。
+  try {
+    agentPresets.setWorkspaceRoots(workspace.list().items.map((item) => item.path))
+  } catch {
+    /* 工作区不可用时只扫描数据目录 */
+  }
   const goals = new GoalService()
   const skills = new SkillService()
   skills.startWatcher()
+  startupProfiler.mark('skills:loaded')
   // registryRef 提前声明：MCP 工具面变化时要重新注册到 agent 工具表。
   let registryRef!: ToolRegistry
   const mcp = new McpService(() => {
     void registryRef?.registerMcpTools()
   }, credentials)
+  startupProfiler.mark('mcp:loaded')
   // P2-10：MCP sampling —— 服务器借用当前会话的模型补全。
   // 用会话选中的模型；没选模型时明确报错，不静默降级到默认模型。
   mcp.setSamplingHandler(async (params) => {
@@ -498,7 +535,7 @@ async function main(): Promise<void> {
       const outcome = await plansRef.waitForApproval(approval.approvalId)
       return outcome === 'allowed-once' && approve !== undefined ? approve : node.default_decision
     },
-    runSubagent: async ({ runId, prompt, role, tools }) => {
+    runSubagent: async ({ runId, prompt, role, tools, signal }) => {
       if (subagentsRef === undefined) return { skipped: true, reason: '子智能体服务未就绪' }
       let sessionId = ''
       try {
@@ -509,22 +546,26 @@ async function main(): Promise<void> {
       const result = await subagentsRef.runAndWait(sessionId, prompt, {
         ...(role === undefined ? {} : { role }),
         ...(tools === undefined ? {} : { toolAllowlist: tools }),
+        ...(signal === undefined ? {} : { signal }),
       })
       return { childSessionId: result.childSessionId, status: result.status, text: result.text }
     },
-    runSubworkflow: async ({ id, inputs }) => {
+    runSubworkflow: async ({ runId, id, inputs, signal }) => {
+      // P4-B：之前用 `getRun(id)`（id 是子工作流 id，不是 runId），永远查不到
+      // 父 run，子工作流拿不到父会话，节点里的写 / 执行工具会失败。
       let sessionId = ''
       try {
-        sessionId = workflows.getRun(id).sessionId
+        sessionId = workflows.getRun(runId).sessionId
       } catch {
-        /* 子工作流没有父 run 记录 */
+        /* run 记录尚未落库 */
       }
-      const run = await workflows.run(id, inputs, sessionId)
+      const run = await workflows.run(id, inputs, sessionId, signal)
       return { runId: run.runId, status: run.status, outputs: run.outputs }
     },
   })
   const registry = new ToolRegistry(skills, mcp, jobs, workflows)
   registryRef = registry
+  startupProfiler.mark('registry:created')
   // 定时调度（P5-08）：每 30s 检查到期任务。
   const scheduler = new SchedulerService({
     run: (workflowId, inputs) => workflows.run(workflowId, inputs, ''),
@@ -553,6 +594,7 @@ async function main(): Promise<void> {
     run: (workflowId, inputs) => workflows.run(workflowId, inputs, ''),
   })
   triggers.start()
+  startupProfiler.mark('triggers:started')
   void registry.registerMcpTools().catch(() => undefined)
   // 任务板与问答：todo_write / ask_user_question。
   // register 内部会 allowTool（两者都无需审批）。
@@ -560,6 +602,7 @@ async function main(): Promise<void> {
   registry.register(QUESTION_TOOL)
   // 自定义 HTTP 工具（P3-13）：启动时注册，创建 / 删除后下次启动生效。
   for (const definition of customToolDefinitions()) registry.register(definition)
+  startupProfiler.mark('custom-tools:registered')
 
   // 技能沉淀（P6-12）：把成功做法写成可复用技能。
   registry.register({
@@ -608,7 +651,7 @@ async function main(): Promise<void> {
   registry.register({
     name: 'plan_mode',
     description:
-      '进入或退出计划模式。进入时提交一份计划提案（title + summary + items），用户批准后才能执行写文件 / 编辑 / shell 等工具；退出前必须已有批准的计划。',
+      '进入或退出计划模式。进入时提交一份计划提案（title + summary + items），用户批准后才能执行写文件 / 编辑 / shell 等工具。执行过程中用 plan_update 逐步把条目标成 completed，全部完成后调用 plan_mode(active=false) 退出计划模式。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -671,9 +714,105 @@ async function main(): Promise<void> {
         items,
       )
       setPlanMode(sessionId, true)
+      // P3-39：计划在对话里直接批准 / 拒绝，不用切到智能体页。复用框架的
+      // 问答卡（question/requested），用户点选后工具返回，回合继续。
+      try {
+        const answer = await questionService.ask(
+          sessionId,
+          [
+            {
+              id: 'plan-approval',
+              question: `批准计划「${title}」？`,
+              ...(items.length === 0
+                ? {}
+                : { detail: items.map((item, index) => `${index + 1}. ${item.content}`).join('\n') }),
+              options: [
+                { label: '批准并执行' },
+                { label: '拒绝' },
+              ],
+            },
+          ],
+          { signal: currentToolSignal() },
+        )
+        const selected = answer.answers[0]?.selected[0]
+        if (selected === '批准并执行') {
+          plansRef.approve(sessionId, result.proposal.id, '对话内批准')
+          return { output: { ...result.proposal, status: 'approved' }, content: `计划已批准：${title}` }
+        }
+        plansRef.reject(sessionId, result.proposal.id, '对话内拒绝')
+        return { output: { ...result.proposal, status: 'rejected' }, content: `计划已拒绝：${title}` }
+      } catch {
+        // 用户取消 / 超时：保留 pending 提案，仍可去智能体页处理。
+        return { output: result.proposal, content: `计划已提交，等待批准：${title}` }
+      }
+    },
+  })
+
+  // 计划执行：模型逐步把已批准计划的条目标成完成。没有这个工具时，计划条目
+  // 永远停在 pending，回合结束会被误判成 stopped，任务反复「继续」。
+  registry.register({
+    name: 'plan_update',
+    description:
+      '更新已批准计划里的条目状态。每完成一项就调用一次，把对应 itemId 标为 completed；全部完成后调用 plan_mode(active=false) 退出计划模式。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array',
+          description: '要更新的条目',
+          items: {
+            type: 'object',
+            properties: {
+              itemId: { type: 'string', description: '条目 id（plan_mode 提交后返回的 items[].id）' },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'completed', 'blocked'] },
+              note: { type: 'string', description: '可选：进度备注' },
+            },
+            required: ['itemId', 'status'],
+          },
+        },
+      },
+      required: ['items'],
+    },
+    run: async (args) => {
+      const sessionId = currentToolSession()
+      if (sessionId === undefined) {
+        return { content: 'plan_update 需要所属会话', isError: true, error: { code: 'NO_SESSION', message: 'no session' } }
+      }
+      if (plansRef === undefined) {
+        return { content: '计划服务不可用', isError: true, error: { code: 'PLAN_UNAVAILABLE', message: 'plans unavailable' } }
+      }
+      const proposal = plansRef.projection(sessionId)?.proposal
+      if (proposal === undefined || proposal.status !== 'approved') {
+        return {
+          content: '没有已批准的计划可更新（先用 plan_mode 提交计划并等待批准）',
+          isError: true,
+          error: { code: 'PLAN_NOT_APPROVED', message: 'plan not approved' },
+        }
+      }
+      const raw = Array.isArray(args.items) ? args.items : []
+      const updated: string[] = []
+      const failed: string[] = []
+      for (const entry of raw) {
+        if (entry === null || typeof entry !== 'object') continue
+        const row = entry as { itemId?: unknown; status?: unknown; note?: unknown }
+        const itemId = typeof row.itemId === 'string' ? row.itemId : ''
+        const status = typeof row.status === 'string' ? row.status : ''
+        if (itemId.length === 0 || status.length === 0) continue
+        try {
+          plansRef.updateItem(sessionId, proposal.id, itemId, {
+            status: status as PlanItemStatus,
+            ...(typeof row.note === 'string' ? { note: row.note } : {}),
+          })
+          updated.push(itemId)
+        } catch {
+          failed.push(itemId)
+        }
+      }
       return {
-        output: result.proposal,
-        content: `计划已提交，等待批准：${title}`,
+        output: { updated, failed },
+        content:
+          `已更新 ${updated.length} 个计划条目` +
+          (failed.length > 0 ? `；${failed.length} 个失败（id 不存在或计划状态不允许）` : ''),
       }
     },
   })
@@ -699,6 +838,7 @@ async function main(): Promise<void> {
         },
         retry: { type: 'integer', minimum: 0, maximum: 3, description: '失败重试次数（默认 0）' },
         maxTokens: { type: 'integer', minimum: 1, description: '子智能体输出 token 配额' },
+        timeout: { type: 'integer', minimum: 5, maximum: 3600, description: '超时秒数，默认 600' },
         isolation: {
           type: 'string',
           enum: ['shared', 'worktree'],
@@ -775,7 +915,6 @@ async function main(): Promise<void> {
                 description: file.description,
                 prompt: file.prompt,
                 ...(file.tools === undefined ? {} : { tools: file.tools }),
-                ...(file.maxTurns === undefined ? {} : { maxTurns: file.maxTurns }),
                 writeScope: undefined,
                 sandbox: undefined,
                 builtin: false,
@@ -792,15 +931,9 @@ async function main(): Promise<void> {
         ...(sessions.toolAllowlistOf(parentSessionId) === undefined
           ? {}
           : { tools: sessions.toolAllowlistOf(parentSessionId) }),
-        maxTurns: 8,
       }
       const declaredCaps: SubagentCapabilities = {
         ...(declaredTools === undefined ? {} : { tools: declaredTools }),
-        ...(typeof args.maxTurns === 'number'
-          ? { maxTurns: args.maxTurns }
-          : template?.maxTurns === undefined
-            ? {}
-            : { maxTurns: template.maxTurns }),
         ...(template?.writeScope === undefined ? {} : { writeScope: template.writeScope }),
         ...(template?.sandbox === undefined ? {} : { sandbox: template.sandbox }),
       }
@@ -825,10 +958,10 @@ async function main(): Promise<void> {
               ? {}
               : { role: template.name }),
           ...(caps.tools === undefined ? {} : { toolAllowlist: caps.tools }),
-          ...(caps.maxTurns === undefined ? {} : { maxTurns: caps.maxTurns }),
           ...(caps.writeScope === undefined ? {} : { writeScope: caps.writeScope }),
           ...(typeof args.retry === 'number' ? { retry: args.retry } : {}),
           ...(typeof args.maxTokens === 'number' ? { maxTokens: args.maxTokens } : {}),
+          ...(typeof args.timeout === 'number' ? { timeoutMs: args.timeout * 1000 } : {}),
           ...(args.isolation === 'worktree' ? { isolation: 'worktree' as const } : {}),
         })
         const failed = result.status === 'error' || result.status === 'aborted'
@@ -836,7 +969,7 @@ async function main(): Promise<void> {
           output: result,
           content:
             result.text.length > 0
-              ? result.text
+              ? `${result.text}${result.tokens === undefined ? '' : `\n\n（子任务用量：${result.tokens} tokens${result.cost === undefined ? '' : ` / $${result.cost.toFixed(4)}`}）`}`
               : `子任务结束（${result.status}），没有返回正文`,
           ...(failed
             ? { isError: true, error: { code: 'SUBAGENT_FAILED', message: result.status } }
@@ -870,11 +1003,19 @@ async function main(): Promise<void> {
               prompt: { type: 'string' },
               role: { type: 'string' },
               context: { type: 'string' },
+              isolation: {
+                type: 'string',
+                enum: ['shared', 'worktree'],
+                description: 'shared = 共享工作区；worktree = git worktree 隔离（避免并发改同一文件）',
+              },
+              template: { type: 'string', description: '可选：子智能体模板名（researcher / implementer / reviewer / planner 或自定义）' },
+              tools: { type: 'array', description: '可选：子智能体工具面裁剪，只允许这些工具名', items: { type: 'string' } },
             },
             required: ['description', 'prompt'],
           },
         },
         maxConcurrency: { type: 'integer', minimum: 1, maximum: 4, description: '并发上限，默认 4' },
+        timeout: { type: 'integer', minimum: 5, maximum: 3600, description: '每个子任务超时秒数，默认 600' },
       },
       required: ['tasks'],
     },
@@ -884,24 +1025,42 @@ async function main(): Promise<void> {
         return { content: 'task_parallel 需要所属会话', isError: true, error: { code: 'NO_SESSION', message: 'no session' } }
       }
       const depth = getAgentDepth(parentSessionId)
-      if (depth >= 2) {
-        return { content: '子智能体嵌套过深（最多 2 层）', isError: true, error: { code: 'TASK_DEPTH_LIMIT', message: 'depth limit' } }
+      const maxDepth = subagentMaxDepth()
+      if (depth >= maxDepth) {
+        return { content: `子智能体嵌套过深（最多 ${maxDepth} 层）`, isError: true, error: { code: 'TASK_DEPTH_LIMIT', message: `depth limit ${maxDepth}` } }
       }
       const rawTasks = Array.isArray(args.tasks) ? args.tasks : []
       const tasks = rawTasks
-        .filter((item): item is { description: string; prompt: string; role?: string; context?: string } => {
-          return (
-            item !== null &&
-            typeof item === 'object' &&
-            typeof (item as { prompt?: unknown }).prompt === 'string' &&
-            (item as { prompt: string }).prompt.trim().length > 0
-          )
-        })
+        .filter(
+          (
+            item,
+          ): item is {
+            description: string
+            prompt: string
+            role?: string
+            context?: string
+            isolation?: string
+            template?: string
+            tools?: string[]
+          } => {
+            return (
+              item !== null &&
+              typeof item === 'object' &&
+              typeof (item as { prompt?: unknown }).prompt === 'string' &&
+              (item as { prompt: string }).prompt.trim().length > 0
+            )
+          },
+        )
         .slice(0, 8)
       if (tasks.length === 0) {
         return { content: 'task_parallel 需要至少一个任务', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'tasks required' } }
       }
-      const limit = Math.max(1, Math.min(4, typeof args.maxConcurrency === 'number' ? args.maxConcurrency : 4))
+      // P4-16：预设可以收紧并发上限（subagents.maxConcurrent）。
+      const presetMax = presetConfigOf(parentSessionId)?.subagents?.maxConcurrent
+      const limit = Math.max(
+        1,
+        Math.min(4, typeof args.maxConcurrency === 'number' ? args.maxConcurrency : 4, presetMax ?? 4),
+      )
       const selection = sessions.currentSelection(parentSessionId)
       const results: Array<{ description: string; childSessionId: string; text: string; status: string; error?: string }> = []
       let cursor = 0
@@ -910,19 +1069,50 @@ async function main(): Promise<void> {
           const index = cursor
           cursor += 1
           if (index >= tasks.length) return
-          const task = tasks[index] as { description: string; prompt: string; role?: string; context?: string }
+          const task = tasks[index] as {
+            description: string
+            prompt: string
+            role?: string
+            context?: string
+            isolation?: string
+            template?: string
+            tools?: string[]
+          }
           try {
+            // P4-7：每个并行子任务也能套模板 + 能力交集（父 ∩ 声明）。
+            const template = task.template === undefined ? undefined : findSubagentTemplate(task.template)
+            const declaredTools =
+              Array.isArray(task.tools) && task.tools.length > 0 ? task.tools : template?.tools
+            const parentCaps: SubagentCapabilities = {
+              ...(sessions.toolAllowlistOf(parentSessionId) === undefined
+                ? {}
+                : { tools: sessions.toolAllowlistOf(parentSessionId) }),
+            }
+            const declaredCaps: SubagentCapabilities = {
+              ...(declaredTools === undefined ? {} : { tools: declaredTools }),
+              ...(template?.writeScope === undefined ? {} : { writeScope: template.writeScope }),
+              ...(template?.sandbox === undefined ? {} : { sandbox: template.sandbox }),
+            }
+            const caps = intersectCapabilities(parentCaps, declaredCaps)
             const result = await subagents.runAndWait(parentSessionId, task.prompt, {
               selection,
               depth: depth + 1,
-              ...(task.role === undefined ? {} : { role: task.role }),
-              ...(task.context === undefined ? {} : { context: task.context }),
+              // P1-19：继承父会话的工具面，避免只读会话派出全权限子代理。
+              ...(caps.tools === undefined ? {} : { toolAllowlist: caps.tools }),
+              ...(caps.writeScope === undefined ? {} : { writeScope: caps.writeScope }),
+              ...(task.role === undefined && template === undefined ? {} : { role: task.role ?? template?.name }),
+              ...(task.context === undefined && template === undefined ? {} : { context: task.context ?? template?.prompt }),
+              // P4-A：每个子任务可单独选 worktree 隔离，避免并发改同一文件。
+              ...(task.isolation === 'worktree' ? { isolation: 'worktree' as const } : {}),
+              ...(typeof args.timeout === 'number' ? { timeoutMs: args.timeout * 1000 } : {}),
             })
             results[index] = {
               description: task.description,
               childSessionId: result.childSessionId,
               text: result.text,
               status: result.status,
+              ...(result.tokens === undefined ? {} : { tokens: result.tokens }),
+              ...(result.cost === undefined ? {} : { cost: result.cost }),
             }
           } catch (error) {
             results[index] = {
@@ -964,11 +1154,31 @@ async function main(): Promise<void> {
             properties: {
               name: { type: 'string', description: '角色名' },
               prompt: { type: 'string', description: '角色职责 / 人设' },
+              tools: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'P5-1：该角色可用的工具子集（与父会话能力取交）；不填则继承父会话',
+              },
             },
             required: ['name', 'prompt'],
           },
         },
         maxRounds: { type: 'integer', minimum: 1, maximum: 10, description: '最大轮次，默认 3' },
+        retryPerRole: { type: 'integer', minimum: 0, maximum: 3, description: '单个角色失败时的重试次数（默认 0）' },
+        budget: {
+          type: 'object',
+          description: 'P5-1：编排预算；超限时停止并返回 usage.exceeded',
+          properties: {
+            maxTokens: { type: 'integer', minimum: 1, description: '总输出 token 上限' },
+            maxCostUsd: { type: 'number', minimum: 0, description: '总成本上限（USD）' },
+          },
+        },
+        timeout: { type: 'integer', minimum: 5, maximum: 3600, description: '每轮子任务超时秒数，默认 600' },
+        isolation: {
+          type: 'string',
+          enum: ['shared', 'worktree'],
+          description: 'shared = 共享工作区；worktree = 每个角色在独立 worktree 里跑（避免互相覆盖）',
+        },
       },
       required: ['task', 'roles'],
     },
@@ -978,13 +1188,14 @@ async function main(): Promise<void> {
         return { content: 'orchestrate 需要所属会话', isError: true, error: { code: 'NO_SESSION', message: 'no session' } }
       }
       const depth = getAgentDepth(parentSessionId)
-      if (depth >= 2) {
-        return { content: '子智能体嵌套过深（最多 2 层）', isError: true, error: { code: 'TASK_DEPTH_LIMIT', message: 'depth limit' } }
+      const maxDepth = subagentMaxDepth()
+      if (depth >= maxDepth) {
+        return { content: `子智能体嵌套过深（最多 ${maxDepth} 层）`, isError: true, error: { code: 'TASK_DEPTH_LIMIT', message: `depth limit ${maxDepth}` } }
       }
       const task = typeof args.task === 'string' ? args.task.trim() : ''
       const roles = Array.isArray(args.roles)
         ? args.roles
-            .filter((item): item is { name: string; prompt: string } => {
+            .filter((item): item is { name: string; prompt: string; tools?: string[] } => {
               return (
                 item !== null &&
                 typeof item === 'object' &&
@@ -992,6 +1203,12 @@ async function main(): Promise<void> {
                 typeof (item as { prompt?: unknown }).prompt === 'string'
               )
             })
+            .map((item) => ({
+              ...item,
+              ...(Array.isArray(item.tools)
+                ? { tools: item.tools.filter((tool): tool is string => typeof tool === 'string').slice(0, 64) }
+                : {}),
+            }))
             .slice(0, 6)
         : []
       if (task.length === 0 || roles.length === 0) {
@@ -999,18 +1216,44 @@ async function main(): Promise<void> {
       }
       const selection = sessions.currentSelection(parentSessionId)
       try {
+        const budget =
+          args.budget !== null && typeof args.budget === 'object'
+            ? {
+                ...(typeof (args.budget as { maxTokens?: unknown }).maxTokens === 'number'
+                  ? { maxTokens: Math.max(1, Math.floor((args.budget as { maxTokens: number }).maxTokens)) }
+                  : {}),
+                ...(typeof (args.budget as { maxCostUsd?: unknown }).maxCostUsd === 'number'
+                  ? { maxCostUsd: Math.max(0, (args.budget as { maxCostUsd: number }).maxCostUsd) }
+                  : {}),
+              }
+            : undefined
         const result = await runOrchestration({
           task,
           roles,
           ...(typeof args.maxRounds === 'number' ? { maxRounds: args.maxRounds } : {}),
-          runner: async ({ role, transcript }) => {
+          ...(typeof args.retryPerRole === 'number' ? { retryPerRole: args.retryPerRole } : {}),
+          ...(budget === undefined || Object.keys(budget).length === 0 ? {} : { budget }),
+          runner: async ({ role, transcript, budget: roleBudget }) => {
+            // P5-1：角色工具面 = 父会话能力 ∩ 角色声明（未声明则继承父会话）。
+            const parentTools = sessions.toolAllowlistOf(parentSessionId)
+            const roleTools =
+              role.tools === undefined
+                ? parentTools
+                : parentTools === undefined
+                  ? role.tools
+                  : role.tools.filter((tool) => parentTools.includes(tool))
             const response = await subagents.runAndWait(parentSessionId, `${role.prompt}\n\n请基于上面的讨论继续。`, {
               selection,
               depth: depth + 1,
               role: role.name,
               context: transcript,
+              ...(args.isolation === 'worktree' ? { isolation: 'worktree' as const } : {}),
+              ...(roleTools === undefined ? {} : { toolAllowlist: roleTools }),
+              ...(roleBudget?.maxTokens === undefined ? {} : { maxTokens: roleBudget.maxTokens }),
+              ...(roleBudget?.maxCostUsd === undefined ? {} : { maxCostUsd: roleBudget.maxCostUsd }),
+              ...(typeof args.timeout === 'number' ? { timeoutMs: args.timeout * 1000 } : {}),
             })
-            return response.text
+            return { text: response.text, tokens: response.tokens ?? 0, cost: response.cost ?? 0 }
           },
         })
         return {
@@ -1023,6 +1266,138 @@ async function main(): Promise<void> {
           content: error instanceof Error ? error.message : String(error),
           isError: true,
           error: { code: 'ORCHESTRATION_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  // P4-5：子智能体控制面（list / send / interrupt / report）。
+  registry.register({
+    name: 'list_agents',
+    description:
+      '列出当前会话派出的子智能体（默认含全部后代），返回 id / 角色 / 状态 / 是否运行中。用于在派发新任务前了解已有子代理。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        recursive: { type: 'boolean', description: '是否包含后代，默认 true' },
+      },
+    },
+    run: async (args) => {
+      const parentSessionId = currentToolSession()
+      if (parentSessionId === undefined) {
+        return { content: 'list_agents 需要所属会话', isError: true, error: { code: 'NO_SESSION', message: 'no session' } }
+      }
+      const { entries } = subagents.listDescendants(parentSessionId)
+      const visible = args.recursive === false ? entries.filter((item) => item.depth === 1) : entries
+      return {
+        output: { entries: visible },
+        content:
+          visible.length === 0
+            ? '（当前会话没有子智能体）'
+            : visible
+                .map(
+                  (item) =>
+                    `[${item.childSessionId}] ${item.label}（${item.status}${item.hasChildren ? '，有子代理' : ''}，深度 ${item.depth}）`,
+                )
+                .join('\n'),
+      }
+    },
+  })
+
+  registry.register({
+    name: 'send_message',
+    description:
+      '向已有子智能体（或其后代）追加一轮消息，用于追问 / 补充约束 / 让它继续。子智能体必须由当前会话派生。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        childSessionId: { type: 'string', description: '子智能体会话 id（来自 list_agents）' },
+        message: { type: 'string', description: '要追加的消息' },
+      },
+      required: ['childSessionId', 'message'],
+    },
+    run: async (args) => {
+      const parentSessionId = currentToolSession()
+      if (parentSessionId === undefined) {
+        return { content: 'send_message 需要所属会话', isError: true, error: { code: 'NO_SESSION', message: 'no session' } }
+      }
+      const childSessionId = typeof args.childSessionId === 'string' ? args.childSessionId.trim() : ''
+      const message = typeof args.message === 'string' ? args.message.trim() : ''
+      if (childSessionId.length === 0 || message.length === 0) {
+        return { content: 'send_message 需要 childSessionId 和 message', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'childSessionId/message required' } }
+      }
+      try {
+        const result = subagents.send(parentSessionId, childSessionId, [{ type: 'text', text: message }])
+        return { output: result, content: `已向 ${childSessionId} 发送消息（${result.messageId}）` }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'SUBAGENT_SEND_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  registry.register({
+    name: 'interrupt_agent',
+    description: '中断一个正在运行的子智能体（或其后代）。中断后该子会话停止当前回合。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        childSessionId: { type: 'string', description: '子智能体会话 id（来自 list_agents）' },
+      },
+      required: ['childSessionId'],
+    },
+    run: async (args) => {
+      const parentSessionId = currentToolSession()
+      if (parentSessionId === undefined) {
+        return { content: 'interrupt_agent 需要所属会话', isError: true, error: { code: 'NO_SESSION', message: 'no session' } }
+      }
+      const childSessionId = typeof args.childSessionId === 'string' ? args.childSessionId.trim() : ''
+      if (childSessionId.length === 0) {
+        return { content: 'interrupt_agent 需要 childSessionId', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'childSessionId required' } }
+      }
+      try {
+        const result = subagents.interrupt(parentSessionId, childSessionId)
+        return { output: result, content: `已中断子智能体 ${childSessionId}` }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'SUBAGENT_INTERRUPT_FAILED', message: error instanceof Error ? error.message : String(error) },
+        }
+      }
+    },
+  })
+
+  registry.register({
+    name: 'report',
+    description: '子智能体向父会话报告一段结果。只有在子智能体会话里才有意义；普通会话调用会报错。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '要报告的内容' },
+      },
+      required: ['text'],
+    },
+    run: async (args) => {
+      const sessionId = currentToolSession()
+      if (sessionId === undefined) {
+        return { content: 'report 需要所属会话', isError: true, error: { code: 'NO_SESSION', message: 'no session' } }
+      }
+      const text = typeof args.text === 'string' ? args.text.trim() : ''
+      if (text.length === 0) {
+        return { content: 'report 需要 text', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'text required' } }
+      }
+      try {
+        const result = subagents.report(sessionId, text)
+        return { output: result, content: `已报告给父会话 ${result.parentSessionId}` }
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          error: { code: 'SUBAGENT_REPORT_FAILED', message: error instanceof Error ? error.message : String(error) },
         }
       }
     },
@@ -1658,13 +2033,23 @@ async function main(): Promise<void> {
         return { content: 'path 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'path required' } }
       }
       const result = await captureScreen(target)
-      return {
-        output: result,
-        content: result.ok ? `已截图：${target}` : `截图失败：${result.error ?? ''}`,
-        ...(result.ok ? {} : { isError: true, error: { code: 'SCREENSHOT_FAILED', message: result.error ?? '' } }),
+      if (!result.ok) {
+        return { content: `截图失败：${result.error ?? ''}`, isError: true, error: { code: 'SCREENSHOT_FAILED', message: result.error ?? '' } }
+      }
+      // P2-34：之前只返回路径，模型看不到截图。读成图像块回灌（与 view_image 同一路径）。
+      try {
+        const data = fs.readFileSync(target).toString('base64')
+        return {
+          output: result,
+          content: `已截图：${target}`,
+          image: { data, mimeType: 'image/png' },
+        }
+      } catch {
+        return { output: result, content: `已截图：${target}` }
       }
     },
   })
+  startupProfiler.mark('tools:half')
 
   registry.register({
     name: 'browser_open',
@@ -2018,33 +2403,26 @@ async function main(): Promise<void> {
       }
     },
   })
+  startupProfiler.mark('tools:ssh-tunnel')
 
-  // ---------------------------------------------------------- 插件市场（真实安装）
-  // 下载 / 解压到 <dataDir>/plugins/<id>/，host 端用 cordis Context 加载，
-  // client 端由 pluginMarket.bundle 下发给浏览器。方法注册自包含在本模块。
-  // 插件是可选能力：初始化失败只记录日志，不阻断后端启动。
-  let pluginMarket: PluginMarketService | undefined
-  // 框架 `webServer` 兼容面：先建实例，listen 后回填真实端口；插件注册的路由
-  // 由 createServer 在内置端点未命中时消费（见 services/pluginWebServer.ts）。
-  const pluginWebServer = new PluginWebServerService()
-  pluginWebServer.host = host
-  try {
-    pluginMarket = await PluginMarketService.open({
-      tools: { register: (tool) => registry.register(tool as any) },
-      events: { publish: (method, payload) => eventBus.publishHost(method, payload) },
-      webServer: pluginWebServer,
-    })
-    registerPluginMarketMethods(pluginMarket)
-  } catch (error) {
-    console.error('[wexora-server] 插件市场未启用：', error)
-  }
+  // ---------------------------------------------------------- 供应链 advisory
+  // P2-4：SBOM / 漏洞扫描 / 供应链告警。插件市场已移除，这里只保留
+  // advisory 库同步能力（`advisory.sync` / `advisory.status`）。
+  const sbomService = new SbomService()
+  // P5-9：advisory 企业镜像自动同步（配置 WEXORA_ADVISORY_MIRROR 才启动）。
+  const advisorySync = new AdvisorySyncService({
+    onSynced: (rows) => sbomService.setAdvisories(rows),
+  })
+  advisorySync.start()
 
   // ---------------------------------------------------------- 新域服务（可选模块）
   // 先装载类：memory 必须早于 SessionService 构造（它的提示注入回调要进
   // enhancements）；plans / tasks 无依赖，随后构造即可。
   const serviceCtors = await loadOptionalServiceCtors()
+  startupProfiler.mark('service-ctors:loaded')
 
   let sessionsRef: SessionService | undefined
+  let presetGovernanceRef: PresetGovernanceService | undefined
   let botsRef: BotService | undefined
   let connectorsRef: BotConnectorService | undefined
 
@@ -2068,14 +2446,80 @@ async function main(): Promise<void> {
       run: async (args) => {
         const text = typeof args.text === 'string' ? args.text.trim() : ''
         if (text.length === 0) return { content: '记忆内容不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'text required' } }
-        const sessionId = getCurrentQuestionSession()
+        // P1-14：用工具所属会话（之前用问答 ALS，工具调用时拿不到会话），
+        // 并按会话所在工作区落 scope，不再一律写 global。
+        const sessionId = currentToolSession()
+        const workspaceId = sessionId === undefined ? undefined : sessionsRef?.workspaceOf(sessionId)
+        const scope = workspaceId === undefined || workspaceId.length === 0 ? 'global' : 'workspace'
         const fact = memory.remember({
           text,
-          scope: 'global',
+          scope,
+          ...(scope === 'workspace' ? { scopeId: workspaceId } : {}),
           tags: Array.isArray(args.tags) ? args.tags.filter((t): t is string => typeof t === 'string') : [],
           source: sessionId === undefined ? 'agent' : `agent:${sessionId}`,
         })
         return { output: { id: fact.id }, content: `已记住：${text.slice(0, 120)}` }
+      },
+    })
+
+    registry.register({
+      name: 'memory_forget',
+      description: '删除一条长期记忆（按 id）。写错或过时的记忆用它清理。',
+      inputSchema: {
+        type: 'object',
+        properties: { id: { type: 'string', description: '记忆 id' } },
+        required: ['id'],
+      },
+      run: async (args) => {
+        const id = typeof args.id === 'string' ? args.id.trim() : ''
+        if (id.length === 0) return { content: 'id 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'id required' } }
+        try {
+          memory.forget(id)
+          return { content: `已忘记记忆 ${id}` }
+        } catch (error) {
+          return { content: error instanceof Error ? error.message : String(error), isError: true, error: { code: 'MEMORY_NOT_FOUND', message: String(error) } }
+        }
+      },
+    })
+
+    registry.register({
+      name: 'memory_search',
+      description: '检索长期记忆（按关键词 / 语义相关性）。用于确认「之前是否记过某件事」。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '查询文本' },
+          limit: { type: 'integer', minimum: 1, maximum: 50, description: '最多返回几条，默认 10' },
+        },
+        required: ['query'],
+      },
+      run: async (args) => {
+        const query = typeof args.query === 'string' ? args.query.trim() : ''
+        if (query.length === 0) return { content: 'query 不能为空', isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'query required' } }
+        const sessionId = currentToolSession()
+        const workspaceId = sessionId === undefined ? undefined : sessionsRef?.workspaceOf(sessionId)
+        const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.max(1, Math.min(50, Math.floor(args.limit))) : 10
+        const result = memory.retrieve({
+          text: query,
+          limit,
+          ...(workspaceId === undefined ? {} : { workspaceId }),
+          ...(sessionId === undefined ? {} : { sessionId }),
+        })
+        return {
+          output: {
+            facts: result.facts.map((fact: { id: string; text: string; scope: string; tags: string[] }) => ({
+              id: fact.id,
+              text: fact.text,
+              scope: fact.scope,
+              tags: fact.tags,
+            })),
+            score: result.score,
+          },
+          content:
+            result.facts.length === 0
+              ? '（没有匹配的记忆）'
+              : result.facts.map((fact: { id: string; text: string }) => `- ${fact.text} [${fact.id}]`).join('\n'),
+        }
       },
     })
   }
@@ -2234,13 +2678,15 @@ async function main(): Promise<void> {
   registry.register({
     name: 'git_restore',
     description:
-      '把工作区文件恢复到某个提交（默认 HEAD）。只恢复已跟踪的文件，不会删除未跟踪文件。' +
+      '把工作区文件恢复到某个提交（默认 HEAD）。默认只恢复已跟踪文件；' +
+      'clean_untracked=true 时同时删除这些路径下的未跟踪文件（git clean -fd）。' +
       '这是写操作，需要人工审批。',
     inputSchema: {
       type: 'object',
       properties: {
         paths: { type: 'array', items: { type: 'string' }, description: '要恢复的文件（相对工作区根）' },
         ref: { type: 'string', description: '目标提交，默认 HEAD' },
+        clean_untracked: { type: 'boolean', description: '同时删除未跟踪文件，默认 false' },
       },
       required: ['paths'],
       additionalProperties: false,
@@ -2258,9 +2704,16 @@ async function main(): Promise<void> {
       }
       if (paths.length === 0) return gitFailure('INVALID_TOOL_ARGS', 'paths 不能为空')
       const ref = typeof args.ref === 'string' && args.ref.trim().length > 0 ? args.ref.trim() : 'HEAD'
-      const result = await gitRun(() => gitService.restore(cwd, paths, ref))
+      const result = await gitRun(() =>
+        gitService.restore(cwd, paths, ref, { cleanUntracked: args.clean_untracked === true }),
+      )
       if ('isError' in result) return result
-      return { output: result, content: `已恢复 ${result.restored.length} 个文件到 ${ref}` }
+      return {
+        output: result,
+        content:
+          `已恢复 ${result.restored.length} 个文件到 ${ref}` +
+          (result.cleaned.length === 0 ? '' : `；清理 ${result.cleaned.length} 个未跟踪文件`),
+      }
     },
   })
 
@@ -2300,6 +2753,7 @@ async function main(): Promise<void> {
       return { output: result, content: `已合并到主工作区${result.commit === undefined ? '' : `（${result.commit.slice(0, 8)}）`}` }
     },
   })
+  startupProfiler.mark('tools:three-quarter')
 
   // ---------------------------------------------------------- 交互式 PTY（P2-3）
   // `run_command` 是「发起 → 等结束」，处理不了登录提示 / 确认问答 / REPL。
@@ -2529,7 +2983,7 @@ async function main(): Promise<void> {
     run: async () => {
       try {
         const root = registry.workspaceRoot()
-        const result = codeIndex.indexWorkspace(root)
+        const result = await codeIndex.indexWorkspace(root)
         return {
           output: result,
           content: `已索引 ${result.files} 个文件 / ${result.chunks} 个代码块（${result.durationMs}ms）${result.truncated ? '（达到块数上限，已截断）' : ''}`,
@@ -2711,16 +3165,49 @@ async function main(): Promise<void> {
 
   // 工具权限闸门（services/toolPermissions.ts）：白名单 / 拒绝 / 审批三级。
   // 拦下时抛错，SessionService 会把它落成 isError 的 tool/result 事件。
+  // P1-8?????????????? / MCP server ??? / ??????
+  const presetConfigOf = (sessionId?: string): AgentPresetConfig | undefined => {
+    if (sessionId === undefined) return undefined
+    try {
+      const id = sessionsRef?.agentPresetOf(sessionId)
+      const resolved = id ?? resolveDefaultAgentPreset(settings, agentPresets.list().presets)
+      return agentPresets.configOf(resolved)
+    } catch {
+      return undefined
+    }
+  }
+
   const enhancements: SessionEnhancements = {
-    skillsPrompt: (text, workspacePath) => skills.buildPrompt(text, workspacePath),
+    skillsPrompt: (text, workspacePath, sessionId) =>
+      skills.buildPrompt(text, workspacePath, presetConfigOf(sessionId)?.skills),
     agentPreset: (sessionId) => {
       const id = sessionsRef?.agentPresetOf(sessionId)
-      if (id === undefined) return undefined
+      // P1-11：新会话没有绑定预设时回落到默认预设。之前直接返回 undefined，
+      // 新会话只有技能 / 记忆 / 环境，没有输出规则和工具使用规范。
+      // 与 agentPreset.list / session.create 共用同一解析器：新键 → 旧键 → 静态 isDefault。
+      const resolved = id ?? resolveDefaultAgentPreset(settings, agentPresets.list().presets)
+      if (resolved === undefined) return undefined
       try {
-        return agentPresets.read(id).content
+        return agentPresets.promptOf(resolved)
       } catch {
         return undefined
       }
+    },
+    // P1-1：预设的工具面 / 预算 / 权限由会话每轮读取，作为硬边界执行。
+    agentPresetConfig: (sessionId) => presetConfigOf(sessionId),
+    // P2-36：回合开始前自动打 git 快照（每个会话一个固定 ref，update-ref 覆盖）。
+    turnCheckpoint: (sessionId) => {
+      void (async () => {
+        try {
+          const cwd = sessionsRef?.cwdOf(sessionId)
+          if (cwd === undefined || cwd.length === 0) return
+          if (!(await gitService.isGitRepo(cwd))) return
+          if (!(await gitService.hasCommits(cwd))) return
+          await gitService.checkpoint(cwd, `turn-${sessionId}`)
+        } catch {
+          /* 非 git 仓库 / git 不可用 */
+        }
+      })()
     },
     tools: {
       // 需审批的工具不直接失败：发 `approval/requested` 帧、挂起本轮等人在
@@ -2728,7 +3215,9 @@ async function main(): Promise<void> {
       run: async (sessionId, name, args) => {
         // 会话级工具（todo_write / ask_user_question）通过 AsyncLocalStorage
         // 拿到所属会话；问答还要一个可中止信号（点「停止」时让挂起的提问落地）。
-        const gate = checkExecutionGate(name, sessionId, args)
+        const gate = checkExecutionGate(name, sessionId, args, {
+          requireApproval: presetConfigOf(sessionId)?.tools?.requireApproval,
+        })
         if (!gate.ok) {
           if (gate.code === 'TOOL_APPROVAL_REQUIRED' && plans !== undefined) {
             const reason = typeof gate.details?.reason === 'string' ? gate.details.reason : undefined
@@ -2807,10 +3296,27 @@ async function main(): Promise<void> {
     // bot 专属工具（bot_memory / bot_soul）只在 bot 会话出现。
     toolList: (text: string, workspacePath?: string, sessionId?: string) => {
       const isBotSession = sessionId !== undefined && sessionsRef?.botIdOf(sessionId) !== undefined
-      const tools = registry
+      let tools = registry
         .list()
         .filter((tool) => (BOT_TOOL_NAMES.has(tool.name) ? isBotSession : true))
-      return filterTools(tools, skills.allowedToolsFor(text, workspacePath))
+      const preset = presetConfigOf(sessionId)
+      // P1-8??? mcp.servers ??????????? / ??? = ????
+      const servers = preset?.mcp?.servers
+      if (servers !== undefined && servers.length > 0) {
+        const wanted = new Set(servers.map((value) => value.trim().toLowerCase()))
+        const prefixes = mcp
+          .list()
+          .filter(
+            (record) =>
+              wanted.has(record.id.toLowerCase()) || wanted.has(record.name.toLowerCase()),
+          )
+          .map((record) => mcpToolPrefix(record.name))
+        tools = tools.filter(
+          (tool) =>
+            !tool.name.startsWith('mcp__') || prefixes.some((prefix) => tool.name.startsWith(prefix)),
+        )
+      }
+      return filterTools(tools, skills.allowedToolsFor(text, workspacePath, preset?.skills))
     },
     // 新一轮开始：清掉上一轮的 todos 投影（框架的生命周期）。
     onTurnStart: (sessionId) => todoService.clearOnTurnStart(sessionId),
@@ -2897,6 +3403,26 @@ async function main(): Promise<void> {
     },
     // P1-6：回合结束但计划未完成 → stopped 终态；继续执行只跑未完成步骤。
     planStopped: (sessionId) => plans?.markStopped(sessionId),
+    // 回合正常结束（模型给出最终答复）时把计划剩余条目补完，避免残留 pending
+    // 条目让会话反复进入 stopped 终态。
+    completePlan: (sessionId) => {
+      plans?.completeRemaining(sessionId)
+    },
+    // 任务清单（todo_write）还有未完成项 → 回合结束前自动续跑，不等用户手动「继续」。
+    todoOpen: (sessionId) => {
+      const list = todoService.projection(sessionId)
+      if (list === null || list.length === 0) return undefined
+      const pending = list.filter((item) => item.status === 'pending')
+      const inProgress = list.filter((item) => item.status === 'in_progress')
+      if (pending.length + inProgress.length === 0) return undefined
+      const focus = inProgress[0] ?? pending[0]
+      return {
+        pending: pending.length,
+        inProgress: inProgress.length,
+        ...(focus === undefined ? {} : { focus: focus.content }),
+        items: [...pending, ...inProgress].map((item) => item.content),
+      }
+    },
     planNextStep: (sessionId) => {
       const stopped = plans?.markStopped(sessionId)
       if (stopped === undefined || stopped.openSteps === 0) return undefined
@@ -2933,12 +3459,24 @@ async function main(): Promise<void> {
   // bot 身份 / 记忆 / 规则注入（P0）：sessions.ts 在 memoryPrompt 之后调用；
   // 不是 bot 会话时 BotService 返回空串。回合收尾负责 first-run 与记忆写保护。
   enhancements.botPrompt = (sessionId) => botsRef?.promptForSession(sessionId) ?? ''
-  enhancements.onTurnEnd = (sessionId) => botsRef?.onTurnEnd(sessionId)
+  // P2-1：回合结束时同时做 bot 收尾与预设遥测采样；任一失败不影响另一条。
+  enhancements.onTurnEnd = (sessionId) => {
+    try {
+      botsRef?.onTurnEnd(sessionId)
+    } finally {
+      try {
+        presetGovernanceRef?.observeSession(sessionId)
+      } catch {
+        /* 遥测失败不能影响正常回合 */
+      }
+    }
+  }
 
   // 计划 / 审批事件同步落进会话事件流（session.history 才看得到审计对）。
   setPlanSessionEventSink((sessionId, type, data) => sessionsRef?.appendExternal(sessionId, type, data))
   // 任务板：todo/write 同样要进会话事件流。
   setTodoSessionEventSink((sessionId, type, data) => sessionsRef?.appendExternal(sessionId, type, data))
+  startupProfiler.mark('tools:registered')
 
   const sessions = new SessionService(
     executor,
@@ -2964,6 +3502,29 @@ async function main(): Promise<void> {
     generateSessionTitle,
   )
   sessionsRef = sessions
+  // P2-1：预设治理。runner 用真实 LLM 执行器跑 eval；没有模型时
+  // runEval 会明确返回 offline，不会把「没跑」当成「通过」。
+  presetGovernanceRef = new PresetGovernanceService({
+    presets: agentPresets,
+    sessions,
+    runner: createPresetEvalRunner({
+      configOf: (id) => agentPresets.configOf(id),
+      promptOf: (id) => agentPresets.promptOf(id),
+      executor,
+      tools: registry,
+      selectModel: () => {
+        const value = settings.value<{ provider?: string; model?: string; reasoningEffort?: string }>('agent-default-model')
+        if (typeof value.provider === 'string' && typeof value.model === 'string' && llm.registered(value.provider)) {
+          return {
+            provider: value.provider,
+            model: value.model,
+            ...(typeof value.reasoningEffort === 'string' ? { reasoningEffort: value.reasoningEffort } : {}),
+          }
+        }
+        return llm.defaultSelection()
+      },
+    }),
+  })
   startupProfiler.mark('sessions:loaded')
   // P2-7：任务中心（跨类型统一视图）。会话回合在 prompt 里登记。
   const taskCenter = new TaskCenter()
@@ -2991,10 +3552,9 @@ async function main(): Promise<void> {
     ...(process.env.WEXORA_UPDATE_URL === undefined ? {} : { manifestUrl: process.env.WEXORA_UPDATE_URL }),
     ...(process.env.WEXORA_UPDATE_CHANNEL === undefined ? {} : { channel: process.env.WEXORA_UPDATE_CHANNEL }),
   })
-  // P3-2：资源回执台账（技能 / MCP / 插件 / 模板 / 工具）。
+  // P3-2：资源回执台账（技能 / MCP / 模板 / 工具）。
   const resources = new ResourceRegistry()
   skills.setResourceRegistry(resources)
-  pluginMarket?.setResourceRegistry(resources)
   // P1-7：项目提示词通道。默认 user（项目文件是输入，不是授权）；只有
   // 管理员在设置里显式信任（developer）才进 system。
   sessions.setProjectChannelProvider(() => {
@@ -3413,16 +3973,6 @@ async function main(): Promise<void> {
   // 侧栏工作区分组按「最近活跃」倒序：workspace 输出前用会话 updatedAt 排序。
   workspace.setSessionOrderSource((sessionId) => sessions.updatedAtOf(sessionId))
 
-  // 插件 host 树的后半服务：sessions / settings / llm / workspace / credentials。
-  // 插件是可选能力，缺服务不阻断启动；能提供的都注入，减少「缺少宿主服务」误报。
-  pluginMarket?.bindHostServices({
-    settings,
-    llm,
-    sessions,
-    workspace,
-    credentials,
-  })
-
   // 目标变更事件同样要进会话事件流（session.history 才看得到审计对）。
   setGoalSessionEventSink((sessionId, type, data) => sessionsRef?.appendExternal(sessionId, type, data))
 
@@ -3440,6 +3990,7 @@ async function main(): Promise<void> {
     sessions,
     workspace,
     agentPresets,
+    presetGovernance: presetGovernanceRef,
     goals,
     skills,
     mcp,
@@ -3455,6 +4006,7 @@ async function main(): Promise<void> {
     subagents,
     scheduler,
     triggers,
+    advisorySync,
     tools: registry,
     bots,
     botItems,
@@ -3484,7 +4036,59 @@ async function main(): Promise<void> {
   const server = createServer({
     host,
     port,
-    webServer: pluginWebServer,
+    // P4-15：健康检查带版本与依赖状态（壳探活 / 运维面板用）。
+    health: {
+      version: HOST_VERSION,
+      dependencies: () => ({
+        sessions: sessions.list().items.length,
+        workflows: workflows.list().length,
+        scheduler: scheduler.list().schedules.length,
+        subagents: 'ok',
+      }),
+      // P5-4：深度探针。只报告状态，不因为探针失败把 live / ready 打成 false。
+      probes: async () => {
+        const disk = (() => {
+          try {
+            const stats = fs.statfsSync(dataDir())
+            const free = Number(stats.bavail) * Number(stats.bsize)
+            const total = Number(stats.blocks) * Number(stats.bsize)
+            const freeRatio = total > 0 ? free / total : 1
+            return {
+              ok: total <= 0 || freeRatio >= 0.05,
+              freeBytes: free,
+              totalBytes: total,
+              freeRatio,
+            }
+          } catch (error) {
+            // 平台不支持 statfs 时不当作故障。
+            return { ok: true, error: error instanceof Error ? error.message : String(error) }
+          }
+        })()
+        // 插件市场已移除：健康探针保留同形字段（tracked=0），避免依赖
+        // `/api/health` 形状的壳 / 回归脚本失效。
+        const plugins = { ok: true, tracked: 0, poor: [] as string[], crashes: 0 }
+        const scheduleStatus = scheduler.status()
+        const scheduleProbe = {
+          ok: scheduleStatus.overdue === 0 || scheduleStatus.retrying > 0,
+          ...scheduleStatus,
+        }
+        const selection = llm.defaultSelection()
+        const model =
+          selection === undefined
+            ? { ok: false, provider: '', model: '', apiKeyConfigured: false, reason: 'no-default-model' }
+            : (() => {
+                const route = llm.resolveRoute(selection.provider)
+                return {
+                  ok: route.apiKey !== undefined && route.apiKey.length > 0,
+                  provider: selection.provider,
+                  model: selection.model,
+                  baseURL: route.baseURL,
+                  apiKeyConfigured: route.apiKey !== undefined && route.apiKey.length > 0,
+                }
+              })()
+        return { disk, plugins, scheduler: scheduleProbe, model }
+      },
+    },
     triggers: { fire: (id, inputs) => triggers.fire(id, inputs) },
     webhooks: {
       handle: async (token, body, headers) => {
@@ -3537,8 +4141,7 @@ async function main(): Promise<void> {
           },
         }),
   })
-  startupProfiler.mark('tools:registered')
-  startupProfiler.mark('plugins:loaded')
+  startupProfiler.mark('methods:registered')
   server.listen(port, host, () => {
     startupProfiler.mark('server:listening')
     // P5-7：启动归因。慢段（> WEXORA_STARTUP_SLOW_MS，默认 500ms）在日志里标出来，
@@ -3549,10 +4152,7 @@ async function main(): Promise<void> {
       `[wexora-server] 启动完成 ${profile.totalMs}ms${slow}\n` +
         profile.stages.map((stage) => `    ${stage.name.padEnd(20)} +${stage.durationMs}ms`).join('\n'),
     )
-    // 插件按 ctx.webServer.port / host 拼移动 API 地址，listen 后才能确定。
-    pluginWebServer.port = (server.address() as { port: number }).port
-    pluginWebServer.host = host
-    console.log(`[wexora-server] 监听 http://${host}:${pluginWebServer.port}`)
+    console.log(`[wexora-server] 监听 http://${host}:${port}`)
     console.log(`[wexora-server] 工具：${registry.list().length} 个（含 MCP）`)
     // 市场预热：启动后后台拉魔搭首屏，用户打开「MCP 与技能」时直接命中缓存。
     setTimeout(() => warmMarketCache(), 800).unref()
@@ -3564,10 +4164,10 @@ async function main(): Promise<void> {
     void jobs.shutdown()
     scheduler.stop()
     triggers.stop()
+    advisorySync.stop()
     skills.stopWatcher()
     disposeCrashHandlers()
     subagents.dispose()
-    void pluginMarket?.dispose()
     server.close(() => process.exit(0))
     setTimeout(() => process.exit(0), 3000).unref()
   }

@@ -13,7 +13,7 @@
 import React from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import * as P from '@deepseek-ai/dsh-client-ui-primitives'
-import { getCurrentSession, openPreviewTab } from '@/features/preview/right-panel-store'
+import { getCurrentSession, openDeliverablesTab, openPreviewTab } from '@/features/preview/right-panel-store'
 import { DeliverableFileCard, FileCardList } from '@/features/preview/FileCard'
 import { ensureProduced, producedForTurn } from '@/features/preview/produced'
 import { openExternally } from '@/features/preview/store'
@@ -66,22 +66,33 @@ export function DeliverableCard({ node, sessionId }: NodeRendererProps): React.J
 
   if (paths === null || paths.length === 0) return null
 
+  // 对话里最多铺 6 张卡，避免长任务把聊天流顶成长列表；
+  // 其余文件在「查看全部」的右侧交付物页里。
+  const MAX_CHAT_CARDS = 6
+  const visible = paths.slice(0, MAX_CHAT_CARDS)
+
   return (
     <div className="wx-deliverables" data-count={paths.length}>
       <div className="wx-deliverables__head">
         <span className="wx-deliverables__icon" aria-hidden="true">
           <P.IconChecklistOutline14 size={14} />
         </span>
-        <span className="wx-deliverables__title">交付物</span>
+        <span className="wx-deliverables__title">最终交付物</span>
         <span className="wx-deliverables__count">{paths.length} 个文件</span>
+        <button
+          type="button"
+          className="wx-deliverables__more"
+          onClick={() => openDeliverablesTab(activeSessionId)}
+        >
+          查看全部
+        </button>
       </div>
       <FileCardList>
-        {paths.map((path) => (
+        {visible.map((path) => (
           <DeliverableFileCard
             key={path}
             path={path}
             sessionId={activeSessionId}
-            hint="点击预览"
             onClick={() => openPreviewTab(path, activeSessionId, fileName(path))}
             onOpenExternal={() => void openExternally(path)}
           />

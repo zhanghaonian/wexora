@@ -34,8 +34,16 @@ export interface Schedule {
   retryBackoffMs?: number[]
   /** P4-3：连续失败多少次后自动停用（默认 0 = 不停用）。 */
   disableAfterFailures?: number
-  /** 连续失败计数（不落盘语义，重启后归零）。 */
+  /** 连续失败计数（P5-5：落盘，重启后恢复）。 */
   consecutiveFailures?: number
+  /** P4-3：下一次触发要使用的重试次数（0 = 首次）。 */
+  nextAttempt?: number
+  /** P5-5：最近一次失败时间（毫秒）。 */
+  lastFailureAt?: number
+  /** P5-5：最近一次失败原因（截断到 500 字）。 */
+  lastError?: string
+  /** P5-5：进程重启后恢复重试链的时间（毫秒）。 */
+  recoveredAt?: number
 }
 
 export interface ScheduleRunner {
@@ -60,7 +68,18 @@ const MIN_INTERVAL_MS = 10_000
 function load(): Schedule[] {
   try {
     const parsed = JSON.parse(fs.readFileSync(FILE, 'utf8')) as { schedules?: Schedule[] }
-    return Array.isArray(parsed.schedules) ? parsed.schedules : []
+    const schedules = Array.isArray(parsed.schedules) ? parsed.schedules : []
+    // P5-5：重启恢复。落盘的 nextAttempt > 0 表示进程退出时还挂着一条重试链；
+    // 把 nextRunAt 归一化到「现在」，让 start() 后的第一个 tick 立刻接着跑，
+    // 而不是因为时间戳过期被跳过 / 或者等到下一个 cron 周期。
+    const now = Date.now()
+    for (const schedule of schedules) {
+      if ((schedule.nextAttempt ?? 0) > 0) {
+        schedule.recoveredAt = now
+        if (!(schedule.nextRunAt > 0)) schedule.nextRunAt = now
+      }
+    }
+    return schedules
   } catch {
     return []
   }
@@ -112,6 +131,37 @@ export class SchedulerService {
     if (this.timer === undefined) return
     clearInterval(this.timer)
     this.timer = undefined
+  }
+
+  /** P5-5：调度器状态摘要（健康探针 / 运维面板）。 */
+  status(now: number = Date.now()): {
+    total: number
+    enabled: number
+    overdue: number
+    retrying: number
+    recovered: number
+    lastFailure: { scheduleId: string; name: string; error: string; at: number } | null
+  } {
+    const enabled = this.schedules.filter((item) => item.enabled)
+    const lastFailure = this.schedules
+      .filter((item) => item.lastFailureAt !== undefined)
+      .sort((a, b) => (b.lastFailureAt ?? 0) - (a.lastFailureAt ?? 0))[0]
+    return {
+      total: this.schedules.length,
+      enabled: enabled.length,
+      overdue: enabled.filter((item) => item.nextRunAt <= now).length,
+      retrying: this.schedules.filter((item) => (item.nextAttempt ?? 0) > 0).length,
+      recovered: this.schedules.filter((item) => item.recoveredAt !== undefined).length,
+      lastFailure:
+        lastFailure === undefined
+          ? null
+          : {
+              scheduleId: lastFailure.id,
+              name: lastFailure.name,
+              error: lastFailure.lastError ?? '',
+              at: lastFailure.lastFailureAt ?? 0,
+            },
+    }
   }
 
   list(): { schedules: Array<Schedule & { description: string }> } {
@@ -174,6 +224,7 @@ export class SchedulerService {
         ? { disableAfterFailures: Math.floor(input.disableAfterFailures) }
         : {}),
       consecutiveFailures: 0,
+      nextAttempt: 0,
     }
     // cron 的下一次触发时间要按表达式算。
     schedule.nextRunAt = computeNext(schedule, now)
@@ -194,7 +245,10 @@ export class SchedulerService {
     const schedule = this.schedules.find((item) => item.id === id)
     if (schedule === undefined) return undefined
     schedule.enabled = enabled
-    if (enabled) schedule.nextRunAt = computeNext(schedule, Date.now())
+    if (enabled) {
+      schedule.nextAttempt = 0
+      schedule.nextRunAt = computeNext(schedule, Date.now())
+    }
     this.persist()
     return { ...schedule }
   }
@@ -202,17 +256,19 @@ export class SchedulerService {
   async runNow(id: string): Promise<{ started: true }> {
     const schedule = this.schedules.find((item) => item.id === id)
     if (schedule === undefined) throw new Error(`schedule not found: ${id}`)
-    await this.fire(schedule, 0)
+    // 手动触发按首次执行处理，清掉可能挂起的重试链。
+    schedule.nextAttempt = 0
+    await this.fire(schedule, 0, Date.now())
     return { started: true }
   }
 
-  /** 检查到期任务并触发；测试 / 手动 tick 用。 */
-  async tick(): Promise<number> {
-    const now = Date.now()
+  /** 检查到期任务并触发；测试 / 手动 tick 用（可注入时钟）。 */
+  async tick(now: number = Date.now()): Promise<number> {
     let fired = 0
     for (const schedule of this.schedules) {
       if (!schedule.enabled || schedule.nextRunAt > now) continue
-      await this.fire(schedule, 0)
+      // P4-3：重试链由 nextAttempt 驱动；首次触发为 0。
+      await this.fire(schedule, schedule.nextAttempt ?? 0, now)
       fired += 1
     }
     return fired
@@ -222,12 +278,11 @@ export class SchedulerService {
    * 触发一次。
    *
    * `attempt` 是重试次数（0 = 首次）。失败时按 `retryBackoffMs` 安排下一次，
-   * 并把 `nextRunAt` 指向重试时间；重试耗尽后回调 `failureHandler`。
+   * 并把 `nextRunAt` 指向重试时间、`nextAttempt` 指向下一次尝试序号；
+   * 重试耗尽后回调 `failureHandler`，连续失败到阈值时自动停用。
    */
-  private async fire(schedule: Schedule, attempt: number): Promise<void> {
-    const now = Date.now()
+  private async fire(schedule: Schedule, attempt: number, now: number = Date.now()): Promise<void> {
     schedule.lastRunAt = now
-    schedule.consecutiveFailures = 0
     this.persist()
     const taskId = `schedule:${schedule.id}:${now}:${attempt}`
     const base = {
@@ -240,8 +295,13 @@ export class SchedulerService {
     try {
       await this.runner.run(schedule.workflowId, {})
       this.taskCenter?.upsert({ ...base, status: 'completed' })
+      // P4-3：成功才清零连续失败计数，并结束重试链。
       schedule.consecutiveFailures = 0
+      schedule.nextAttempt = 0
       schedule.nextRunAt = computeNext(schedule, now)
+      delete schedule.lastFailureAt
+      delete schedule.lastError
+      delete schedule.recoveredAt
       this.persist()
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -249,9 +309,13 @@ export class SchedulerService {
       const backoff = schedule.retryBackoffMs ?? []
       const isFinal = attempt >= maxAttempts
       this.taskCenter?.upsert({ ...base, status: isFinal ? 'failed' : 'running', error: message })
-      schedule.consecutiveFailures = (schedule.consecutiveFailures ?? 0) + 1
       if (isFinal) {
+        // 一次完整执行（含重试）失败才计一次连续失败。
+        schedule.consecutiveFailures = (schedule.consecutiveFailures ?? 0) + 1
+        schedule.nextAttempt = 0
         schedule.nextRunAt = computeNext(schedule, now)
+        schedule.lastFailureAt = now
+        schedule.lastError = message.slice(0, 500)
         // 连续失败到阈值：自动停用，避免夜里反复失败刷屏。
         const limit = schedule.disableAfterFailures ?? 0
         if (limit > 0 && schedule.consecutiveFailures >= limit) {
@@ -259,7 +323,10 @@ export class SchedulerService {
         }
       } else {
         const delay = backoff.length === 0 ? 60_000 : backoff[Math.min(attempt, backoff.length - 1)] ?? 60_000
+        schedule.nextAttempt = attempt + 1
         schedule.nextRunAt = now + delay
+        schedule.lastFailureAt = now
+        schedule.lastError = message.slice(0, 500)
       }
       this.persist()
       console.error(`[wexora-server] 定时工作流 ${schedule.name} 执行失败（第 ${attempt + 1}/${maxAttempts + 1} 次）：`, error)

@@ -75,7 +75,6 @@ node server/scripts/verify-p8.mjs
 - 参数级规则：`toolPermission.setRule`（deny > ask > allow）。
 - 网络 allowlist：`networkPolicy.set`。
 - 凭据：AES + `.credential-key`（0600）；轮换：`credentials.rotateKey`。
-- 插件：权限声明 + 静态扫描 + 签名验签 + `pluginMarket.audit`。
 - MCP：工具级 allowlist + 域名 allowlist + 审计。
 
 ## 7. 故障排查
@@ -96,13 +95,19 @@ node server/scripts/verify-p8.mjs
 - 自动更新：`electron-updater` + GitHub Releases（`package.json` 的 `build.publish`）。
   打包时生成 `dist/latest.yml` 与 `resources/app-update.yml`；应用启动 60s 后静默
   检查一次，也可在「应用 → 检查更新」或设置 → 系统里手动检查。
-- 发布流程：
-  1. `git push github main`（远端 `github` = `https://github.com/zhanghaonian/wexora.git`）；
-  2. `npm run dist` 产出 `dist/Wexora Setup <version>.exe` + `latest.yml`；
-  3. `GH_TOKEN=<pat> npx electron-builder --win --publish always` 上传 Release
-     （或手动在 GitHub Releases 里上传 `*.exe` / `latest.yml` / `*.blockmap`）；
-  4. 下次启动时应用即可检测到新版本并下载安装。
+- 发布流程（推荐 tag 自动发版，见 `.github/workflows/release.yml`）：
+  1. 更新 `package.json` 的 `version`，`git push github main`（远端 `github` = `git@ssh.github.com:zhanghaonian/wexora.git`）；
+  2. `git tag v<version> && git push github v<version>`，触发 Release 工作流：
+     校验版本一致 → `npm run check` / `npm run test` → 建 Release 草稿并生成发行说明 →
+     `npm run dist:publish` 上传安装包 + `latest.yml` + `*.blockmap` → 正式发布；
+  3. 仓库 Settings → Actions → General → Workflow permissions 需选「Read and write permissions」；
+  4. 应用启动 60s 自动检查，或在「设置 → 系统 → 版本更新」手动检查、下载并安装重启。
+- 本地手动发布：`GH_TOKEN=<pat> npm run dist:publish`（PAT 需 `repo` 权限）；
+  或 `npm run dist` 后手动在 GitHub Releases 上传 `*.exe` / `latest.yml` / `*.blockmap`。
 - 更新源只认发布页上的 `latest.yml`；换源改 `build.publish` 后重新打包。
+- 宣传页（`.github/workflows/pages.yml`）：推送 `site/` 到 `main` 即部署到
+  <https://zhanghaonian.github.io/wexora/>，页面运行期从 GitHub Releases API 动态读取
+  最新版本、安装包与发行说明，发版后无需改页面。仓库 Settings → Pages → Source 选 GitHub Actions。
 
 ### 换到 Gitee（不用服务器）
 

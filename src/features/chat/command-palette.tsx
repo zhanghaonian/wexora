@@ -47,8 +47,6 @@ function currentSessionId(): string | undefined {
 const PAGES: Array<{ id: PageId; label: string; hint: string }> = [
   { id: 'agent', label: '智能体', hint: '计划 / 任务 / 目标 / 工作流 / 权限 / 审计' },
   { id: 'bots', label: '机器人', hint: 'bot 身份 / 记忆 / 自动化 / 连接器' },
-  { id: 'plugins', label: '插件', hint: '已安装插件与启停' },
-  { id: 'plugins-market', label: '插件市场', hint: '发现与安装插件' },
   { id: 'mcp-skills', label: 'MCP 与技能', hint: 'MCP 服务器 / 技能市场 / 本地技能' },
 ]
 
@@ -115,6 +113,35 @@ export function CommandPalette(): React.ReactNode {
           const link = result?.url ?? (result?.token === undefined ? '' : `wexora://share/${result.token}`)
           if (link.length === 0) throw new Error('分享链接生成失败')
           await navigator.clipboard.writeText(link)
+        },
+      },
+      {
+        id: 'session-checkpoint',
+        label: '保存会话检查点',
+        hint: '记录当前回合位置，之后可一键回滚（保留最近 10 个）',
+        group: '会话',
+        run: async () => {
+          const sessionId = currentSessionId()
+          if (sessionId === undefined) throw new Error('没有打开的会话')
+          const result = (await callRpc('session.checkpoint', { sessionId })) as { id?: string } | undefined
+          if (result?.id === undefined) throw new Error('检查点保存失败')
+        },
+      },
+      {
+        id: 'session-rollback-latest',
+        label: '回滚到最近检查点',
+        hint: '截断消息并恢复检查点时的 LLM 上下文（事件流保留审计）',
+        group: '会话',
+        run: async () => {
+          const sessionId = currentSessionId()
+          if (sessionId === undefined) throw new Error('没有打开的会话')
+          const listed = (await callRpc('session.checkpoints', { sessionId })) as
+            | { checkpoints?: Array<{ id: string }> }
+            | undefined
+          const checkpoints = listed?.checkpoints ?? []
+          const latest = checkpoints[checkpoints.length - 1]
+          if (latest === undefined) throw new Error('没有可用的检查点')
+          await callRpc('session.rollback', { sessionId, checkpointId: latest.id })
         },
       },
       {

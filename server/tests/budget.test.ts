@@ -22,14 +22,31 @@ describe('estimateTokens', () => {
 })
 
 describe('estimateMessages / estimateTools', () => {
-  it('消息累加（content + 序列化后的 tool_calls 长度）', () => {
-    // 'abcd' → 1 token；tool_calls 缺省为 0，JSON.stringify(0) = '0' → 1 token
-    expect(estimateMessages([{ role: 'user', content: 'abcd' }])).toBe(2)
+  it('消息按 content 计入', () => {
+    // P1-17：没有 tool_calls 时不再凭空加 1 token（旧实现把参数长度之和
+    // 这个数字 JSON.stringify 成 '0' 也算了一份）。
+    expect(estimateMessages([{ role: 'user', content: 'abcd' }])).toBe(1)
   })
 
   it('工具结果按字符计入', () => {
-    // 'abcdefgh' → 2 token，加上 JSON.stringify(0) = '0' → 1 token
-    expect(estimateMessage({ role: 'tool', content: 'abcdefgh' })).toBe(3)
+    expect(estimateMessage({ role: 'tool', content: 'abcdefgh' })).toBe(2)
+  })
+
+  it('tool_calls 入参按真实字符计入（P1-17）', () => {
+    // 之前把「参数长度之和」这个数字再 JSON.stringify，40KB 入参只算 ~1 token。
+    const big = 'x'.repeat(40_000)
+    const tokens = estimateMessage({
+      role: 'assistant',
+      content: '',
+      tool_calls: [
+        {
+          id: 'c1',
+          type: 'function',
+          function: { name: 'write_file', arguments: JSON.stringify({ content: big }) },
+        },
+      ],
+    })
+    expect(tokens).toBeGreaterThan(5_000)
   })
 
   it('工具定义计入 name + description + schema', () => {

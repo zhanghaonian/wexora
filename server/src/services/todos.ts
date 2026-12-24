@@ -338,14 +338,22 @@ export class TodoService {
   }
 
   /**
-   * `turn/start` 时清空当前有效清单（发一帧 `todos` 投影 `null`）。
+   * `turn/start` 时清掉客户端投影（发一帧 `todos` 投影 `null`）。
    * 不追加事件：`turn/start` 由 SessionService 自己发；客户端投影存储是
    * 帧驱动的，这里必须主动推 null，前端任务板才会在新一轮收起。
+   *
+   * P1-24：只清投影，不清内部看板。跨轮 todo 进度要能被「任务没做完
+   * 自动续跑」看到，否则上一轮留下的未完成项永远触发不了续跑。
    */
   clearOnTurnStart(sessionId: string): void {
     const id = requireSession(sessionId)
-    boards.set(id, null)
-    publishProjection(id)
+    eventBus.publishMux('session/projection', {
+      type: 'session/projection',
+      sessionId: id,
+      key: TODO_PROJECTION_KEY,
+      value: null,
+      seq: nextProjectionSeq(id),
+    })
   }
 }
 

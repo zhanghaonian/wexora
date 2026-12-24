@@ -13,6 +13,7 @@ import { ensureDataDir } from '../store/paths.js'
 import { parseWorkflow, specView, validate, WorkflowError, type WorkflowNode, type WorkflowSpec } from '../workflow/artifacts.js'
 import { WorkflowEngine, type LlmRunner, type RunEvent, type ToolRunner } from '../workflow/engine.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
+import { runWithAccessModeSession } from './toolPermissions.js'
 import type { TaskCenter } from './taskCenter.js'
 
 export interface WorkflowRecord {
@@ -65,9 +66,18 @@ export interface WorkflowServiceOptions {
     prompt: string
     role?: string
     tools?: string[]
+    /** P1-22：节点超时 / 取消时中止子智能体。 */
+    signal?: AbortSignal
   }) => Promise<unknown>
   /** subworkflow 节点（P5-02）。 */
-  runSubworkflow?: (input: { runId: string; nodeId: string; id: string; inputs: Record<string, unknown> }) => Promise<unknown>
+  runSubworkflow?: (input: {
+    runId: string
+    nodeId: string
+    id: string
+    inputs: Record<string, unknown>
+    /** P1-22：节点超时 / 取消时中止子工作流。 */
+    signal?: AbortSignal
+  }) => Promise<unknown>
 }
 
 /** 内存里保留的运行记录上限（与落盘切片一致）。 */
@@ -273,7 +283,12 @@ export class WorkflowService {
       status: 'running',
     })
     try {
-      const result = await this.engine.run(spec, inputs, runId, signal)
+      // P0-7：工作流节点里的 write / exec 工具需要会话上下文才能过执行闸门。
+      // 之前引擎直接 registry.run，ALS 里没有 sessionId，写类工具一律被判
+      // 「需要审批」而失败。用发起工作流的会话包裹整次运行。
+      const result = await (run.sessionId.length > 0
+        ? runWithAccessModeSession(run.sessionId, () => this.engine.run(spec, inputs, runId, signal))
+        : this.engine.run(spec, inputs, runId, signal))
       run.status = result.status
       run.outputs = result.outputs
       run.nodes = result.nodes
@@ -283,6 +298,9 @@ export class WorkflowService {
       run.error = error instanceof Error ? error.message : String(error)
     } finally {
       this.activeRuns.delete(runId)
+      // P5-6：失败 / 取消时也要把已完成的节点落盘，否则 resume 只能从头跑。
+      run.checkpoint = { savedAt: Date.now() }
+      this.persistRuns()
     }
     run.finished_at = Date.now() / 1000
     this.persistRuns()
@@ -308,6 +326,11 @@ export class WorkflowService {
     const run = this.runs.find((item) => item.runId === runId)
     if (run === undefined) throw new Error(`运行记录「${runId}」不存在`)
     if (run.status === 'finished') return run
+    // P5-6：同一个 run 正在执行时不能重复继续，否则两个引擎实例会同时写
+    // 同一批节点（重复副作用 / checkpoint 互相覆盖）。
+    if (this.activeRuns.has(runId)) {
+      throw new Error(`运行「${runId}」正在执行中，不能重复继续`)
+    }
     const record = this.records.find((item) => item.id === run.workflowId)
     if (record === undefined) throw new Error(`工作流「${run.workflowId}」不存在`)
     const spec = recordToSpec(record)
@@ -316,10 +339,15 @@ export class WorkflowService {
     this.persistRuns()
     this.activeRuns.set(runId, run)
     try {
-      const result = await this.engine.run(spec, run.inputs, runId, signal, {
-        nodes: run.nodes,
-        outputs: run.outputs,
-      })
+      const result = await (run.sessionId.length > 0
+        ? runWithAccessModeSession(run.sessionId, () => this.engine.run(spec, run.inputs, runId, signal, {
+            nodes: run.nodes,
+            outputs: run.outputs,
+          }))
+        : this.engine.run(spec, run.inputs, runId, signal, {
+            nodes: run.nodes,
+            outputs: run.outputs,
+          }))
       run.status = result.status
       run.outputs = result.outputs
       run.nodes = result.nodes
@@ -329,6 +357,9 @@ export class WorkflowService {
       run.error = error instanceof Error ? error.message : String(error)
     } finally {
       this.activeRuns.delete(runId)
+      // P5-6：resume 结束也要刷新 checkpoint（已完成节点可能变多）。
+      run.checkpoint = { savedAt: Date.now() }
+      this.persistRuns()
     }
     run.finished_at = Date.now() / 1000
     this.persistRuns()
@@ -342,6 +373,49 @@ export class WorkflowService {
       ...(run.error.length > 0 ? { error: run.error } : {}),
     })
     return run
+  }
+
+  /**
+   * P5-6：checkpoint 摘要。UI / 运维面板用它显示「已完成 / 待执行 / 失败」
+   * 节点，决定是否可以安全地 resume。
+   */
+  checkpoint(runId: string): {
+    runId: string
+    workflowId: string
+    status: string
+    savedAt: number
+    total: number
+    completed: string[]
+    pending: string[]
+    failed: string[]
+  } {
+    const run = this.runs.find((item) => item.runId === runId)
+    if (run === undefined) throw new Error(`运行记录「${runId}」不存在`)
+    const record = this.records.find((item) => item.id === run.workflowId)
+    const declared = Array.isArray(record?.nodes)
+      ? (record.nodes as Array<{ id?: unknown }>).map((node) => (typeof node.id === 'string' ? node.id : '')).filter((id) => id.length > 0)
+      : []
+    const completed: string[] = []
+    const pending: string[] = []
+    const failed: string[] = []
+    for (const [id, state] of Object.entries(run.nodes)) {
+      if (state.status === 'finished') completed.push(id)
+      else if (state.status === 'failed' || state.status === 'error') failed.push(id)
+      else pending.push(id)
+    }
+    for (const id of declared) {
+      if (run.nodes[id] === undefined) pending.push(id)
+    }
+    return {
+      runId,
+      workflowId: run.workflowId,
+      status: run.status,
+      savedAt: run.checkpoint?.savedAt ?? 0,
+      total: declared.length > 0 ? declared.length : Object.keys(run.nodes).length,
+      completed,
+      pending,
+      failed,
+    }
   }
 
   listRuns(workflowId?: string): { runs: WorkflowRunRecord[]; total: number } {

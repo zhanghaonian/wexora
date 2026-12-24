@@ -8,7 +8,6 @@
  *   description: 审查代码
  *   tools: read_file, search_text
  *   model: sonnet
- *   maxTurns: 12
  *   ---
  *   你是审查员。……
  *
@@ -27,7 +26,6 @@ export interface AgentFileDefinition {
   prompt: string
   tools?: string[]
   model?: string
-  maxTurns?: number
   /** 定义来源（绝对路径），便于报错时定位。 */
   source: string
 }
@@ -77,14 +75,12 @@ function loadDir(dir: string, out: Map<string, AgentFileDefinition>): void {
     const { data, body } = parseFrontmatter(text)
     const name = data.name ?? entry.name.replace(/\.md$/i, '')
     if (name.length === 0) continue
-    const maxTurns = data.maxTurns === undefined ? undefined : Number.parseInt(data.maxTurns, 10)
     out.set(name, {
       name,
       description: data.description ?? '',
       prompt: body.trim(),
       ...(splitList(data.tools) === undefined ? {} : { tools: splitList(data.tools) }),
       ...(data.model === undefined ? {} : { model: data.model }),
-      ...(maxTurns === undefined || !Number.isFinite(maxTurns) ? {} : { maxTurns }),
       source: full,
     })
   }

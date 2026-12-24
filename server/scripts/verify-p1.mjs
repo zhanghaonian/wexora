@@ -211,11 +211,12 @@ try {
 try {
   const { intersectCapabilities } = await load('services/subagentCaps.js')
   const child = intersectCapabilities(
-    { tools: ['read_file', 'write_file'], maxTurns: 10, writeScope: ['a'] },
-    { tools: ['read_file'], maxTurns: 4, writeScope: ['a', 'b'] },
+    { tools: ['read_file', 'write_file'], writeScope: ['a'] },
+    { tools: ['read_file'], writeScope: ['a', 'b'] },
   )
   check('P1-8 工具取交集', child.tools?.length === 1 && child.tools[0] === 'read_file', JSON.stringify(child))
-  check('P1-8 轮次取小', child.maxTurns === 4, String(child.maxTurns))
+  // 不设子智能体轮次上限：任务要能一直跑到完成（用户明确要求不要步骤上限）。
+  check('P1-8 不设轮次上限', child.maxTurns === undefined, String(child.maxTurns))
   check('P1-8 写范围取严', child.writeScope?.length === 1, JSON.stringify(child.writeScope))
 } catch (error) {
   check('P1-8 子智能体能力交集', false, String(error))

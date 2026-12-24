@@ -22,7 +22,7 @@ import { RpcFailure } from '../rpc/protocol.js'
 import { eventBus } from './events.js'
 import type { SessionService } from './sessions.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
-import { setAgentDepth } from './toolPermissions.js'
+import { getSessionAccessMode, setAgentDepth, setSessionAccessMode } from './toolPermissions.js'
 import { createWorktree } from './worktree.js'
 import type { TaskCenter } from './taskCenter.js'
 
@@ -276,6 +276,27 @@ export class SubagentService {
     return entry
   }
 
+  /** P4-5：子会话必须是 parent 的直接子或后代（防跨父操作）。 */
+  private requireDescendant(parentSessionId: string, childSessionId: string): SubagentEntry {
+    if (childSessionId.length === 0) {
+      throw new RpcFailure('subagent-not-found', 'childSessionId is required', { parentSessionId, childSessionId })
+    }
+    let current: string | undefined = childSessionId
+    const seen = new Set<string>()
+    while (current !== undefined && !seen.has(current)) {
+      seen.add(current)
+      const entry = this.byChild.get(current)
+      if (entry === undefined) break
+      if (entry.parentSessionId === parentSessionId && this.sessionExists(current)) return entry
+      current = entry.parentSessionId
+    }
+    throw new RpcFailure(
+      'subagent-parent-mismatch',
+      `subagent "${childSessionId}" is not a descendant of "${parentSessionId}"`,
+      { parentSessionId, childSessionId },
+    )
+  }
+
   // ------------------------------------------------------------------ 读面
 
   list(parentSessionId: string): { entries: SubagentListEntry[]; parentAvailable: boolean } {
@@ -393,8 +414,6 @@ export class SubagentService {
       depth?: number
       /** 子智能体工具面裁剪；undefined = 不限制。 */
       toolAllowlist?: string[]
-      /** P1-8：最大工具循环轮次。 */
-      maxTurns?: number
       /** P1-8：允许写入的目录。 */
       writeScope?: string[]
       /** 额外上下文（父任务摘要 / 约束），拼在任务前。 */
@@ -405,10 +424,24 @@ export class SubagentService {
       retry?: number
       /** 输出 token 配额；超过按失败返回。 */
       maxTokens?: number
+      /** P5-2：成本配额（USD）；超过按失败返回。 */
+      maxCostUsd?: number
+      /** P5-2：是否继承父会话的回合预算（默认 true）。 */
+      inheritBudget?: boolean
       /** 文件系统隔离：shared（默认）/ worktree。 */
       isolation?: 'shared' | 'worktree'
+      /** P1-22：调用方取消（工作流节点超时 / 停止）时中止子会话。 */
+      signal?: AbortSignal
     } = {},
-  ): Promise<{ childSessionId: string; text: string; status: SubagentStatus; worktree?: string }> {
+  ): Promise<{
+    childSessionId: string
+    text: string
+    status: SubagentStatus
+    worktree?: string
+    tokens?: number
+    cost?: number
+    budget?: { tokens: number; cost: number; maxTokens?: number; maxCostUsd?: number; exceeded: boolean }
+  }> {
     const attempts = Math.max(1, (options.retry ?? 0) + 1)
     let lastError: unknown
     for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -417,6 +450,16 @@ export class SubagentService {
         return await this.runOnce(parentSessionId, prompt, options)
       } catch (error) {
         lastError = error
+        // P4-C：重试前删掉这次失败的子会话，避免 `retry: 3` 留下 3 个死会话。
+        const failedChild = (error as { childSessionId?: string }).childSessionId
+        if (failedChild !== undefined) {
+          try {
+            this.sessions.remove(failedChild)
+          } catch {
+            /* 会话已被清理 */
+          }
+          this.removeEntry(failedChild)
+        }
         if (attempt >= attempts - 1) throw error
       } finally {
         this.semaphore.release()
@@ -433,19 +476,35 @@ export class SubagentService {
       timeoutMs?: number
       depth?: number
       toolAllowlist?: string[]
-      /** P1-8：最大工具循环轮次。 */
-      maxTurns?: number
       /** P1-8：允许写入的目录。 */
       writeScope?: string[]
       context?: string
       role?: string
       maxTokens?: number
+      /** P5-2：成本配额（USD）；超过按失败返回。 */
+      maxCostUsd?: number
+      /** P5-2：是否继承父会话的回合预算（默认 true）。 */
+      inheritBudget?: boolean
       isolation?: 'shared' | 'worktree'
+      signal?: AbortSignal
     },
-  ): Promise<{ childSessionId: string; text: string; status: SubagentStatus; worktree?: string }> {
+  ): Promise<{
+    childSessionId: string
+    text: string
+    status: SubagentStatus
+    worktree?: string
+    tokens?: number
+    cost?: number
+    budget?: { tokens: number; cost: number; maxTokens?: number; maxCostUsd?: number; exceeded: boolean }
+  }> {
     const childSessionId = `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-    const timeoutMs = options.timeoutMs ?? 120_000
+    // P1-18：默认超时从 120s 提到 600s。之前 `npm install && npm test`
+    // 必然在 2 分钟被砍；真实实现任务经常需要更久。
+    const timeoutMs = options.timeoutMs ?? 600_000
     if (options.depth !== undefined) setAgentDepth(childSessionId, options.depth)
+    // P0-5：子会话继承父会话的访问模式。之前子会话回落到默认 workspace-write，
+    // 只读父会话可以派出会写文件的子代理。
+    setSessionAccessMode(childSessionId, getSessionAccessMode(parentSessionId))
 
     // worktree 隔离：子会话的 cwd 指向独立工作树。
     let worktree: string | undefined
@@ -459,7 +518,9 @@ export class SubagentService {
       header.push(`# 角色\n你是「${options.role.trim()}」。`)
     }
     if (options.context !== undefined && options.context.trim().length > 0) {
-      header.push(`# 上下文\n${options.context.trim().slice(0, 8_000)}`)
+      // P1-20：保留 transcript 的尾部（最新讨论）。之前从头部截，第 3 轮起
+      // 角色看不到最新的讨论内容。
+      header.push(`# 上下文\n${options.context.trim().slice(-8_000)}`)
     }
     header.push(`# 任务\n${prompt.trim()}`)
     const fullPrompt = header.join('\n\n')
@@ -473,6 +534,28 @@ export class SubagentService {
         }, timeoutMs)
         if (typeof timer.unref === 'function') timer.unref()
         this.waiters.set(childSessionId, { resolve, reject, timer })
+        // P1-22：调用方取消（工作流节点超时 / 停止）时中止子会话，
+        // 避免它在工作流继续后继续写文件。
+        if (options.signal !== undefined) {
+          if (options.signal.aborted) {
+            clearTimeout(timer)
+            this.waiters.delete(childSessionId)
+            reject(new Error('子智能体已取消'))
+            return
+          }
+          options.signal.addEventListener(
+            'abort',
+            () => {
+              const waiter = this.waiters.get(childSessionId)
+              if (waiter === undefined) return
+              clearTimeout(waiter.timer)
+              this.waiters.delete(childSessionId)
+              void this.sessions.cancel(childSessionId)
+              waiter.reject(new Error('子智能体已取消'))
+            },
+            { once: true },
+          )
+        }
       },
     )
     try {
@@ -485,12 +568,21 @@ export class SubagentService {
         options.selection,
       )
       // 子会话已由 prompt 同步创建，这里再设置工具面 / cwd。
-      // P1-8：能力交集结果一次性写进子会话（工具面 / 轮次预算 / 写范围）。
+      // P1-8：能力交集结果一次性写进子会话（工具面 / 写范围）。
       this.sessions.setSubagentCaps(childSessionId, {
         ...(options.toolAllowlist === undefined ? {} : { tools: options.toolAllowlist }),
-        ...(options.maxTurns === undefined ? {} : { maxTurns: options.maxTurns }),
         ...(options.writeScope === undefined ? {} : { writeScope: options.writeScope }),
       })
+      // P5-2：预算护栏。显式配额优先；否则继承父会话的回合预算，
+      // 避免子智能体在父会话限流后继续无限消耗。
+      const parentBudget = this.sessions.budget(parentSessionId)
+      const budgetTokens =
+        options.maxTokens ?? (options.inheritBudget === false ? undefined : parentBudget.budgetTokens)
+      const budgetCost =
+        options.maxCostUsd ?? (options.inheritBudget === false ? undefined : parentBudget.budgetCost)
+      if (budgetTokens !== undefined || budgetCost !== undefined) {
+        this.sessions.setBudget(childSessionId, budgetTokens, budgetCost)
+      }
       if (worktree !== undefined) this.sessions.setCwd(childSessionId, worktree)
       const result = await waited
       if (options.role !== undefined && options.role.trim().length > 0) {
@@ -500,23 +592,58 @@ export class SubagentService {
           /* 重命名失败不影响结果 */
         }
       }
-      if (options.maxTokens !== undefined && this.sessions.tokenUsageOf(childSessionId) > options.maxTokens) {
+      // P2-37 / P5-2：把子会话的累计 token / 成本回传，并按配额判定。
+      const tokens = this.sessions.tokenUsageOf(childSessionId)
+      const cost = this.sessions.costUsageOf(childSessionId)
+      const exceededTokens = options.maxTokens !== undefined && tokens > options.maxTokens
+      const exceededCost = options.maxCostUsd !== undefined && cost > options.maxCostUsd
+      const budget = {
+        tokens,
+        cost,
+        ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+        ...(options.maxCostUsd === undefined ? {} : { maxCostUsd: options.maxCostUsd }),
+        exceeded: exceededTokens || exceededCost,
+      }
+      if (exceededTokens || exceededCost) {
+        const reason = exceededTokens
+          ? `子智能体超出 token 配额 ${options.maxTokens}`
+          : `子智能体超出成本配额 ${options.maxCostUsd?.toFixed(4)}`
         return {
           childSessionId,
-          text: `${result.text}\n（子智能体超出 token 配额 ${options.maxTokens}）`,
+          text: `${result.text}\n（${reason}）`,
           status: 'error',
+          tokens,
+          cost,
+          budget,
           ...(worktree === undefined ? {} : { worktree }),
         }
       }
-      return { ...result, ...(worktree === undefined ? {} : { worktree }) }
+      return {
+        ...result,
+        tokens,
+        cost,
+        budget,
+        ...(worktree === undefined ? {} : { worktree }),
+      }
     } catch (error) {
       const waiter = this.waiters.get(childSessionId)
       if (waiter !== undefined) {
         clearTimeout(waiter.timer)
         this.waiters.delete(childSessionId)
       }
-      throw error
+      // P4-C：把子会话 id 带到错误上，runAndWait 重试时清理孤儿会话。
+      const wrapped = error instanceof Error ? error : new Error(String(error))
+      ;(wrapped as { childSessionId?: string }).childSessionId = childSessionId
+      throw wrapped
     }
+  }
+
+  /** P4-C：删除一条父子关系记录（重试清理失败子会话用）。 */
+  private removeEntry(childSessionId: string): void {
+    const before = this.entries.length
+    this.entries = this.entries.filter((entry) => entry.childSessionId !== childSessionId)
+    this.byChild.delete(childSessionId)
+    if (this.entries.length !== before) this.persist()
   }
 
   /** 建子会话：写父子关系目录 + 广播带 origin 的 host/session-added。 */
@@ -568,6 +695,14 @@ export class SubagentService {
     events: unknown[]
     toolCalls: Array<{ callId: string; name: string; arguments: unknown }>
     tokens: number
+    /** P4-11：累计成本（USD）。 */
+    cost: number
+    /** P4-11：从创建到最近一次更新的耗时（毫秒）。 */
+    durationMs: number
+    /** P4-11：当前状态。 */
+    status: SubagentStatus
+    /** P5-2：子会话的回合预算（继承自父会话 / 显式设置）。 */
+    budget: { budgetTokens?: number; budgetCost?: number }
   } {
     const entry = this.byChild.get(childSessionId)
     if (entry === undefined) {
@@ -589,6 +724,10 @@ export class SubagentService {
       events: events.map((item) => item.event),
       toolCalls,
       tokens: this.sessions.tokenUsageOf(childSessionId),
+      cost: this.sessions.costUsageOf(childSessionId),
+      budget: this.sessions.budget(childSessionId),
+      durationMs: Math.max(0, entry.updatedAt - entry.createdAt),
+      status: entry.status,
     }
   }
 
@@ -612,11 +751,137 @@ export class SubagentService {
 
   interrupt(parentSessionId: string, childSessionId: string): { accepted: true } {
     this.requireParent(parentSessionId)
-    const entry = this.requireChild(parentSessionId, childSessionId)
+    const entry = this.requireDescendant(parentSessionId, childSessionId)
     void this.sessions.cancel(childSessionId)
     entry.updatedAt = Date.now()
     this.persist()
     return { accepted: true }
+  }
+
+  /** P4-5：直接子 + 全部后代（扁平，带 depth）。 */
+  listDescendants(parentSessionId: string): {
+    entries: Array<{
+      childSessionId: string
+      parentSessionId: string
+      depth: number
+      label: string
+      status: SubagentStatus
+      mode: SubagentMode
+      hasChildren: boolean
+    }>
+  } {
+    this.requireParent(parentSessionId)
+    const out: Array<{
+      childSessionId: string
+      parentSessionId: string
+      depth: number
+      label: string
+      status: SubagentStatus
+      mode: SubagentMode
+      hasChildren: boolean
+    }> = []
+    const walk = (parent: string, depth: number): void => {
+      for (const entry of this.entries) {
+        if (entry.parentSessionId !== parent) continue
+        out.push({
+          childSessionId: entry.childSessionId,
+          parentSessionId: entry.parentSessionId,
+          depth,
+          label: entry.label,
+          status: entry.status,
+          mode: entry.mode,
+          hasChildren: this.entries.some((other) => other.parentSessionId === entry.childSessionId),
+        })
+        walk(entry.childSessionId, depth + 1)
+      }
+    }
+    walk(parentSessionId, 1)
+    return { entries: out }
+  }
+
+  /** P4-5：向已有子会话（或其后代）追加一轮 followup。 */
+  send(parentSessionId: string, childSessionId: string, content: unknown): { messageId: string } {
+    this.requireParent(parentSessionId)
+    this.requireDescendant(parentSessionId, childSessionId)
+    const text = extractText(content)
+    if (text.trim().length === 0) {
+      throw new RpcFailure('bad-request', 'content is required', { issues: ['content is required'] })
+    }
+    const entry = this.byChild.get(childSessionId)
+    if (entry === undefined) {
+      throw new RpcFailure('subagent-not-found', `subagent "${childSessionId}" not found`, { childSessionId })
+    }
+    const messageId = newMessageId()
+    void this.sessions
+      .prompt(childSessionId, { mode: 'queue', content: [{ type: 'text', text }] })
+      .catch((error: unknown) => {
+        console.error(`[wexora-server] subagent "${childSessionId}" followup 回合失败：`, error)
+      })
+    entry.status = 'running'
+    entry.updatedAt = Date.now()
+    this.persist()
+    this.syncTask(entry)
+    return { messageId }
+  }
+
+  /** P4-5：子智能体向父会话报告（子 → 父）。 */
+  report(childSessionId: string, text: string): { reported: true; parentSessionId: string } {
+    const entry = this.byChild.get(String(childSessionId ?? '').trim())
+    if (entry === undefined) {
+      throw new RpcFailure('subagent-not-found', `subagent "${childSessionId}" not found`, { childSessionId })
+    }
+    const body = String(text ?? '').trim()
+    const event = this.sessions.appendExternal(entry.parentSessionId, 'subagent/report', {
+      childSessionId: entry.childSessionId,
+      parentSessionId: entry.parentSessionId,
+      text: body,
+    })
+    eventBus.publishMux('session/event', {
+      type: 'session/event',
+      sessionId: entry.parentSessionId,
+      event,
+    })
+    return { reported: true, parentSessionId: entry.parentSessionId }
+  }
+
+  /** P4-11：按子智能体聚合用量（token / 成本 / 耗时 / 状态）。 */
+  usageBySubagent(parentSessionId: string): {
+    agents: Array<{
+      childSessionId: string
+      label: string
+      status: SubagentStatus
+      tokens: number
+      cost: number
+      durationMs: number
+      turn?: number
+      budget: { budgetTokens?: number; budgetCost?: number }
+    }>
+    totals: { agents: number; tokens: number; cost: number; durationMs: number; failed: number }
+  } {
+    this.requireParent(parentSessionId)
+    const agents = this.entries
+      .filter((entry) => entry.parentSessionId === parentSessionId)
+      .map((entry) => ({
+        childSessionId: entry.childSessionId,
+        label: entry.label,
+        status: entry.status,
+        tokens: this.sessions.tokenUsageOf(entry.childSessionId),
+        cost: this.sessions.costUsageOf(entry.childSessionId),
+        durationMs: Math.max(0, entry.updatedAt - entry.createdAt),
+        budget: this.sessions.budget(entry.childSessionId),
+        ...(entry.turn === undefined ? {} : { turn: entry.turn }),
+      }))
+    const totals = agents.reduce(
+      (acc, item) => {
+        acc.tokens += item.tokens
+        acc.cost += item.cost
+        acc.durationMs += item.durationMs
+        if (item.status === 'error' || item.status === 'aborted') acc.failed += 1
+        return acc
+      },
+      { agents: agents.length, tokens: 0, cost: 0, durationMs: 0, failed: 0 },
+    )
+    return { agents, totals }
   }
 }
 

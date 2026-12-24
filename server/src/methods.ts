@@ -19,7 +19,9 @@ import type { SessionService } from './services/sessions.js'
 import { isGitRepo, log as gitLog, restore as gitRestore, checkpoint as gitCheckpoint, status as gitStatus, diff as gitDiff } from './services/git.js'
 import { currentToolSession } from './services/toolPermissions.js'
 import type { WorkspaceService } from './services/workspace.js'
-import type { AgentPresetService } from './services/agent-presets.js'
+import { resolveDefaultAgentPreset, type AgentPresetService } from './services/agent-presets.js'
+import type { PresetGovernanceService } from './services/presetGovernance.js'
+import { presetRuntimeIssues, resolvePresetRuntime } from './services/presetRuntime.js'
 import type { GoalService } from './services/goals.js'
 import type { SkillService } from './services/skills.js'
 import { deleteSkill, importSkillDirectory, importSkillZip, readSkill, skillsDirectory, writeSkillMarkdown } from './services/skillDir.js'
@@ -38,6 +40,8 @@ import type { ResourceRegistry, ResourceKind } from './services/resourceRegistry
 import { startupProfiler } from './services/startupProfile.js'
 import { BackupService } from './services/backup.js'
 import type { SchedulerService } from './services/scheduler.js'
+import { AdvisorySyncService } from './services/advisorySync.js'
+import { tenantInfo } from './services/tenant.js'
 import type { TriggerService, TriggerType } from './services/triggers.js'
 import { findWorkflowTemplate, listWorkflowTemplates } from './services/workflowTemplates.js'
 import { findSkillMarketEntry } from './services/skillMarket.js'
@@ -128,6 +132,8 @@ export interface AgentDomainServices {
   scheduler?: unknown
   /** 事件触发（P5-09）。 */
   triggers?: unknown
+  /** advisory 漏洞库自动同步（P5-9）。 */
+  advisorySync?: unknown
   /** 工具注册中心（`tools` / `toolPermission` 两个 RPC 域的读 / 写面）。 */
   tools?: unknown
   /** bot 域（P0）：BotService（身份 / home / Home Chat）。 */
@@ -196,6 +202,8 @@ export async function registerAllMethods(deps: {
   sessions: SessionService
   workspace: WorkspaceService
   agentPresets: AgentPresetService
+  /** P2-1：预设 eval / 灰度 / 遥测治理。 */
+  presetGovernance?: PresetGovernanceService
   goals: GoalService
   skills: SkillService
   mcp: McpService
@@ -213,6 +221,7 @@ export async function registerAllMethods(deps: {
     sessions,
     workspace,
     agentPresets,
+    presetGovernance,
     goals,
     skills,
     mcp,
@@ -227,7 +236,9 @@ export async function registerAllMethods(deps: {
     memory,
     scheduler,
     triggers,
+    advisorySync: advisorySyncDep,
   } = deps
+  const advisorySync = advisorySyncDep as AdvisorySyncService | undefined
 
   /** git 读面用的会话 id：优先 payload.sessionId，否则用当前工具会话。 */
   function gitSessionId(payload: unknown): string {
@@ -591,10 +602,18 @@ export async function registerAllMethods(deps: {
         typeof input.workspaceId === 'string' && input.workspaceId.length > 0
           ? input.workspaceId
           : onboarding.defaultWorkspaceId
-      const agentPreset =
+      // 与 agentPreset.list 共用同一解析器：新键 → 旧键 → 静态 isDefault。
+      const requestedPreset =
         typeof input.agentPreset === 'string' && input.agentPreset.length > 0
           ? input.agentPreset
-          : onboarding.defaultAgentPreset
+          : resolveDefaultAgentPreset(settings, agentPresets.list().presets)
+      // P2-1：只有调用方没显式指定预设时才走灰度；显式选择永远尊重用户。
+      const agentPreset =
+        typeof input.agentPreset === 'string' && input.agentPreset.length > 0
+          ? requestedPreset
+          : (requestedPreset === undefined || presetGovernance === undefined
+              ? requestedPreset
+              : presetGovernance.pickCanaryPreset(requestedPreset))
       const createPayload: {
         workspaceId?: string
         cwd?: string
@@ -684,7 +703,16 @@ export async function registerAllMethods(deps: {
       sessions.editMessage(String(payload?.sessionId ?? ''), String(payload?.content ?? '')),
     'session.rollbackToMessage': async (payload) =>
       sessions.rollbackToMessage(String(payload?.sessionId ?? ''), Number(payload?.seq ?? 0)),
-    'session.fork': async (payload) => sessions.fork(String(payload?.sessionId ?? '')),
+    // P3-40：框架的消息「分支」按钮会带 atSeq；之前 RPC 忽略它，永远整会话
+    // 克隆。带上 atSeq 时走 forkAt，从该条消息处真正分叉。
+    'session.fork': async (payload) => {
+      const sessionId = String(payload?.sessionId ?? '')
+      const atSeq =
+        typeof payload?.atSeq === 'number' && Number.isFinite(payload.atSeq)
+          ? Math.max(0, Math.floor(payload.atSeq))
+          : undefined
+      return atSeq === undefined ? sessions.fork(sessionId) : sessions.forkAt(sessionId, atSeq)
+    },
     // ---------------------------------------------------------- session 访问模式
     // composer 的三档访问模式（仅可查看 / 工作区内修改 / 完全权限）。
     // 读面走 toolPermissions 的会话级 Map；写面同时落 settings 命名空间
@@ -835,6 +863,7 @@ export async function registerAllMethods(deps: {
       String(payload?.id ?? ''),
       {
         ...(typeof payload?.content === 'string' ? { content: payload.content } : {}),
+        ...(typeof payload?.config === 'object' && payload.config !== null ? { config: payload.config } : {}),
       },
     ),
     'session.queue.remove': async (payload) => sessions.queueRemove(
@@ -862,9 +891,21 @@ export async function registerAllMethods(deps: {
       String(payload?.sessionId ?? ''),
       typeof payload?.packId === 'string' && payload.packId.length > 0 ? payload.packId : undefined,
     ),
+    // P5-7：租户信息（进程级隔离；共享进程租户隔离未实现）。
+    'tenant.info': async () => tenantInfo(),
+    // P5-9：advisory 漏洞库同步 / 状态。未配置镜像时返回 no-source，不伪造成功。
+    'advisory.sync': async (payload) => {
+      const service = advisorySync ?? new AdvisorySyncService()
+      return service.sync(payload?.force === true)
+    },
+    'advisory.status': async () => {
+      const service = advisorySync ?? new AdvisorySyncService()
+      return service.status()
+    },
     'session.checkpoint': async (payload) => sessions.checkpoint(String(payload?.sessionId ?? '')),
     'session.rollback': async (payload) =>
       sessions.rollback(String(payload?.sessionId ?? ''), String(payload?.checkpointId ?? '')),
+    'session.checkpoints': async (payload) => sessions.checkpoints(String(payload?.sessionId ?? '')),
     'session.attachment': async (payload) => {
       const sessionId = String(payload?.sessionId ?? '')
       const data = typeof payload?.data === 'string' ? payload.data : ''
@@ -872,7 +913,30 @@ export async function registerAllMethods(deps: {
       const mimeType = typeof payload?.mimeType === 'string' ? payload.mimeType : undefined
       return sessions.attachment(sessionId, { data, ...(name === undefined ? {} : { name }), ...(mimeType === undefined ? {} : { mimeType }) })
     },
-    'session.updateQueue': async () => ({ accepted: true }),
+    'session.updateQueue': async (payload) => {
+      // P0-3：框架的 QueueDock 通过这个 RPC 做编辑 / 撤回 / 逐条插话。之前是
+      // 空实现（永远 accepted 但什么也不做），客户端操作静默失效。
+      const sessionId = String(payload?.sessionId ?? '')
+      const itemId = String(payload?.itemId ?? '')
+      const action = payload?.action as
+        | { kind?: unknown; content?: Array<{ type?: unknown; text?: unknown }> }
+        | undefined
+      const kind = action?.kind
+      if (kind === 'edit') {
+        const text = (Array.isArray(action?.content) ? action.content : [])
+          .filter((part): part is { type: 'text'; text: string } => part?.type === 'text' && typeof part.text === 'string')
+          .map((part) => part.text)
+          .join('')
+        sessions.queueUpdate(sessionId, itemId, { content: text })
+      } else if (kind === 'remove') {
+        sessions.queueRemove(sessionId, itemId)
+      } else if (kind === 'steer') {
+        sessions.queueSteer(sessionId, itemId)
+      } else {
+        throw new RpcFailure('bad-request', `unknown queue action "${String(kind)}"`, { sessionId, itemId })
+      }
+      return { accepted: true }
+    },
     'session.cancel': async (payload) => {
       const sessionId = String(payload?.sessionId ?? '')
       // 停止一轮时，若正挂着 ask_user_question，立即按取消落地（发 resolved(cancelled)，
@@ -962,12 +1026,21 @@ export async function registerAllMethods(deps: {
         }
       }
       const { entry, markdown } = await getSkillMarketEntry(source, id, { download: true })
-      if (markdown === undefined || markdown.trim().length === 0) {
-        throw new RpcFailure('bad-request', `技能正文为空：${id}`, { issues: ['empty skill markdown'] })
-      }
+      // 有些市场条目的 README / 正文是空的（ModelScope 的 ReadMeContent 经常为空）。
+      // 以前这里直接报「技能正文为空」，用户装上了一个永远用不了的技能；
+      // 现在回退到条目自带的说明，至少让技能可见、可被模型按需加载。
+      const downloaded = markdown?.trim() ?? ''
+      const body = downloaded.length > 0
+        ? markdown as string
+        : buildSkillMarkdown(entry.name, entry.description, entry.instruction ?? entry.description, {
+            allowedTools: entry.allowed_tools,
+            category: entry.category,
+            tags: entry.tags,
+            version: entry.version,
+          })
       let parsed: ReturnType<typeof parseSkillMarkdown>
       try {
-        parsed = parseSkillMarkdown(markdown)
+        parsed = parseSkillMarkdown(body)
       } catch (error) {
         throw new RpcFailure('bad-request', error instanceof Error ? error.message : String(error), {
           issues: ['invalid skill markdown'],
@@ -977,7 +1050,7 @@ export async function registerAllMethods(deps: {
       if (name.length === 0) throw new RpcFailure('bad-request', 'skill name is required', {})
       // 市场正文原样落盘；用户改了安装名时同步改 frontmatter，避免
       // 「本地技能」页显示的名字和目录名对不上。
-      const content = name === parsed.name ? markdown : renameSkillMarkdown(markdown, name)
+      const content = name === parsed.name ? body : renameSkillMarkdown(body, name)
       const written = writeSkillMarkdown(name, content)
       return {
         skill: {
@@ -1151,7 +1224,18 @@ export async function registerAllMethods(deps: {
         (payload?.args ?? {}) as Record<string, unknown>,
       ),
     'mcp.health': async () => mcp.health(),
-
+    // P1-8：交互式 OAuth（authorizationCode + PKCE / device flow）与 token 刷新。
+    'mcp.beginAuth': async (payload) => mcp.beginAuth(String(payload?.id ?? '')),
+    'mcp.completeAuth': async (payload) =>
+      mcp.completeAuth(String(payload?.id ?? ''), {
+        ...(typeof payload?.code === 'string' ? { code: payload.code } : {}),
+        ...(typeof payload?.state === 'string' ? { state: payload.state } : {}),
+        ...(typeof payload?.deviceCode === 'string' ? { deviceCode: payload.deviceCode } : {}),
+        ...(typeof payload?.intervalMs === 'number' ? { intervalMs: payload.intervalMs } : {}),
+        ...(typeof payload?.expiresIn === 'number' ? { expiresIn: payload.expiresIn } : {}),
+      }),
+    'mcp.authStatus': async (payload) => mcp.authStatus(String(payload?.id ?? '')),
+    'mcp.revokeAuth': async (payload) => mcp.revokeAuth(String(payload?.id ?? '')),
     // ---------------------------------------------------------- jobs（Wexora 扩展）
     'job.list': async (payload) => jobs.list(Boolean(payload?.includeFinished ?? payload?.include_finished)),
     // P2-7：任务中心（跨类型统一视图 + 游标分页 + CAS 取消）。
@@ -1182,11 +1266,17 @@ export async function registerAllMethods(deps: {
     'workflow.validate': async (payload) => workflows.validateDefinition(payload?.workflow ?? {}),
     'workflow.save': async (payload) => workflows.save(payload?.workflow ?? {}, Boolean(payload?.overwrite)),
     'workflow.remove': async (payload) => workflows.remove(String(payload?.id ?? '')),
-    'workflow.run': async (payload) => workflows.run(
-      String(payload?.id ?? ''),
-      isRecord(payload?.inputs) ? (payload.inputs as Record<string, unknown>) : {},
-      payload?.sessionId === undefined ? '' : String(payload.sessionId),
-    ),
+    'workflow.run': async (payload) => {
+      // P0-7：UI 触发时可能不带 sessionId；回落到最近活跃的会话，让工作流
+      // 节点里的写 / 执行工具能过执行闸门（否则一律被判「需要审批」）。
+      const requested = payload?.sessionId === undefined ? '' : String(payload.sessionId)
+      const fallback = requested.length > 0 ? requested : (sessions.list().items[0]?.sessionId ?? '')
+      return workflows.run(
+        String(payload?.id ?? ''),
+        isRecord(payload?.inputs) ? (payload.inputs as Record<string, unknown>) : {},
+        fallback,
+      )
+    },
     'workflow.runs': async (payload) => workflows.listRuns(payload?.id === undefined ? undefined : String(payload.id)),
     'workflow.runGet': async (payload) => workflows.getRun(String(payload?.runId ?? '')),
     'workflow.resume': async (payload) => workflows.resume(String(payload?.runId ?? '')),
@@ -1194,6 +1284,8 @@ export async function registerAllMethods(deps: {
     'workflow.rollback': async (payload) =>
       workflows.rollback(String(payload?.id ?? ''), String(payload?.version ?? '')),
     'workflow.runEvents': async (payload) => workflows.events(String(payload?.runId ?? '')),
+    // P5-6：checkpoint 摘要（已完成 / 待执行 / 失败节点），UI 与运维面板用。
+    'workflow.checkpoint': async (payload) => workflows.checkpoint(String(payload?.runId ?? '')),
 
     // ---------------------------------------------------------- 定时调度
     'schedule.list': async () => (scheduler as SchedulerService).list(),
@@ -1325,24 +1417,174 @@ export async function registerAllMethods(deps: {
     },
 
     // ---------------------------------------------------------- agent presets
-    'agentPreset.list': async () => agentPresets.list(),
+    'agentPreset.list': async () => {
+      const roster = agentPresets.list()
+      // 让官方 UI 的 presets.find((p) => p.isDefault) 读到设置里的真实默认值。
+      const defaultId = resolveDefaultAgentPreset(settings, roster.presets)
+      return {
+        ...roster,
+        presets: roster.presets.map((p) => ({ ...p, isDefault: p.id === defaultId })),
+      }
+    },
     'agentPreset.select': async (payload) => {
       const sessionId = String(payload?.sessionId ?? '')
       const selected = agentPresets.select(sessionId, String(payload?.agentPreset ?? ''))
+      // 官方语义：预设创建时固定，宿主拒绝用不同预设接管已存在会话。
+      // 空白会话（history 为空）仍可改；同一预设重复选择是幂等的。
+      const current = sessions.agentPresetOf(sessionId)
+      if (current !== selected.agentPreset && sessions.history(sessionId, { limit: 1 }).events.length > 0) {
+        throw new RpcFailure('agent-preset-locked', '已有消息的会话不能切换 Agent 预设', {
+          sessionId,
+          agentPreset: selected.agentPreset,
+          current: current ?? null,
+        })
+      }
       // agentPresets.select 只校验存在性；真正让会话用上预设的是这里落库，
       // 否则 sessions.agentPresetOf 读到的仍是创建时的旧值。
       sessions.setAgentPreset(sessionId, selected.agentPreset)
       return selected
     },
     'agentPreset.read': async (payload) => agentPresets.read(String(payload?.agentPreset ?? '')),
+    // P1-1 / P1-3：官方 agentPresets 语义（resolve / mount / roots / composeFrom）。
+    'agentPreset.resolve': async (payload) => agentPresets.resolve(String(payload?.agentPreset ?? '')),
+    'agentPreset.config': async (payload) => ({ config: agentPresets.configOf(String(payload?.agentPreset ?? '')) ?? null }),
+    'agentPreset.roots': async () => ({ roots: agentPresets.rootsInfo() }),
+    'agentPreset.authorable': async () => ({ authorable: agentPresets.authorable() }),
+    'agentPreset.mount': async (payload) => agentPresets.mount(
+      String(payload?.sessionId ?? ''),
+      String(payload?.agentPreset ?? ''),
+    ),
+    'agentPreset.composeFrom': async (payload) => {
+      const parent = String(payload?.parentSessionId ?? '')
+      const child = String(payload?.sessionId ?? '')
+      const preset = sessions.agentPresetOf(parent)
+      if (preset === undefined) return { agentPreset: undefined }
+      agentPresets.mount(child, preset)
+      sessions.setAgentPreset(child, preset)
+      return { agentPreset: preset }
+    },
+    'agentPreset.composedPreset': async (payload) => ({ agentPreset: sessions.agentPresetOf(String(payload?.sessionId ?? '')) }),
+    'agentPreset.recompose': async (payload) => {
+      const sessionId = String(payload?.sessionId ?? '')
+      const selected = agentPresets.mount(sessionId, String(payload?.agentPreset ?? ''))
+      if (sessions.history(sessionId, { limit: 1 }).events.length > 0) {
+        throw new RpcFailure('agent-preset-locked', '已有消息的会话不能切换 Agent 预设', {
+          sessionId,
+          agentPreset: selected.agentPreset,
+        })
+      }
+      sessions.setAgentPreset(sessionId, selected.agentPreset)
+      return selected
+    },
+    'agentPreset.validate': async (payload) => {
+      const result = agentPresets.validate(
+        String(payload?.dsl ?? ''),
+        typeof payload?.id === 'string' ? payload.id : undefined,
+      )
+      // P4-16：预设引用的子智能体模板必须存在，否则发布后 task 工具会静默降级。
+      const runtimeIssues = presetRuntimeIssues(result.config)
+      return {
+        ...result,
+        ok: result.ok && runtimeIssues.length === 0,
+        issues: [...result.issues, ...runtimeIssues],
+      }
+    },
+    // P4-16：预设组合运行时（模板 / 工作流 / MCP / 技能 / 并发）。
+    'agentPreset.runtime': async (payload) => {
+      const id = String(payload?.agentPreset ?? '')
+      const config = agentPresets.configOf(id)
+      return { runtime: resolvePresetRuntime(config, id) }
+    },
+    // P1-2 Agent Studio：静态试运行（临时会话 + 最多 3 条 eval）。
+    // 不调用模型，只验证预设挂载、配置解析、工具面与提示词体积，
+    // 因此离线 / 无 provider 时也能给出可执行的诊断结果。
+    'agentPreset.dryRun': async (payload) => {
+      const id = String(payload?.agentPreset ?? '')
+      const document = agentPresets.read(id)
+      const config = document.config
+      const tempId = `preset-dryrun-${Date.now().toString(36)}`
+      sessions.create({ sessionId: tempId, agentPreset: id, title: 'preset dry-run' })
+      let composed: string | undefined
+      let mountDetail = 'session has no preset'
+      try {
+        // 真正走一次 mount：坏预设 / 不兼容预设在这里就会失败。
+        const mounted = agentPresets.mount(tempId, id)
+        sessions.setAgentPreset(tempId, mounted.agentPreset)
+        composed = sessions.agentPresetOf(tempId)
+        mountDetail = composed ?? mountDetail
+      } catch (cause) {
+        mountDetail = cause instanceof Error ? cause.message : String(cause)
+      } finally {
+        sessions.remove(tempId)
+      }
+      const cases = listEvalCases().cases.slice(0, 3).map((item) => ({
+        id: item.id,
+        prompt: item.prompt,
+        expect: item.expect,
+        tags: item.tags ?? [],
+      }))
+      const promptText = (document.content.length > 0 ? document.content : document.composition) || ''
+      const tools = config.tools ?? {}
+      const skills = config.skills ?? {}
+      const mcp = config.mcp ?? {}
+      const limits = config.limits ?? {}
+      const checks = [
+        { id: 'preset-readable', ok: document.broken === undefined, detail: document.broken ?? 'preset readable' },
+        { id: 'preset-mounted', ok: composed === id, detail: mountDetail },
+        { id: 'prompt-present', ok: promptText.trim().length > 0, detail: `${promptText.trim().length} chars` },
+        { id: 'compatibility', ok: agentPresets.list().presets.find((item) => item.id === id)?.compatible !== false, detail: 'minWexoraVersion' },
+        { id: 'eval-cases', ok: cases.length > 0, detail: `${cases.length} case(s)` },
+      ]
+      return {
+        agentPreset: id,
+        preset: document.name ?? id,
+        mounted: composed ?? null,
+        checks,
+        ok: checks.every((item) => item.ok),
+        estimatedPromptTokens: Math.ceil(promptText.length / 4),
+        estimatedEvalTokens: cases.reduce((sum, item) => sum + Math.ceil((item.prompt.length + (item.expect?.length ?? 0)) / 4), 0),
+        tools: { allow: tools.allow ?? [], deny: tools.deny ?? [], requireApproval: tools.requireApproval ?? [] },
+        skills: { include: skills.include ?? [], exclude: skills.exclude ?? [], allowedTools: skills.allowedTools ?? [] },
+        mcp: { servers: mcp.servers ?? [] },
+        plugins: { enabled: config.plugins ?? [] },
+        limits: { maxTurns: limits.maxTurns ?? null, maxCostUsd: limits.maxCostUsd ?? null },
+        evals: cases,
+      }
+    },
     'agentPreset.copy': async (payload) => agentPresets.copy(
       String(payload?.from ?? ''),
       String(payload?.agentPreset ?? ''),
       payload?.name === undefined ? undefined : String(payload.name),
     ),
+    // P0-3：编辑预设正文 / 名称 / 描述（系统预设只读）。
+    'agentPreset.update': async (payload) => agentPresets.update(
+      String(payload?.agentPreset ?? ''),
+      {
+        ...(typeof payload?.name === 'string' ? { name: payload.name } : {}),
+        ...(typeof payload?.description === 'string' ? { description: payload.description } : {}),
+        ...(typeof payload?.content === 'string' ? { content: payload.content } : {}),
+        ...(payload?.config === undefined ? {} : { config: payload.config }),
+      },
+      typeof payload?.by === 'string' ? payload.by : 'user',
+    ),
     'agentPreset.remove': async (payload) => agentPresets.remove(String(payload?.agentPreset ?? '')),
     // P2-4 Agent Studio：发布 / 归档 / 回滚 / 导出 / 导入。
-    'agentPreset.publish': async (payload) => agentPresets.publish(String(payload?.agentPreset ?? ''), typeof payload?.by === 'string' ? payload.by : 'user'),
+    'agentPreset.publish': async (payload) => {
+      const id = String(payload?.agentPreset ?? '')
+      // P2-1：发布门禁。没有通过 live eval 的预设不能发布；
+      // 回滚走 agentPreset.rollback（直接调用服务），不受此门禁影响。
+      if (presetGovernance !== undefined) {
+        const gate = presetGovernance.publishGate(id)
+        if (!gate.ok) {
+          throw new RpcFailure('preset-eval-gate', `预设发布被 eval 门禁拦下：${gate.reason}`, {
+            agentPreset: id,
+            reason: gate.reason,
+            run: gate.run === null ? null : { id: gate.run.id, at: gate.run.at, passRate: gate.run.passRate },
+          })
+        }
+      }
+      return agentPresets.publish(id, typeof payload?.by === 'string' ? payload.by : 'user')
+    },
     'agentPreset.archive': async (payload) => agentPresets.archive(String(payload?.agentPreset ?? ''), typeof payload?.by === 'string' ? payload.by : 'user'),
     'agentPreset.rollback': async (payload) => agentPresets.rollback(
       String(payload?.agentPreset ?? ''),
@@ -1351,6 +1593,78 @@ export async function registerAllMethods(deps: {
     ),
     'agentPreset.export': async (payload) => agentPresets.exportPreset(String(payload?.agentPreset ?? '')),
     'agentPreset.import': async (payload) => agentPresets.importPreset(String(payload?.dsl ?? '')),
+    // ---------------------------------------------------------- P2-1 preset governance
+    'agentPreset.evalSuites': async () => {
+      if (presetGovernance === undefined) throw new RpcFailure('unavailable', '预设治理服务未就绪')
+      return presetGovernance.listSuites()
+    },
+    'agentPreset.evalSuiteSave': async (payload) => {
+      if (presetGovernance === undefined) throw new RpcFailure('unavailable', '预设治理服务未就绪')
+      return presetGovernance.saveSuite({
+        ...(typeof payload?.id === 'string' ? { id: payload.id } : {}),
+        ...(typeof payload?.name === 'string' ? { name: payload.name } : {}),
+        ...(Array.isArray(payload?.cases)
+          ? {
+              cases: payload.cases
+                .filter((item: unknown) => item !== null && typeof item === 'object')
+                .map((item: Record<string, unknown>) => ({
+                  ...(typeof item.id === 'string' ? { id: item.id } : {}),
+                  prompt: String(item.prompt ?? ''),
+                  ...(typeof item.expect === 'string' ? { expect: item.expect } : {}),
+                  ...(Array.isArray(item.tags) ? { tags: item.tags.map((tag: unknown) => String(tag)) } : {}),
+                  ...(item.safety === true ? { safety: true } : {}),
+                })),
+            }
+          : {}),
+        ...(payload?.thresholds !== null && typeof payload?.thresholds === 'object'
+          ? { thresholds: payload.thresholds as Record<string, number> }
+          : {}),
+      })
+    },
+    'agentPreset.evalRun': async (payload) => {
+      if (presetGovernance === undefined) throw new RpcFailure('unavailable', '预设治理服务未就绪')
+      return await presetGovernance.runEval(String(payload?.agentPreset ?? ''), {
+        ...(typeof payload?.suiteId === 'string' && payload.suiteId.length > 0 ? { suiteId: payload.suiteId } : {}),
+        ...(typeof payload?.limit === 'number' ? { limit: payload.limit } : {}),
+      })
+    },
+    'agentPreset.evalRuns': async (payload) => {
+      if (presetGovernance === undefined) throw new RpcFailure('unavailable', '预设治理服务未就绪')
+      return presetGovernance.evalRuns(
+        typeof payload?.agentPreset === 'string' && payload.agentPreset.length > 0 ? payload.agentPreset : undefined,
+        typeof payload?.limit === 'number' ? payload.limit : 20,
+      )
+    },
+    'agentPreset.publishGate': async (payload) => {
+      if (presetGovernance === undefined) throw new RpcFailure('unavailable', '预设治理服务未就绪')
+      return presetGovernance.publishGate(String(payload?.agentPreset ?? ''))
+    },
+    'agentPreset.canarySet': async (payload) => {
+      if (presetGovernance === undefined) throw new RpcFailure('unavailable', '预设治理服务未就绪')
+      const presetId = String(payload?.presetId ?? payload?.agentPreset ?? '')
+      return presetGovernance.setCanary({
+        presetId,
+        ...(typeof payload?.baselinePresetId === 'string' ? { baselinePresetId: payload.baselinePresetId } : {}),
+        percent: Number(payload?.percent ?? 0),
+        ...(payload?.enabled === undefined ? {} : { enabled: payload.enabled === true }),
+        ...(payload?.autoRollback !== null && typeof payload?.autoRollback === 'object'
+          ? { autoRollback: payload.autoRollback as Record<string, number> }
+          : {}),
+      })
+    },
+    'agentPreset.canaryStatus': async (payload) => {
+      if (presetGovernance === undefined) throw new RpcFailure('unavailable', '预设治理服务未就绪')
+      return presetGovernance.canaryStatus(
+        typeof payload?.presetId === 'string' && payload.presetId.length > 0 ? payload.presetId : undefined,
+      )
+    },
+    'agentPreset.telemetry': async (payload) => {
+      if (presetGovernance === undefined) throw new RpcFailure('unavailable', '预设治理服务未就绪')
+      return presetGovernance.telemetry(
+        typeof payload?.presetId === 'string' && payload.presetId.length > 0 ? payload.presetId : undefined,
+        typeof payload?.since === 'number' ? payload.since : undefined,
+      )
+    },
     // P2-2：提示词库（版本 + 发布 + 回滚 + diff）。
     'promptLibrary.list': async () => promptLibrary.list(),
     'promptLibrary.get': async (payload) => ({ pack: promptLibrary.get(String(payload?.id ?? '')) }),
@@ -1384,7 +1698,9 @@ export async function registerAllMethods(deps: {
       Number(payload?.fromVersion ?? 0),
       Number(payload?.toVersion ?? 0),
     ),
-    'agentPreset.openDocument': async () => ({ opened: true }),
+    // P0-2：真正打开预设文档目录；无桌面打开器时返回路径供客户端显示。
+    'agentPreset.openDocument': async (payload) =>
+      agentPresets.openDocument(String(payload?.agentPreset ?? '')),
 
     // ---------------------------------------------------------- goals
     'goal.create': async (payload) => goals.create(

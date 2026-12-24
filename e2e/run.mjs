@@ -137,22 +137,6 @@ test('E09', '工具循环', async () => {
   }
 })
 
-test('E10', '插件安装', async () => {
-  const pluginDir = path.join(DATA, 'e2e-plugin')
-  fs.mkdirSync(pluginDir, { recursive: true })
-  fs.writeFileSync(
-    path.join(pluginDir, 'package.json'),
-    JSON.stringify({ name: 'e2e-plugin', version: '1.0.0', wexora: { host: 'index.js' } }),
-    'utf8',
-  )
-  fs.writeFileSync(path.join(pluginDir, 'index.js'), 'export function apply() {}\n', 'utf8')
-  const result = await call('pluginMarket.install', { source: 'local', path: pluginDir })
-  return {
-    status: result?.value?.entry?.id === 'e2e-plugin' ? 'PASS' : 'FAIL',
-    evidence: JSON.stringify(result).slice(0, 200),
-  }
-})
-
 test('E11', '备份与恢复', async () => {
   await call('backup.create', { label: 'e2e' })
   const listed = await call('backup.list', {})

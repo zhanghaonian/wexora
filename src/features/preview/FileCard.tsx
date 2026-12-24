@@ -138,7 +138,7 @@ export function toneOf(path: string): FileTone {
 export function FileTypeIcon({ path, size = 36 }: { path: string; size?: number }): React.JSX.Element {
   const tone = TONES[toneOf(path)]
   const label = tone.label
-  const fontSize = label.length > 1 ? 7.5 : 10
+  const fontSize = label.length > 3 ? 7 : label.length > 1 ? 9 : 10
   return (
     <svg
       width={size}
@@ -148,8 +148,8 @@ export function FileTypeIcon({ path, size = 36 }: { path: string; size?: number 
       aria-hidden="true"
       className="wx-file-card__glyph"
     >
-      <path d="M7 2.5h11.5L25 9v20.5H7z" fill={tone.color} opacity=".10" />
-      <path d="M18.5 2.5V9H25" stroke={tone.color} strokeWidth="1.3" strokeLinejoin="round" opacity=".55" />
+      <path d="M7 2.5h11.5L25 9v20.5H7z" fill={tone.color} opacity=".16" />
+      <path d="M18.5 2.5V9H25" stroke={tone.color} strokeWidth="1.3" strokeLinejoin="round" opacity=".8" />
       {tone.kind === 'image' && (
         <>
           <rect x="10.5" y="13" width="11" height="9" rx="1.4" stroke={tone.color} strokeWidth="1.3" />
@@ -196,7 +196,7 @@ export interface FileCardProps {
   onOpenExternal?: () => void
   /** 图片缩略图（有则替代类型图标）。 */
   thumbnail?: React.ReactNode
-  /** 悬停遮罩文案；缺省不显示遮罩。 */
+  /** @deprecated 卡片不再显示悬停遮罩，保留字段仅为兼容旧调用。 */
   hint?: string
   /** 覆盖描述行（默认显示大小 / 类型）。 */
   description?: string
@@ -209,7 +209,7 @@ export interface FileCardProps {
 }
 
 export function FileCard(props: FileCardProps): React.JSX.Element {
-  const { path, name, size, onClick, onOpenExternal, thumbnail, hint, description, compact, loading, error, title } = props
+  const { path, name, size, onClick, onOpenExternal, thumbnail, description, compact, loading, error, title } = props
   const displayName = name ?? baseName(path)
   const dot = displayName.lastIndexOf('.')
   const prefix = dot > 0 ? displayName.slice(0, dot) : displayName
@@ -259,7 +259,6 @@ export function FileCard(props: FileCardProps): React.JSX.Element {
           </svg>
         </button>
       )}
-      {hint !== undefined && hint.length > 0 && <span className="wx-file-card__mask">{hint}</span>}
     </div>
   )
 }
@@ -293,10 +292,9 @@ export function DeliverableFileCard(props: {
   sessionId?: string
   onClick?: () => void
   onOpenExternal?: () => void
-  hint?: string
   compact?: boolean
 }): React.JSX.Element {
-  const { path, sessionId, onClick, onOpenExternal, hint, compact } = props
+  const { path, sessionId, onClick, onOpenExternal, compact } = props
   const [size, setSize] = useState<number | undefined>(undefined)
   const [missing, setMissing] = useState(false)
   const [thumb, setThumb] = useState<React.ReactNode>(undefined)
@@ -349,7 +347,6 @@ export function DeliverableFileCard(props: {
       thumbnail={thumb}
       onClick={onClick}
       onOpenExternal={onOpenExternal}
-      hint={hint}
       compact={compact}
       error={missing}
       description={missing ? '文件不存在或无法读取' : undefined}

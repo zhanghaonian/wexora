@@ -284,7 +284,16 @@ export class PlanService {
     items: PlanItem[]
   } {
     const proposal = list(sessionId).at(-1)
-    if (proposal === undefined) return { openSteps: 0, done: 0, total: 0, items: [] }
+    // 只有「已批准」的计划才算未完成步骤：pending（待批准）/ rejected / cancelled
+    // 的计划只是提案，不应让会话进入 stopped 终态，否则每轮都会被误判为「没做完」。
+    if (proposal === undefined || proposal.status !== 'approved') {
+      return {
+        openSteps: 0,
+        done: proposal?.items.length ?? 0,
+        total: proposal?.items.length ?? 0,
+        items: proposal?.items.map((item) => ({ ...item, dependsOn: [...item.dependsOn] })) ?? [],
+      }
+    }
     const done = proposal.items.filter((item) => item.status === 'completed').length
     const open = proposal.items.filter((item) => item.status !== 'completed')
     const focus = open[0]
@@ -500,7 +509,9 @@ export class PlanService {
   ): { item: PlanItem } {
     const id = requireSession(sessionId)
     const proposal = this.get(id, proposalId)
-    this.assertOpen(proposal)
+    // 已批准的计划也要能改状态：模型执行时逐步把条目标成 completed，
+    // 否则计划永远停在「未完成」，回合结束会被误判成 stopped。
+    this.assertEditable(proposal)
     const item = proposal.items.find((row) => row.id === itemId)
     if (item === undefined) {
       throw new RpcFailure('bad-request', `plan item "${itemId}" not found`, { issues: [`plan item "${itemId}" not found`] })
@@ -627,13 +638,24 @@ export class PlanService {
     // 审批帧的 rpcId 必须由服务层指定：客户端回执要原样带回它（框架同款）。
     const rpcId = nextRpcId()
     approval.rpcId = rpcId
+    // P3-38：框架的审批卡只认 `reason` 一个文本字段。把 diff / 影响面 /
+    // 风险并进去，用户在对话里点「允许」前就能看到改了什么，而不是只有
+    // 工具名。完整结构化字段仍走 `approval.pending` RPC（智能体页）。
+    const frameReason = [
+      approval.reason,
+      approval.diff,
+      ...(approval.effects ?? []).map((effect) => `影响：${effect}`),
+      ...(approval.risk === undefined ? [] : [`风险：${approval.risk.risk}（${approval.risk.reason}）`]),
+    ]
+      .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+      .join('\n\n')
     const frame: { type: 'approval/requested'; sessionId: string; approvalId: string; toolName: string; callId?: string; reason?: string } = {
       type: 'approval/requested',
       sessionId,
       approvalId: approval.approvalId,
       toolName: approval.toolName,
       ...(approval.callId === undefined ? {} : { callId: approval.callId }),
-      ...(approval.reason === undefined ? {} : { reason: approval.reason }),
+      ...(frameReason.length === 0 ? {} : { reason: frameReason }),
     }
     eventBus.publish('mux', 'approval/requested', frame, rpcId)
     // 框架的审计对：approval/asked + approval/decided 必须落在会话日志里。
@@ -782,6 +804,39 @@ export class PlanService {
         issues: [`plan "${proposal.id}" is ${proposal.status}`],
       })
     }
+  }
+
+  /** 增删条目只允许 pending；改条目状态（updateItem）pending / approved 都可以。 */
+  private assertEditable(proposal: PlanProposal): void {
+    if (proposal.status !== 'pending' && proposal.status !== 'approved') {
+      throw new RpcFailure('bad-request', `plan "${proposal.id}" is ${proposal.status}; only a pending or approved plan can be updated`, {
+        issues: [`plan "${proposal.id}" is ${proposal.status}`],
+      })
+    }
+  }
+
+  /**
+   * 回合正常结束时把已批准计划里剩下的条目全部标成 completed。
+   * 模型给出最终答复 = 它认为任务已完成；计划清单只是辅助，不能让残留的
+   * pending 条目把会话钉在 stopped 终态里反复「继续」。
+   */
+  completeRemaining(sessionId: string): { completed: number } {
+    const id = requireSession(sessionId)
+    const proposal = list(id).at(-1)
+    if (proposal === undefined || proposal.status !== 'approved') return { completed: 0 }
+    // P0-9：只补完「进行中 / 待办」的条目。blocked 是模型明确报告的阻塞，
+    // 不能因为回合结束就伪造完成——它应该继续以 stopped 终态暴露给用户。
+    const open = proposal.items.filter((item) => item.status !== 'completed' && item.status !== 'blocked')
+    if (open.length === 0) return { completed: 0 }
+    for (const item of open) item.status = 'completed'
+    proposal.updatedAt = Date.now()
+    append(id, 'plan/item', {
+      proposalId: proposal.id,
+      completed: open.length,
+      items: open.map((item) => ({ id: item.id, content: item.content, status: item.status })),
+    })
+    publishProjection(id)
+    return { completed: open.length }
   }
 }
 

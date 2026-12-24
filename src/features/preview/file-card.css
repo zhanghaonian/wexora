@@ -6,10 +6,11 @@
  * ------------------------------------------------------------------ */
 
 .wx-file-card-list {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .wx-file-card {
@@ -17,16 +18,20 @@
   display: flex;
   align-items: stretch;
   box-sizing: border-box;
-  width: 268px;
+  width: 100%;
+  min-width: 0;
   max-width: 100%;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.06));
   border-radius: 8px;
   background: var(--dsw-alias-bg-layer-2, rgba(0, 0, 0, 0.04));
   overflow: hidden;
-  transition: background 200ms var(--dsw-alias-motion-ease-out, ease), box-shadow 200ms ease;
+  transition: border-color 200ms ease, background 200ms ease, box-shadow 200ms ease;
 }
 
 .wx-file-card:hover {
+  border-color: var(--dsw-alias-interactive-border-hover, var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.12)));
   background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.06));
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
 }
 
 .wx-file-card[data-state='error'] {
@@ -146,25 +151,6 @@
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
-.wx-file-card__mask {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(0, 0, 0, 0.5);
-  color: #fff;
-  font-size: 12px;
-  line-height: 18px;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 200ms ease;
-}
-
-.wx-file-card:hover .wx-file-card__mask {
-  opacity: 1;
-}
-
 /* 紧凑形态：工具卡片 / 行内列表用。 */
 .wx-file-card[data-compact] {
   width: auto;
@@ -189,4 +175,25 @@
 .wx-file-card[data-compact] .wx-file-card__desc {
   font-size: 11px;
   line-height: 16px;
+}
+/* 交付物卡片里的改动折叠：默认只显示「查看改动」，点开才渲染 diff。 */
+.wx-deliverable-diff {
+  margin-top: 4px;
+}
+
+.wx-deliverable-diff__toggle {
+  padding: 2px 6px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 18px;
+}
+
+.wx-deliverable-diff__toggle:hover {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover);
 }

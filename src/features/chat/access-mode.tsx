@@ -101,6 +101,9 @@ export function AccessModeChip({ session, connection }: AccessModeProps): React.
   const [mode, setMode] = React.useState<AccessMode>(DEFAULT_MODE)
   const [open, setOpen] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
+  // P3-45：切到「完全权限」前弹风险确认，勾选后才允许提交。
+  const [confirmOpen, setConfirmOpen] = React.useState(false)
+  const [acknowledged, setAcknowledged] = React.useState(false)
 
   React.useEffect(() => {
     if (!sessionId) return
@@ -119,6 +122,16 @@ export function AccessModeChip({ session, connection }: AccessModeProps): React.
   const select = (next: AccessMode): void => {
     setOpen(false)
     if (next === mode) return
+    // P3-45：完全权限先确认，不直接提交。
+    if (next === 'danger-full-access') {
+      setAcknowledged(false)
+      setConfirmOpen(true)
+      return
+    }
+    applyMode(next)
+  }
+
+  const applyMode = (next: AccessMode): void => {
     const rpc = connection?.rpc
     if (rpc === undefined) return
     setBusy(true)
@@ -162,6 +175,25 @@ export function AccessModeChip({ session, connection }: AccessModeProps): React.
             </span>
           </button>
         }
+      />
+      <P.RiskConfirmation
+        open={confirmOpen}
+        title="切换到「完全权限」？"
+        description="完全权限会跳过工具审批，agent 可以直接修改工作区外的文件、执行任意命令、访问网络。只在可信工作区使用。"
+        acknowledgeLabel="我了解风险，仍要切换"
+        cancelLabel="取消"
+        confirmLabel="切换到完全权限"
+        acknowledged={acknowledged}
+        onAcknowledgedChange={setAcknowledged}
+        onCancel={() => {
+          setConfirmOpen(false)
+          setAcknowledged(false)
+        }}
+        onConfirm={() => {
+          setConfirmOpen(false)
+          setAcknowledged(false)
+          applyMode('danger-full-access')
+        }}
       />
     </span>
   )

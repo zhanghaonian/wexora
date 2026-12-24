@@ -42,7 +42,6 @@ jobs:
         run: |
           node scripts/verify-tools.mjs
           node scripts/verify-agent-extras.mjs
-          node scripts/verify-plugin-sandbox.mjs
           node scripts/verify-audit-chain.mjs
           node scripts/verify-git.mjs
           node scripts/verify-tool-sandbox.mjs
@@ -52,8 +51,25 @@ jobs:
           node scripts/verify-p2-mcp.mjs
           node scripts/verify-p4.mjs
 
+      - name: Agent P0-P6 验证（先构建 server）
+        run: |
+          npm run build:server
+          npm run agent-p0:verify
+          npm run agent-p1:verify
+          npm run agent-p2:verify
+          npm run agent-p3:verify
+          npm run agent-p4:verify
+          npm run agent-p5:verify
+          npm run agent-p6:verify
+
       - name: 前端构建（冒烟）
         run: npm run build:web
+
+      # P5-7：每次 PR 输出启动耗时对比。基线 3000ms，超过即失败。
+      - name: 启动性能基线
+        run: |
+          npm run build:server
+          npm run bench:startup
 
   package-smoke:
     name: 打包冒烟（不签名）

@@ -55,7 +55,15 @@ function decryptValue(payload: string, key: Buffer): string | undefined {
 
 export class CredentialsService {
   private readonly file = path.join(ensureDataDir(), 'credentials.json')
-  private key: Buffer = loadOrCreateKey()
+  /**
+   * P5-7：DPAPI 主密钥懒加载。之前字段初始化时就调用 `loadOrCreateKey()`，
+   * 每次启动都要起一次 powershell（~700ms），即使没有任何凭据。
+   */
+  private keyCache: Buffer | undefined
+  private get key(): Buffer {
+    if (this.keyCache === undefined) this.keyCache = loadOrCreateKey()
+    return this.keyCache
+  }
   private values: Record<string, string> = {}
   /** 记录每个 ref 的来源：wire（API 写入）/ env（环境变量）。 */
   private sources: Record<string, string> = {}
@@ -170,7 +178,7 @@ export class CredentialsService {
     const next = randomBytes(32)
     // 走 keyring：优先 DPAPI 信封，不再把明文 key 写回 `.credential-key`。
     storeKey(next)
-    this.key = next
+    this.keyCache = next
     this.persist()
     auditLog.record({ type: 'credential.key-rotated', actor: 'user', outcome: 'ok' })
     return { rotated: true }

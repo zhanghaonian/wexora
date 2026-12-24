@@ -16,8 +16,6 @@ export interface SubagentTemplate {
   description: string
   prompt: string
   tools?: string[]
-  /** P1-8：最大工具循环轮次。 */
-  maxTurns?: number
   /** P1-8：允许写入的目录。 */
   writeScope?: string[]
   /** P1-8：沙箱级别。 */
@@ -100,7 +98,6 @@ export function createSubagentTemplate(input: {
   description?: string
   prompt: string
   tools?: string[]
-  maxTurns?: number
   writeScope?: string[]
   sandbox?: 'none' | 'workspace' | 'full'
 }): SubagentTemplate {
@@ -116,7 +113,6 @@ export function createSubagentTemplate(input: {
     description: String(input.description ?? '').trim(),
     prompt: String(input.prompt).trim(),
     ...(Array.isArray(input.tools) ? { tools: input.tools.filter((tool) => typeof tool === 'string') } : {}),
-    ...(typeof input.maxTurns === 'number' ? { maxTurns: input.maxTurns } : {}),
     ...(Array.isArray(input.writeScope) ? { writeScope: input.writeScope.filter((item) => typeof item === 'string') } : {}),
     ...(input.sandbox === undefined ? {} : { sandbox: input.sandbox }),
     builtin: false,
@@ -124,6 +120,54 @@ export function createSubagentTemplate(input: {
   custom.push(template)
   persist()
   return template
+}
+
+export function getSubagentTemplate(name: string): SubagentTemplate | undefined {
+  return findSubagentTemplate(name)
+}
+
+/** P4-7：更新自定义模板（内置模板只读，返回 undefined）。 */
+export function updateSubagentTemplate(
+  id: string,
+  patch: {
+    name?: string
+    description?: string
+    prompt?: string
+    tools?: string[]
+    writeScope?: string[]
+    sandbox?: 'none' | 'workspace' | 'full'
+  },
+): SubagentTemplate | undefined {
+  const index = custom.findIndex((template) => template.id === id)
+  if (index < 0) return undefined
+  const current = custom[index]
+  const name = patch.name === undefined ? current.name : String(patch.name).trim()
+  if (name.length === 0) throw new Error('template name is required')
+  if (patch.prompt !== undefined && String(patch.prompt).trim().length === 0) {
+    throw new Error('template prompt is required')
+  }
+  const duplicated = listSubagentTemplates().some(
+    (template) => template.id !== id && template.name.toLowerCase() === name.toLowerCase(),
+  )
+  if (duplicated) throw new Error(`template already exists: ${name}`)
+  const next: SubagentTemplate = {
+    ...current,
+    name,
+    ...(patch.description === undefined ? {} : { description: String(patch.description).trim() }),
+    ...(patch.prompt === undefined ? {} : { prompt: String(patch.prompt).trim() }),
+    ...(patch.tools === undefined ? {} : { tools: patch.tools.filter((tool) => typeof tool === 'string') }),
+    ...(patch.writeScope === undefined ? {} : { writeScope: patch.writeScope.filter((item) => typeof item === 'string') }),
+    ...(patch.sandbox === undefined ? {} : { sandbox: patch.sandbox }),
+  }
+  custom[index] = next
+  persist()
+  return next
+}
+
+/** P4-7：校验预设里引用的子智能体模板是否存在。 */
+export function validateTemplateReferences(names: readonly string[]): { ok: boolean; missing: string[] } {
+  const missing = names.filter((name) => findSubagentTemplate(name) === undefined)
+  return { ok: missing.length === 0, missing }
 }
 
 export function removeSubagentTemplate(id: string): boolean {

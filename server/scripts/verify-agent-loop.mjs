@@ -3,13 +3,14 @@
  *
  * 覆盖从真实会话里定位到的三个问题：
  *   1. 模型返回空内容且没有工具调用时，回合不能静默结束（应重试一次）；
- *   2. 步数上限到顶时，用户要能看到提示，而不是只看到一串工具结果；
+ *   2. 工具循环不设步数上限，超过旧 32 步后仍会继续执行到模型给出最终答复；
  *   3. 多行 shell 命令在 Windows 上不能静默只执行第一行。
  *
  * 用法（先构建 server）：
  *   npm run build:server
  *   node server/scripts/verify-agent-loop.mjs
  */
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -57,25 +58,33 @@ function emptyThenAnswerExecutor() {
   }
 }
 
-/** 永远返回一个工具调用，用于触发步数上限。 */
-function alwaysToolExecutor() {
+/** 先连续返回 N 次工具调用，再给出最终答复；用于验证没有步数上限。 */
+function toolThenAnswerExecutor(toolSteps) {
+  let calls = 0
   return {
     chatStream: async function* () {
-      yield { type: 'block-start', index: 0, blockType: 'text' }
-      yield { type: 'text-delta', index: 0, text: '继续' }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: '继续' } }
-      yield {
-        type: 'tool-call-delta',
-        index: 1,
-        id: 'call-loop',
-        name: 'read_file',
-        argumentsDelta: '{"path":"x.txt"}',
+      calls += 1
+      if (calls <= toolSteps) {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: '继续' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: '继续' } }
+        yield {
+          type: 'tool-call-delta',
+          index: 1,
+          id: `call-loop-${calls}`,
+          name: 'read_file',
+          argumentsDelta: '{"path":"x.txt"}',
+        }
+        yield {
+          type: 'block-end',
+          index: 1,
+          block: { type: 'tool-call', id: `call-loop-${calls}`, name: 'read_file', arguments: '{"path":"x.txt"}' },
+        }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
       }
-      yield {
-        type: 'block-end',
-        index: 1,
-        block: { type: 'tool-call', id: 'call-loop', name: 'read_file', arguments: '{"path":"x.txt"}' },
-      }
+      for (const chunk of textChunk('最终答复')) yield chunk
+      yield { type: 'usage', usage: { output_tokens: 3 } }
       yield { type: 'finish', reason: { kind: 'stop' } }
     },
   }
@@ -141,25 +150,30 @@ function enhancements(toolList) {
   check('回合以 completed 收束', events.some((event) => event.type === 'turn/end' && event.data?.reason?.kind === 'completed'))
 }
 
-// ---------------------------------------------------------------- 用例 2：步数上限提示
+// ---------------------------------------------------------------- 用例 2：无步数上限
 
 {
-  const service = new SessionService(alwaysToolExecutor(), enhancements(() => [
+  const service = new SessionService(toolThenAnswerExecutor(40), enhancements(() => [
     { name: 'read_file', description: 'read', inputSchema: { type: 'object' } },
   ]))
-  const { sessionId } = service.create({ title: 'step-cap' })
+  const { sessionId } = service.create({ title: 'no-step-cap' })
   await service.prompt(sessionId, {
-    content: [{ type: 'text', text: '测试步数上限' }],
+    content: [{ type: 'text', text: '测试无步数上限' }],
     provider: 'test',
     model: 'test',
   })
-  const record = await waitForIdle(service, sessionId)
+  const record = await waitForIdle(service, sessionId, 30_000)
   const note = record.events.find(
     (event) =>
       event.type === 'assistant/message' &&
       JSON.stringify(event.data?.message?.content).includes('已到达本轮步骤上限'),
   )
-  check('步数上限发出可见提示', note !== undefined, `steps=${record.turnTiming?.steps}`)
+  check('超过旧 32 步后仍继续执行', (record.turnTiming?.steps ?? 0) >= 41, `steps=${record.turnTiming?.steps}`)
+  check('不再发出步骤上限提示', note === undefined)
+  check(
+    '任务最终以 completed 收束',
+    record.events.some((event) => event.type === 'turn/end' && event.data?.reason?.kind === 'completed'),
+  )
 }
 
 // ---------------------------------------------------------------- 用例 3：多行命令
@@ -179,20 +193,34 @@ function enhancements(toolList) {
     result.isError === true && String(result.content).includes('Windows 的 cmd 不支持多行命令'),
     String(result.content).slice(0, 80),
   )
-  const bashResult = await runWithAccessModeSession('loop-test', () =>
-    registry.run('run_command', { command: 'echo a\necho b', cwd: '.', shell: 'bash' }),
-  )
-  check(
-    'shell:bash 可执行多行命令',
-    bashResult.isError !== true && String(bashResult.content).includes('a') && String(bashResult.content).includes('b'),
-    String(bashResult.content).replace(/\s+/g, ' ').slice(0, 80),
-  )
+  // 本机没有 bash / WSL 时跳过：这是环境问题，不是代码问题。
+  const bashProbe = spawnSync('bash', ['-c', 'echo ok'], { encoding: 'utf8' })
+  if (bashProbe.status === 0 && String(bashProbe.stdout).includes('ok')) {
+    const bashResult = await runWithAccessModeSession('loop-test', () =>
+      registry.run('run_command', { command: 'echo a\necho b', cwd: '.', shell: 'bash' }),
+    )
+    check(
+      'shell:bash 可执行多行命令',
+      bashResult.isError !== true && String(bashResult.content).includes('a') && String(bashResult.content).includes('b'),
+      String(bashResult.content).replace(/\s+/g, ' ').slice(0, 80),
+    )
+  } else {
+    console.log('— shell:bash 跳过（本机无 bash / WSL）')
+  }
 }
 
 /** 只返回工具调用、不写正文，用于验证 UI 进度提示。 */
 function toolOnlyExecutor() {
+  let calls = 0
   return {
     chatStream: async function* () {
+      calls += 1
+      if (calls > 1) {
+        for (const chunk of textChunk('????')) yield chunk
+        yield { type: 'usage', usage: { output_tokens: 3 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+        return
+      }
       yield {
         type: 'tool-call-delta',
         index: 0,

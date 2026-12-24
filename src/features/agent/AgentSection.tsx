@@ -5,7 +5,7 @@
  * 工具权限 / 记忆），数据来自 Wexora 后端（`plan.*` / `task.*` / `tool.*` /
  * `toolPermission.*` / `memory.*`，见 `host.ts`）。
  *
- * 视觉走 `--wx-*`（桥接框架的 `--dsw-*`），与「插件 / 插件市场 / MCP 与技能」
+ * 视觉走 `--wx-*`（桥接框架的 `--dsw-*`），与「智能体 / 机器人 / MCP 与技能」
  * 同一条流：卡片圆角 12、标题 15/22、说明 12.5/19、空态虚线框。
  */
 
@@ -28,6 +28,7 @@ import { TraceTab } from './tabs/TraceTab'
 import { GoalTab } from './tabs/GoalTab'
 import { SubagentsTab } from './tabs/SubagentsTab'
 import { MemoryTab } from './tabs/MemoryTab'
+import { PresetsTab } from './tabs/PresetsTab'
 import {
   AGENT_CSS,
   AgentIcon,
@@ -53,24 +54,33 @@ export interface AgentSectionInjected {
 
 export interface AgentSectionProps extends Partial<AgentSectionInjected> {}
 
-type TabId = 'plans' | 'tasks' | 'goals' | 'subagents' | 'tools' | 'permissions' | 'approvals' | 'audit' | 'backup' | 'workflow' | 'usage' | 'trace' | 'memory' | 'compare' | 'git'
+type TabId = 'plans' | 'tasks' | 'goals' | 'subagents' | 'tools' | 'permissions' | 'approvals' | 'audit' | 'backup' | 'workflow' | 'usage' | 'trace' | 'memory' | 'compare' | 'git' | 'presets'
 
-const TABS: Array<{ id: TabId; key: AgentKey }> = [
-  { id: 'plans', key: 'tabPlans' },
-  { id: 'tasks', key: 'tabTasks' },
-  { id: 'goals', key: 'tabGoals' },
-  { id: 'subagents', key: 'tabSubagents' },
-  { id: 'workflow', key: 'tabWorkflow' },
-  { id: 'git', key: 'tabGit' },
-  { id: 'usage', key: 'tabUsage' },
-  { id: 'compare', key: 'tabCompare' },
-  { id: 'trace', key: 'tabTrace' },
-  { id: 'tools', key: 'tabTools' },
-  { id: 'permissions', key: 'tabPermissions' },
-  { id: 'approvals', key: 'tabApprovals' },
-  { id: 'audit', key: 'tabAudit' },
-  { id: 'backup', key: 'tabBackup' },
-  { id: 'memory', key: 'tabMemory' },
+/** P3-46：标签按「概览 / 行为 / 安全 / 数据」分组，避免平铺（P1-2 起 16 个）。 */
+const GROUPS: ReadonlyArray<{ id: string; label: string }> = [
+  { id: 'overview', label: '概览' },
+  { id: 'behavior', label: '行为' },
+  { id: 'security', label: '安全' },
+  { id: 'data', label: '数据' },
+]
+
+const TABS: Array<{ id: TabId; key: AgentKey; group: string }> = [
+  { id: 'plans', key: 'tabPlans', group: 'overview' },
+  { id: 'tasks', key: 'tabTasks', group: 'overview' },
+  { id: 'goals', key: 'tabGoals', group: 'overview' },
+  { id: 'subagents', key: 'tabSubagents', group: 'overview' },
+  { id: 'workflow', key: 'tabWorkflow', group: 'overview' },
+  { id: 'presets', key: 'tabPresets', group: 'overview' },
+  { id: 'tools', key: 'tabTools', group: 'behavior' },
+  { id: 'permissions', key: 'tabPermissions', group: 'behavior' },
+  { id: 'approvals', key: 'tabApprovals', group: 'behavior' },
+  { id: 'memory', key: 'tabMemory', group: 'behavior' },
+  { id: 'git', key: 'tabGit', group: 'security' },
+  { id: 'audit', key: 'tabAudit', group: 'security' },
+  { id: 'backup', key: 'tabBackup', group: 'security' },
+  { id: 'usage', key: 'tabUsage', group: 'data' },
+  { id: 'compare', key: 'tabCompare', group: 'data' },
+  { id: 'trace', key: 'tabTrace', group: 'data' },
 ]
 
 const noopSubscribe = (): (() => void) => () => {}
@@ -99,19 +109,38 @@ export function AgentSection(props: AgentSectionProps): React.ReactNode {
       </div>
 
       <div className="wx-agent-tabs" role="tablist" aria-label="智能体管理">
-        {TABS.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            role="tab"
-            aria-selected={tab === item.id}
-            className="wx-agent-tab"
-            data-active={tab === item.id}
-            onClick={() => setTab(item.id)}
-          >
-            {t(item.key)}
-          </button>
-        ))}
+        {GROUPS.map((group) => {
+          const items = TABS.filter((item) => item.group === group.id)
+          if (items.length === 0) return null
+          return (
+            <div key={group.id} className="wx-agent-tab-group" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              <span
+                style={{
+                  fontSize: 11,
+                  lineHeight: '20px',
+                  color: 'var(--wx-label-tertiary)',
+                  padding: '0 4px',
+                  flex: 'none',
+                }}
+              >
+                {group.label}
+              </span>
+              {items.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === item.id}
+                  className="wx-agent-tab"
+                  data-active={tab === item.id}
+                  onClick={() => setTab(item.id)}
+                >
+                  {t(item.key)}
+                </button>
+              ))}
+            </div>
+          )
+        })}
       </div>
 
       {host === undefined ? (
@@ -127,7 +156,9 @@ export function AgentSection(props: AgentSectionProps): React.ReactNode {
       ) : tab === 'subagents' ? (
         <SubagentsTab host={host} t={t} sessionId={sessionId} />
       ) : tab === 'workflow' ? (
-        <WorkflowTab host={host} t={t} />
+        <WorkflowTab host={host} t={t} sessionId={sessionId} />
+      ) : tab === 'presets' ? (
+        <PresetsTab host={host} t={t} sessionId={sessionId} />
       ) : tab === 'git' ? (
         <GitTab host={host} t={t} sessionId={sessionId} />
       ) : tab === 'usage' ? (

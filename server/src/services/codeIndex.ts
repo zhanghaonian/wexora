@@ -150,7 +150,7 @@ export interface IndexResult {
 }
 
 /** 建立 / 增量更新索引。 */
-export function indexWorkspace(root: string): IndexResult {
+export async function indexWorkspace(root: string): Promise<IndexResult> {
   const started = Date.now()
   const previous = loadIndex(root)
   const files: string[] = []
@@ -163,7 +163,10 @@ export function indexWorkspace(root: string): IndexResult {
     chunks: [],
   }
   let truncated = false
-  for (const file of files) {
+  for (const [index, file] of files.entries()) {
+    // P2-35：每 50 个文件让出一次事件循环。之前整轮同步读文件，1 万文件
+    // 的索引会把所有会话卡住。
+    if (index > 0 && index % 50 === 0) await new Promise((resolve) => setImmediate(resolve))
     let stat: fs.Stats
     try {
       stat = fs.statSync(file)

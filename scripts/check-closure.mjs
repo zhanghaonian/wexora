@@ -36,11 +36,15 @@ function walk(dir, out) {
 const violations = []
 for (const file of walk(path.join(ROOT, 'server/src'), [])) {
   const text = fs.readFileSync(file, 'utf8')
-  // 只匹配单行内的模块说明符：`[^'"\n]*` 避免把字符串里的 `from'`（如
-  // `'allow-from'`）跨行误判成 import。合法的 import 说明符不会换行。
-  for (const match of text.matchAll(/(?:from|require\()\s*['"]([^'".][^'"\n]*)['"]/g)) {
-    const spec = match[1]
+  // 只匹配真正的 import / export / require 语句。之前的正则匹配任意位置的
+  // `from '...'`，会把 `required: ['from', 'to']` 这种字符串误判成裸模块。
+  const importRe =
+    /(?:^|\n)[ \t]*(?:(?:import|export)\s+(?:[^'"\n]*?\s+from\s+)?['"]([^'"\n]+)['"]|require\(\s*['"]([^'"\n]+)['"]\s*\))/g
+  for (const match of text.matchAll(importRe)) {
+    const spec = match[1] ?? match[2]
+    if (spec === undefined) continue
     if (spec.startsWith('node:')) continue
+    if (spec.startsWith('.')) continue
     const pkg = spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0]
     if (!allowed.has(pkg)) {
       violations.push(`${path.relative(ROOT, file)}: ${spec}`)

@@ -1,5 +1,5 @@
 /**
- * 侧栏「插件 / 插件市场 / MCP 与技能」入口。
+ * 侧栏「智能体 / 机器人 / MCP 与技能」入口。
  *
  * 0.2.3 的侧栏有 `sidebar.panellist` 插槽来放这组导航；本机锁定的
  * 0.1.1-rc.2 侧栏只有 brand / newSession / regionArea(工作区) / footArea，
@@ -36,14 +36,10 @@ const ICON_PANEL_RIGHT =
 const ICON_FOCUS =
   '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true"><path d="M2.33 10.41V13.17C2.33 13.44 2.56 13.67 2.83 13.67H5.5V14.67H2.83C2 14.67 1.33 14 1.33 13.17V10.41H2.33ZM14.67 13.17C14.67 14 14 14.67 13.17 14.67H10.5V13.67H13.17C13.44 13.67 13.67 13.44 13.67 13.17V10.41H14.67V13.17ZM13.17 1.33C14 1.33 14.67 2 14.67 2.83V5.41H13.67V2.83C13.67 2.56 13.44 2.33 13.17 2.33H10.5V1.33H13.17ZM5.5 2.33H2.83C2.56 2.33 2.33 2.56 2.33 2.83V5.41H1.33V2.83C1.33 2 2 1.33 2.83 1.33H5.5V2.33Z" fill="currentColor"/></svg>'
 
-const ICONS: Record<'agent' | 'plugin' | 'market' | 'mcp' | 'bot', string> = {
+const ICONS: Record<'agent' | 'mcp' | 'bot', string> = {
   // 智能体：星形 + 底边（与页面标题图标同一图形）。
   agent:
     '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8 9.3 5l3.2.8-2.3 2.2.5 3.2L8 9.6 5.3 11.2l.5-3.2L3.5 5.8 6.7 5 8 1.8Z"/><path d="M3.5 13.5h9"/></svg>',
-  plugin:
-    '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="1.5" width="5" height="5" rx="1.5"/><rect x="9.5" y="1.5" width="5" height="5" rx="1.5"/><rect x="1.5" y="9.5" width="5" height="5" rx="1.5"/><rect x="9.5" y="9.5" width="5" height="5" rx="1.5"/></svg>',
-  market:
-    '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5.5h12l-1 8.5H3L2 5.5Z"/><path d="M5.5 5.5a2.5 2.5 0 0 1 5 0"/></svg>',
   // 与 Agent Desktop 的 MCP 与技能入口同一图形（烧瓶）。
   mcp:
     '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2v2.5M10 2v2.5M4.5 4.5h7v2.7a3.5 3.5 0 0 1-7 0V4.5Z"/><path d="M8 10.7V14"/></svg>',
@@ -52,11 +48,9 @@ const ICONS: Record<'agent' | 'plugin' | 'market' | 'mcp' | 'bot', string> = {
     '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4.5" width="11" height="8.5" rx="2"/><path d="M8 2v2.5M5.5 8.5h.01M10.5 8.5h.01M6 11h4"/></svg>',
 }
 
-const ITEMS: Array<{ label: string; icon: 'agent' | 'plugin' | 'market' | 'mcp' | 'bot'; page: PageId }> = [
+const ITEMS: Array<{ label: string; icon: 'agent' | 'mcp' | 'bot'; page: PageId }> = [
   { label: '智能体', icon: 'agent', page: 'agent' },
   { label: '机器人', icon: 'bot', page: 'bots' },
-  { label: '插件', icon: 'plugin', page: 'plugins' },
-  { label: '插件市场', icon: 'market', page: 'plugins-market' },
   { label: 'MCP 与技能', icon: 'mcp', page: 'mcp-skills' },
 ]
 

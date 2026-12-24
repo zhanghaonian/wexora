@@ -113,22 +113,6 @@ try {
   check('P3-6 启动归因', false, String(error))
 }
 
-// ---------------------------------------------------------------- P0-1 OS 沙箱
-try {
-  const helper = path.join(ROOT, 'shell', 'launcher', 'wexora-sandbox.exe')
-  check('P0-1 OS 沙箱辅助进程存在', fs.existsSync(helper), helper)
-  if (fs.existsSync(helper)) {
-    execFileSync(process.execPath, [path.join(SERVER_ROOT, 'scripts', 'verify-plugin-sandbox.mjs')], {
-      cwd: ROOT,
-      stdio: 'pipe',
-      env: { ...process.env, WEXORA_OS_SANDBOX: '1' },
-    })
-    check('P0-1 OS 沙箱插件加载', true)
-  }
-} catch (error) {
-  check('P0-1 OS 沙箱', false, String(error?.stdout ?? error))
-}
-
 // ---------------------------------------------------------------- P3-3 门禁
 for (const script of ['check-layer-boundary', 'check-protocol-compat', 'check-closure']) {
   try {

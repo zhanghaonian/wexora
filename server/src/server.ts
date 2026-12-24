@@ -12,12 +12,10 @@
  * 与客户端的 Connection 传输一致。
  */
 import http from 'node:http'
-import type { Duplex } from 'node:stream'
 import { dispatch, hasMethod } from './rpc/router.js'
 import { isClientRequest, type ClientResponse, type RpcResult, type ServerResponse } from './rpc/protocol.js'
 import { eventBus, type EventStream } from './services/events.js'
 import { acceptDownlink, acceptLink, type WsDownlink } from './ws.js'
-import type { PluginWebServerService } from './services/pluginWebServer.js'
 import type { PlanService } from './services/plans.js'
 
 export interface ServerOptions {
@@ -31,11 +29,6 @@ export interface ServerOptions {
    * （仅 Origin 校验），避免破坏现有开发/测试装配。
    */
   token?: string
-  /**
-   * 插件宿主路由表（框架 `webServer` 服务的落点）。所有内置路由未命中时，
-   * 交给它按 exact / 最长前缀 / fallback 匹配；upgrade 同理。
-   */
-  webServer?: PluginWebServerService
   /**
    * 回执落地口：`/api/respond` 收到的 client-response 交给谁处理。
    * 审批帧（`approval/requested`）的 rpcId 必须由服务层登记，
@@ -64,6 +57,13 @@ export interface ServerOptions {
   }
   /** 会话分享（P8-04）：GET /api/share/<token>。 */
   shares?: { get(token: string): { title: string; markdown: string } | undefined }
+  /** P4-15：健康检查扩展（版本 / 依赖状态）。 */
+  health?: {
+    version?: string
+    dependencies?: () => Record<string, unknown>
+    /** P5-4：深度探针（磁盘水位 / 插件健康 / 调度器 / 模型就绪）。 */
+    probes?: () => Promise<Record<string, unknown>>
+  }
   /**
    * 终端（右侧面板的 cmd 风格 shell）：WS `/api/terminal`。
    * 由 index.ts 注入，因为要按会话访问模式把关（与 agent 执行命令同一套）。
@@ -226,6 +226,7 @@ function openSse(res: http.ServerResponse, stream: EventStream, since: number): 
 }
 
 export function createServer(options: ServerOptions): http.Server {
+  const startedAt = Date.now()
   const allowed = options.allowedOrigins
   const token = options.token?.trim()
 
@@ -262,7 +263,37 @@ export function createServer(options: ServerOptions): http.Server {
 
     // 健康检查：壳用它确认后端身份（要求 200）。
     if (pathname === '/api/health' && req.method === 'GET') {
-      sendJson(res, 200, { ok: true, service: 'wexora-server', time: Date.now() })
+      // P4-15：live / ready / uptime / 依赖状态。依赖探针抛错不拖垮健康检查。
+      let dependencies: Record<string, unknown> = {}
+      try {
+        dependencies = options.health?.dependencies?.() ?? {}
+      } catch (error) {
+        dependencies = { error: error instanceof Error ? error.message : String(error) }
+      }
+      // P5-4：深度探针。探针失败只标记 degraded，不影响 live / ready。
+      let probes: Record<string, unknown> = {}
+      if (options.health?.probes !== undefined) {
+        try {
+          probes = await options.health.probes()
+        } catch (error) {
+          probes = { error: error instanceof Error ? error.message : String(error) }
+        }
+      }
+      const degraded = Object.values(probes).some(
+        (item) => item !== null && typeof item === 'object' && (item as { ok?: boolean }).ok === false,
+      )
+      sendJson(res, 200, {
+        ok: true,
+        service: 'wexora-server',
+        time: Date.now(),
+        live: true,
+        ready: true,
+        uptimeMs: Date.now() - startedAt,
+        ...(options.health?.version === undefined ? {} : { version: options.health.version }),
+        ...(degraded ? { degraded: true } : {}),
+        dependencies,
+        ...(Object.keys(probes).length === 0 ? {} : { probes }),
+      })
       return
     }
 
@@ -455,16 +486,6 @@ export function createServer(options: ServerOptions): http.Server {
       return
     }
 
-    // 插件宿主路由：内置 RPC / SSE / health 都未命中后，交给 webServer 的
-    // 注册表（exact → 最长前缀 → fallback）。插件路由不覆盖内置端点。
-    if (options.webServer !== undefined) {
-      const handler = options.webServer.match(pathname)
-      if (handler !== null) {
-        await handler(req, res)
-        return
-      }
-    }
-
     res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
     res.end('not found')
     void search
@@ -564,12 +585,6 @@ export function createServer(options: ServerOptions): http.Server {
             if (sessionId !== undefined) terminal.close(sessionId)
           })
         })
-        return
-      }
-      // 插件 upgrade 路由（框架 webServer 的 registerUpgrade）。
-      const upgrade = options.webServer?.matchUpgrade(pathname)
-      if (upgrade !== undefined && upgrade !== null) {
-        void upgrade(req, socket as Duplex, head)
         return
       }
       socket.destroy()

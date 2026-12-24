@@ -36,19 +36,21 @@ import { dataDir } from '../store/paths.js'
 import { isHostAllowed } from '../services/networkPolicy.js'
 import { cacheGet, cacheKey, cacheSet, isCacheableTool } from '../services/toolCache.js'
 import { decodeConsoleOutput } from '../utils/console-output.js'
+import { sandboxArgvFor, shellSpawnCommand } from '../utils/shell.js'
 import { buildToolEnv, mergeToolEnv } from '../services/toolEnv.js'
 import { findSandboxHelper, toolSandboxEnabled } from '../sandbox/helper.js'
 import {
   allowTool,
   checkExecutionGate,
   classifyCommand,
+  currentToolSession,
   currentToolSignal,
   effectivePermissionOf,
   isToolAllowed,
   type PermissionCategory,
 } from '../services/toolPermissions.js'
 import { unifiedDiff } from '../utils/diff.js'
-import { applyChangesAtomically, opsFromEdits, parsePatch } from './patch.js'
+import { applyChangesAtomically, applyOpToText, opsFromEdits, parsePatch } from './patch.js'
 import { validateToolArgs } from './schema.js'
 
 export interface ToolResult {
@@ -436,24 +438,6 @@ interface ShellOutcome {
   truncated: boolean
 }
 
-﻿/**
- * 把「shell + 命令」翻译成 argv，供 `wexora-sandbox.exe` 直接 `CreateProcess`。
- *
- * 返回 undefined 表示该组合无法用 argv 表达（例如 bash / powershell 还没
- * 生成临时脚本），调用方回退到 `shell: true` 的普通 spawn。
- */
-function sandboxArgvFor(
-  shell: 'cmd' | 'bash' | 'powershell',
-  command: string,
-  tempFile: string | undefined,
-): string[] | undefined {
-  if (process.platform !== 'win32') return undefined
-  if (shell === 'cmd') return ['cmd', '/c', command]
-  if (tempFile === undefined) return undefined
-  if (shell === 'bash') return ['bash', tempFile]
-  return ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', tempFile]
-}
-
 /** 执行一条 shell 命令：超时杀进程树，单路输出有上限。 */
 function runShell(
   command: string,
@@ -478,11 +462,11 @@ function runShell(
     if (process.platform === 'win32' && shell === 'bash') {
       tempFile = path.join(os.tmpdir(), `wexora-shell-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sh`)
       fs.writeFileSync(tempFile, command, 'utf8')
-      spawnCommand = `bash "${tempFile}"`
+      spawnCommand = shellSpawnCommand(shell, command, tempFile)
     } else if (process.platform === 'win32' && shell === 'powershell') {
       tempFile = path.join(os.tmpdir(), `wexora-shell-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.ps1`)
       fs.writeFileSync(tempFile, command.replace(/\r?\n/g, '\r\n'), 'utf8')
-      spawnCommand = `powershell -NoProfile -ExecutionPolicy Bypass -File "${tempFile}"`
+      spawnCommand = shellSpawnCommand(shell, command, tempFile)
     } else if (process.platform === 'win32' && /[\r\n]/.test(command)) {
       resolve({
         stdout: '',
@@ -1089,6 +1073,11 @@ export class ToolRegistry implements ToolRunner {
     allowTool(tool.name)
   }
 
+  /** 注销工具（插件卸载 / 禁用时撤掉 contributes.tools 注册的条目）。 */
+  unregister(name: string): boolean {
+    return this.tools.delete(name)
+  }
+
   /** 工具名清单（agent 提示 / 前端展示用）。 */
   list(): Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> {
     return [...this.tools.values()].map((tool) => ({
@@ -1263,6 +1252,44 @@ export class ToolRegistry implements ToolRunner {
         effects.push('edit-file')
       }
       diff = unifiedDiff(before, after).diff
+    } else if (name === 'apply_patch') {
+      // P2-32：apply_patch 是多文件编辑的推荐方式，之前 dryRun 落到 'call'，
+      // 审批卡看不到任何 diff。这里只读计算，不落盘。
+      const root = this.effectiveRoot()
+      const patchText = str(args.patch)
+      let ops: ReturnType<typeof opsFromEdits> = []
+      try {
+        ops = patchText.trim().length > 0 ? parsePatch(patchText).ops : opsFromEdits(args.edits)
+      } catch {
+        ops = []
+      }
+      const byPath = new Map<string, typeof ops>()
+      for (const op of ops) {
+        const list = byPath.get(op.path) ?? []
+        list.push(op)
+        byPath.set(op.path, list)
+      }
+      const diffs: string[] = []
+      for (const [relative, list] of byPath) {
+        let file = ''
+        try {
+          file = resolveWithin(root, relative)
+        } catch {
+          continue
+        }
+        let before = ''
+        try {
+          if (fs.existsSync(file)) before = fs.readFileSync(file, 'utf8')
+        } catch {
+          /* 二进制 / 不可读 */
+        }
+        let after = before
+        for (const op of list) after = applyOpToText(op, after)
+        if (before !== after) diffs.push(unifiedDiff(before, after).diff)
+      }
+      diff = diffs.join('\n')
+      effects.push('apply-patch')
+      target = ops[0]?.path
     } else if (name === 'run_command' || name === 'job_start') {
       const command = str(args.command)
       risk = classifyCommand(command)
@@ -1310,6 +1337,7 @@ export class ToolRegistry implements ToolRunner {
           return {
             output: normalized.output,
             content: normalized.content,
+            ...(normalized.image === undefined ? {} : { image: normalized.image }),
             ...(normalized.isError
               ? { isError: true, error: { code: 'MCP_TOOL_ERROR', message: normalized.content.slice(0, 500) } }
               : {}),
@@ -1371,6 +1399,7 @@ export class ToolRegistry implements ToolRunner {
       },
       run: async (args) => {
         const command = str(args.command).trim()
+        if (command.length === 0) throw new ToolError('INVALID_ARGUMENTS', 'command 不能为空')
         const shell = args.shell === 'bash' || args.shell === 'powershell' ? args.shell : 'cmd'
         if (process.platform === 'win32' && shell === 'cmd' && /[\r\n]/.test(command)) {
           throw new ToolError(
@@ -1378,7 +1407,11 @@ export class ToolRegistry implements ToolRunner {
             'Windows 的 cmd 不支持多行命令（只会执行第一行，且不会报错）。请传 shell:"bash" 或 shell:"powershell"，或先用 write_file 把脚本写入文件。',
           )
         }
-        const job = this.jobs.start(command, str(args.cwd), {
+        // P0-6：后台任务也必须限制在工作区内。之前直接传 args.cwd，缺省落
+        // process.cwd()（服务器目录），等于绕过了工作区边界。
+        const cwd = resolveWithin(this.effectiveRoot(), str(args.cwd) || '.')
+        if (!isDir(cwd)) throw new ToolError('PATH_NOT_FOUND', `工作目录不存在：${cwd}`, { path: str(args.cwd) })
+        const job = this.jobs.start(command, cwd, {
           ...(args.name === undefined ? {} : { name: str(args.name) }),
           ...(args.timeout_ms === undefined ? {} : { timeoutMs: num(args.timeout_ms, 0) }),
           shell,
@@ -1402,12 +1435,15 @@ export class ToolRegistry implements ToolRunner {
 
     this.register({
       name: 'job_output',
-      description: '读取后台任务的输出；可等待其结束。',
+      description:
+        '读取后台任务的输出；可等待其结束。参数: id；tail_bytes（尾部字节数，默认 8000）；' +
+        'since_offset（从上次返回的 next_offset 继续读增量）；wait（等待结束）；timeout_ms。',
       inputSchema: {
         type: 'object',
         properties: {
           id: { type: 'string' },
           tail_bytes: { type: 'number' },
+          since_offset: { type: 'number', description: '从该偏移继续读增量（上次返回的 next_offset）' },
           wait: { type: 'boolean' },
           timeout_ms: { type: 'number' },
         },
@@ -1420,7 +1456,15 @@ export class ToolRegistry implements ToolRunner {
           const output = this.jobs.output(id, 8000)
           return success({ id, status: job.status, exit_code: job.exit_code }, output.text)
         }
-        const output = this.jobs.output(id, args.tail_bytes === undefined ? 8000 : num(args.tail_bytes, 8000))
+        const sinceOffset =
+          typeof args.since_offset === 'number' && Number.isFinite(args.since_offset)
+            ? Math.max(0, Math.floor(args.since_offset))
+            : undefined
+        const output = this.jobs.output(
+          id,
+          args.tail_bytes === undefined ? 8000 : num(args.tail_bytes, 8000),
+          sinceOffset,
+        )
         return success(output, output.text)
       },
     })
@@ -1459,10 +1503,12 @@ export class ToolRegistry implements ToolRunner {
         required: ['id'],
       },
       run: async (args) => {
+        // P0-7：默认用当前工具所属会话，工作流节点里的写 / 执行工具才能过闸门。
+        const sessionId = args.session_id === undefined ? (currentToolSession() ?? '') : str(args.session_id)
         const run = await this.workflows.run(
           str(args.id),
           (args.inputs ?? {}) as Record<string, unknown>,
-          args.session_id === undefined ? '' : str(args.session_id),
+          sessionId,
           currentToolSignal(),
         )
         return success(run, `工作流 ${run.workflowId} ${run.status}`)
@@ -1489,13 +1535,17 @@ export class ToolRegistry implements ToolRunner {
     this.register({
       name: 'read_file',
       description:
-        '读取工作区内纯文本文件。参数: path（相对工作区根）；offset（可选，从第几个字节开始读，默认 0）；' +
-        'max_bytes（可选，默认 200000，上限 1000000）。返回尾部会提示是否截断。',
+        '读取工作区内纯文本文件。两种模式：' +
+        '（1）行号模式（推荐）：start_line（1 起，默认 1）+ max_lines（默认 2000），返回带行号的内容；' +
+        '（2）字节模式：offset + max_bytes（默认 200000，上限 1000000）。' +
+        '返回尾部会提示是否截断，以及续读参数。',
       inputSchema: {
         type: 'object',
         properties: {
           path: { type: 'string', description: '文件路径，相对于工作区根目录' },
-          offset: { type: 'integer', description: '从第几个字节开始读，默认 0', minimum: 0 },
+          start_line: { type: 'integer', description: '行号模式：从第几行开始读（1 起）', minimum: 1 },
+          max_lines: { type: 'integer', description: '行号模式：最多读多少行，默认 2000', minimum: 1 },
+          offset: { type: 'integer', description: '字节模式：从第几个字节开始读，默认 0', minimum: 0 },
           max_bytes: { type: 'integer', description: '本次最多读多少字节，默认 200000', minimum: 1 },
         },
         required: ['path'],
@@ -1504,9 +1554,37 @@ export class ToolRegistry implements ToolRunner {
       run: async (args) => {
         const target = resolveWithin(this.effectiveRoot(), str(args.path))
         if (!isFile(target)) throw new ToolError('FILE_NOT_FOUND', `文件不存在：${target}`, { path: str(args.path) })
+        const size = fs.statSync(target).size
+        const startLine = args.start_line === undefined ? undefined : Math.max(1, Math.floor(num(args.start_line, 1)))
+        if (startLine !== undefined) {
+          // P2-28：行号模式。模型按行定位，字节 offset 既难用又会切断 UTF-8。
+          const maxLines = clamp(num(args.max_lines, 2_000), 1, 20_000)
+          const maxBytes = clamp(num(args.max_bytes, MAX_READ_BYTES), 1, MAX_READ_BYTES)
+          const length = Math.min(size, maxBytes)
+          const buffer = Buffer.alloc(length)
+          const handle = fs.openSync(target, 'r')
+          try {
+            fs.readSync(handle, buffer, 0, length, 0)
+          } finally {
+            fs.closeSync(handle)
+          }
+          if (buffer.includes(0)) throw new ToolError('NOT_A_TEXT_FILE', '二进制文件无法按文本读取；图片请改用 view_image', { path: target })
+          const lines = buffer.toString('utf-8').split(/\r?\n/)
+          const from = Math.min(startLine - 1, Math.max(0, lines.length - 1))
+          const to = Math.min(lines.length, from + maxLines)
+          const selected = lines.slice(from, to)
+          const numbered = selected.map((line, index) => `${from + index + 1}\t${line}`).join('\n')
+          const truncated = to < lines.length || length < size
+          const content = truncated
+            ? `${numbered}\n... (已读 ${from + 1}-${to} 行，共 ${lines.length} 行${length < size ? `；文件 ${size} 字节超过本次上限 ${maxBytes}` : ''}；用 start_line=${to + 1} 续读)`
+            : numbered
+          return success(
+            { path: target, start_line: from + 1, end_line: to, total_lines: lines.length, truncated },
+            content,
+          )
+        }
         const maxBytes = clamp(num(args.max_bytes, DEFAULT_READ_BYTES), 1, MAX_READ_BYTES)
         const offset = Math.max(0, Math.floor(num(args.offset, 0)))
-        const size = fs.statSync(target).size
         const start = Math.min(offset, size)
         const length = Math.min(maxBytes, size - start)
         const buffer = Buffer.alloc(length)
@@ -1525,11 +1603,115 @@ export class ToolRegistry implements ToolRunner {
       },
     })
 
+    // P2-29：文件元数据 / 移动 / 删除。之前删除只能走 apply_patch 的
+    // delete:true，没有重命名 / 移动 / stat，模型只能绕路。
+    this.register({
+      name: 'stat',
+      description:
+        '查看工作区内文件或目录的元数据（大小 / 修改时间 / 类型）。参数: path（相对工作区根）。',
+      inputSchema: {
+        type: 'object',
+        properties: { path: { type: 'string', description: '文件或目录路径' } },
+        required: ['path'],
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const target = resolveWithin(this.effectiveRoot(), str(args.path))
+        let info: fs.Stats
+        try {
+          info = fs.statSync(target)
+        } catch {
+          throw new ToolError('PATH_NOT_FOUND', `路径不存在：${target}`, { path: str(args.path) })
+        }
+        const output = {
+          path: target,
+          type: info.isDirectory() ? 'directory' : info.isFile() ? 'file' : 'other',
+          size: info.size,
+          mtime: info.mtimeMs,
+          ctime: info.ctimeMs,
+        }
+        return success(
+          output,
+          `${output.type} ${target} · ${info.size} 字节 · 修改于 ${new Date(info.mtimeMs).toISOString()}`,
+        )
+      },
+    })
+
+    this.register({
+      name: 'move_file',
+      description:
+        '移动或重命名工作区内的文件 / 目录。参数: from / to（相对工作区根）；overwrite（可选，默认 false）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          from: { type: 'string', description: '源路径' },
+          to: { type: 'string', description: '目标路径' },
+          overwrite: { type: 'boolean', description: '目标已存在时是否覆盖，默认 false' },
+        },
+        required: ['from', 'to'],
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const root = this.effectiveRoot()
+        const from = resolveWithin(root, str(args.from))
+        const to = resolveWithin(root, str(args.to))
+        if (!fs.existsSync(from)) throw new ToolError('PATH_NOT_FOUND', `源路径不存在：${from}`, { path: str(args.from) })
+        assertWriteAllowed(from)
+        assertWriteAllowed(to)
+        if (fs.existsSync(to) && args.overwrite !== true) {
+          throw new ToolError('PATH_EXISTS', `目标已存在：${to}（需要覆盖请传 overwrite=true）`, { path: str(args.to) })
+        }
+        try {
+          fs.mkdirSync(path.dirname(to), { recursive: true })
+          try {
+            fs.renameSync(from, to)
+          } catch {
+            // 跨设备移动：复制 + 删除。
+            fs.cpSync(from, to, { recursive: true })
+            fs.rmSync(from, { recursive: true, force: true })
+          }
+        } catch (error) {
+          throw new ToolError('MOVE_FAILED', error instanceof Error ? error.message : String(error), { from, to })
+        }
+        return success({ from, to }, `已移动到 ${to}`)
+      },
+    })
+
+    this.register({
+      name: 'delete_file',
+      description:
+        '删除工作区内的文件或目录。参数: path（相对工作区根）；recursive（可选，删除目录需要 true）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '要删除的路径' },
+          recursive: { type: 'boolean', description: '删除目录（递归），默认 false' },
+        },
+        required: ['path'],
+        additionalProperties: false,
+      },
+      run: async (args) => {
+        const target = resolveWithin(this.effectiveRoot(), str(args.path))
+        if (!fs.existsSync(target)) throw new ToolError('PATH_NOT_FOUND', `路径不存在：${target}`, { path: str(args.path) })
+        assertWriteAllowed(target)
+        const info = fs.statSync(target)
+        if (info.isDirectory() && args.recursive !== true) {
+          throw new ToolError('NEEDS_RECURSIVE', `目录删除需要 recursive=true：${target}`, { path: str(args.path) })
+        }
+        try {
+          fs.rmSync(target, { recursive: info.isDirectory(), force: false })
+        } catch (error) {
+          throw new ToolError('DELETE_FAILED', error instanceof Error ? error.message : String(error), { path: str(args.path) })
+        }
+        return success({ path: target, deleted: true }, `已删除 ${target}`)
+      },
+    })
+
     this.register({
       name: 'view_image',
       description:
         '读取工作区内的图片（PNG / JPEG / WebP / GIF）并作为图像块回给支持视觉的模型；适合查看设计稿、截图、海报。' +
-        '参数: path（相对工作区根）。单张上限 8MB。',
+        '参数: path（相对工作区根）。单张上限 5MB（Anthropic 的硬上限）。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1542,8 +1724,14 @@ export class ToolRegistry implements ToolRunner {
         const target = resolveWithin(this.effectiveRoot(), str(args.path))
         if (!isFile(target)) throw new ToolError('FILE_NOT_FOUND', `文件不存在：${target}`, { path: str(args.path) })
         const stat = fs.statSync(target)
-        if (stat.size > 8 * 1024 * 1024) {
-          throw new ToolError('IMAGE_TOO_LARGE', `图片超过 8MB 限制：${target}`, { bytes: stat.size })
+        // P2-34：Anthropic 拒绝 >5MB 的图像块；之前允许 8MB，模型会拿到
+        // 一个上游直接报错的结果。这里提前给出可读错误。
+        if (stat.size > 5 * 1024 * 1024) {
+          throw new ToolError(
+            'IMAGE_TOO_LARGE',
+            `图片超过 5MB 限制（${(stat.size / 1024 / 1024).toFixed(1)}MB）：${target}。请先压缩或裁剪后再读。`,
+            { bytes: stat.size },
+          )
         }
         const ext = path.extname(target).toLowerCase()
         const mimeType =
@@ -1594,6 +1782,15 @@ export class ToolRegistry implements ToolRunner {
         }
         // P2-2：走原子写（临时文件 + rename），中途失败不会留下半截文件。
         const append = Boolean(args.append)
+        // P3-42：返回 diff，供对话里的编辑卡展示「改了什么」。
+        let before = ''
+        try {
+          if (fs.existsSync(target)) before = fs.readFileSync(target, 'utf8')
+        } catch {
+          /* 二进制 / 不可读 */
+        }
+        const after = append ? `${before}${content}` : content
+        const diff = before === after ? undefined : unifiedDiff(before, after).diff
         try {
           applyChangesAtomically(this.effectiveRoot(), [
             append ? { path: str(args.path), append: content } : { path: str(args.path), content },
@@ -1602,8 +1799,8 @@ export class ToolRegistry implements ToolRunner {
           throw new ToolError('WRITE_FAILED', error instanceof Error ? error.message : String(error), { path: target })
         }
         return success(
-          { path: target, bytes, chars: content.length, append },
-          `已写入 ${target}（${content.length} 字符）`,
+          { path: target, bytes, chars: content.length, append, ...(diff === undefined ? {} : { diff }) },
+          `已写入 ${target}（${content.length} 字符）${diff === undefined ? '' : `\n${diff}`}`,
         )
       },
     })
@@ -1652,7 +1849,15 @@ export class ToolRegistry implements ToolRunner {
         } catch (error) {
           throw new ToolError('EDIT_FAILED', error instanceof Error ? error.message : String(error), { path: target })
         }
-        return success({ path: target, replacements: replaceAll ? count : 1 }, `已替换 ${replaceAll ? count : 1} 处内容于 ${target}`)
+        const diff = text === updated ? undefined : unifiedDiff(text, updated).diff
+        return success(
+          {
+            path: target,
+            replacements: replaceAll ? count : 1,
+            ...(diff === undefined ? {} : { diff }),
+          },
+          `已替换 ${replaceAll ? count : 1} 处内容于 ${target}${diff === undefined ? '' : `\n${diff}`}`,
+        )
       },
     })
 
@@ -1738,6 +1943,7 @@ export class ToolRegistry implements ToolRunner {
           path: { type: 'string', description: '要监视的文件（相对工作区根）' },
           port: { type: 'number', description: '要等待的 TCP 端口' },
           host: { type: 'string', description: '端口所在主机，默认 127.0.0.1' },
+          pid: { type: 'integer', description: '等待该进程退出（进程不存在即成立）' },
           timeout_ms: { type: 'number', description: '超时毫秒，默认 30000' },
           interval_ms: { type: 'number', description: '轮询间隔，默认 500' },
         },
@@ -1748,9 +1954,10 @@ export class ToolRegistry implements ToolRunner {
         const intervalMs = clamp(num(args.interval_ms, 500), 50, 10_000)
         const target = typeof args.path === 'string' && args.path.trim().length > 0 ? resolveWithin(this.effectiveRoot(), args.path) : undefined
         const port = typeof args.port === 'number' ? args.port : undefined
+        const pid = typeof args.pid === 'number' && Number.isFinite(args.pid) ? Math.floor(args.pid) : undefined
         const host = typeof args.host === 'string' && args.host.trim().length > 0 ? args.host.trim() : '127.0.0.1'
-        if (target === undefined && port === undefined) {
-          throw new ToolError('INVALID_ARGUMENTS', 'path 或 port 至少提供一个')
+        if (target === undefined && port === undefined && pid === undefined) {
+          throw new ToolError('INVALID_ARGUMENTS', 'path / port / pid 至少提供一个')
         }
         const started = Date.now()
         const initial = target === undefined ? undefined : statSignature(target)
@@ -1760,12 +1967,19 @@ export class ToolRegistry implements ToolRunner {
             if (next === undefined || initial === undefined) return next !== undefined && initial === undefined
             return next !== initial
           }
-          return portProbe(host, port as number)
+          if (port !== undefined) return portProbe(host, port)
+          // P2-31：进程退出。`kill(pid, 0)` 只探测存在性，不发信号。
+          try {
+            process.kill(pid as number, 0)
+            return false
+          } catch (error) {
+            return (error as NodeJS.ErrnoException).code === 'ESRCH'
+          }
         }
         for (;;) {
           if (await probe()) {
             return success(
-              { waited_ms: Date.now() - started, path: target, port },
+              { waited_ms: Date.now() - started, path: target, port, pid },
               `条件已成立（等待 ${Date.now() - started}ms）`,
             )
           }
@@ -1773,6 +1987,7 @@ export class ToolRegistry implements ToolRunner {
             throw new ToolError('WAIT_TIMEOUT', `等待超时（${timeoutMs}ms）`, {
               path: target,
               port,
+              pid,
               waited_ms: Date.now() - started,
             })
           }
@@ -1982,7 +2197,7 @@ export class ToolRegistry implements ToolRunner {
               'Windows 的 cmd 不支持多行命令。请传 shell:"bash" 或 shell:"powershell"。',
             )
           }
-          const job = this.jobs.start(command, str(args.cwd), {
+          const job = this.jobs.start(command, cwd, {
             ...(args.timeout_ms === undefined ? {} : { timeoutMs: num(args.timeout_ms, 0) }),
             shell,
           })
@@ -2005,6 +2220,11 @@ export class ToolRegistry implements ToolRunner {
         // 成功但无输出：明确告诉模型「执行了、没输出」，避免它把空结果
         // 当成调用失败或静默跳过。
         if (!isError && content.trim().length === 0) content = '（命令执行成功，无输出）'
+        // P2-30：截断必须让模型看见。之前只写在 output.truncated 里，模型
+        // 拿到半截输出却以为命令跑完了。
+        if (outcome.truncated) {
+          content += `\n... (输出已截断，单路上限 ${maxOutput} 字节；需要完整结果请调大 max_output_bytes 或改用 background 任务 + job_output)`
+        }
         return {
           output: {
             command,
@@ -2155,12 +2375,20 @@ function stringify(value: unknown): string {
  * 直接 `JSON.stringify` 会让模型看到一坨协议壳。这里把 text 块拼成正文，
  * image / resource 给可读标记，`isError` 透传成工具级错误。
  */
-export function normalizeMcpResult(result: unknown): { output: unknown; content: string; isError: boolean } {
+export function normalizeMcpResult(result: unknown): {
+  output: unknown
+  content: string
+  isError: boolean
+  image?: { data: string; mimeType: string }
+} {
   if (result === null || typeof result !== 'object') {
     return { output: result, content: stringify(result), isError: false }
   }
   const record = result as Record<string, unknown>
   const parts: string[] = []
+  // P2-34：MCP 图片块之前只变成 `[image mime]` 文本，模型看不到图。
+  // 取第一张图作为图像块回灌（与 view_image 同一路径）。
+  let image: { data: string; mimeType: string } | undefined
   if (Array.isArray(record.content)) {
     for (const item of record.content) {
       if (item === null || typeof item !== 'object') continue
@@ -2168,7 +2396,10 @@ export function normalizeMcpResult(result: unknown): { output: unknown; content:
       if (block.type === 'text' && typeof block.text === 'string') {
         parts.push(block.text)
       } else if (block.type === 'image') {
-        parts.push(`[image ${String(block.mimeType ?? 'unknown')}]`)
+        const data = typeof block.data === 'string' ? block.data : ''
+        const mimeType = typeof block.mimeType === 'string' ? block.mimeType : 'image/png'
+        if (data.length > 0 && image === undefined) image = { data, mimeType }
+        parts.push(`[image ${mimeType}]`)
       } else if (block.type === 'resource') {
         const resource = block.resource as Record<string, unknown> | undefined
         const uri = typeof resource?.uri === 'string' ? resource.uri : ''
@@ -2187,6 +2418,7 @@ export function normalizeMcpResult(result: unknown): { output: unknown; content:
     output: result,
     content: text.length > 0 ? text : stringify(result),
     isError: record.isError === true,
+    ...(image === undefined ? {} : { image }),
   }
 }
 
@@ -2206,12 +2438,18 @@ function groupOf(name: string): string {
   return 'other'
 }
 
+function slugToolName(value: string): string {
+  const cleaned = value.replace(/[^A-Za-z0-9_.-]+/g, '_').replace(/^_+|_+$/g, '')
+  return cleaned.length > 0 ? cleaned : 'unnamed'
+}
+
+/** P1-8?MCP ????????? server ?????????? */
+export function mcpToolPrefix(server: string): string {
+  return `mcp__${slugToolName(server)}__`
+}
+
 function mcpToolName(server: string, tool: string): string {
-  const slug = (value: string): string => {
-    const cleaned = value.replace(/[^A-Za-z0-9_.-]+/g, '_').replace(/^_+|_+$/g, '')
-    return cleaned.length > 0 ? cleaned : 'unnamed'
-  }
-  return `mcp__${slug(server)}__${slug(tool)}`
+  return `${mcpToolPrefix(server)}${slugToolName(tool)}`
 }
 
 

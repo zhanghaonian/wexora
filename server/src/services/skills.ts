@@ -69,6 +69,13 @@ export interface SkillEntry {
 }
 
 /** 技能自带 allowed-tools 的解析结果（见 `SkillService.allowedToolsFor`）。 */
+/** P1-8?Agent ??????????include ???? / exclude ?? / allowedTools ???? */
+export interface SkillPresetSelection {
+  include?: string[]
+  exclude?: string[]
+  allowedTools?: string[]
+}
+
 export interface SkillToolConstraint {
   /**
    * 命中技能里，各技能的 allowed_tools 是否都非空。
@@ -444,9 +451,17 @@ export class SkillService {
    * 注意 `resolveFor` 会返回**所有**命中技能（含未写的），所以判断依据是
    * 全部命中，而不是「写了 allowed_tools 的那部分」。
    */
-  allowedToolsFor(text: string, workspace?: string): SkillToolConstraint {
-    const hits = this.resolveFor(text, workspace)
-    if (hits.length === 0) return { constrained: false, allowed: [], declared: [] }
+  allowedToolsFor(
+    text: string,
+    workspace?: string,
+    selection?: SkillPresetSelection,
+  ): SkillToolConstraint {
+    const hits = this.selectFor(text, workspace, selection)
+    return applyPresetToolSelection(this.constraintForHits(hits), selection?.allowedTools)
+  }
+
+  /** ?????????????????????? */
+  private constraintForHits(hits: SkillRecord[]): SkillToolConstraint {
     const declared = hits
       .map((skill) => ({ name: skill.name, tools: skillToolSet(skill) ?? [] }))
       .filter((item) => item.tools.length > 0)
@@ -462,11 +477,38 @@ export class SkillService {
     return { constrained: true, allowed: intersection, declared }
   }
 
+
   // ------------------------------------------------------------------ 注入
   /** 把命中技能渲染成系统提示片段。 */
-  buildPrompt(text: string, workspace?: string): string {
-    const hits = this.resolveFor(text, workspace).slice(0, MAX_PROMPT_SKILLS)
-    if (hits.length === 0) return ''
+  /**
+   * P1-8?????????
+   *   - exclude ?????????
+   *   - include ???????????????????????????????
+   *   - ??????????????
+   */
+  selectFor(text: string, workspace?: string, selection?: SkillPresetSelection): SkillRecord[] {
+    const hits = this.resolveFor(text, workspace)
+    if (selection === undefined) return hits
+    const include = new Set((selection.include ?? []).map(selectionKey))
+    const exclude = new Set((selection.exclude ?? []).map(selectionKey))
+    const out = hits.filter((skill) => !skillAliases(skill).some((alias) => exclude.has(alias)))
+    if (include.size > 0) {
+      for (const skill of this.list(workspace)) {
+        if (!skill.enabled) continue
+        if (!skillAliases(skill).some((alias) => include.has(alias))) continue
+        if (out.some((item) => item.id === skill.id)) continue
+        out.push(skill)
+      }
+    }
+    return out.filter((skill) => !skillAliases(skill).some((alias) => exclude.has(alias)))
+  }
+
+  buildPrompt(text: string, workspace?: string, selection?: SkillPresetSelection): string {
+    const allHits = this.selectFor(text, workspace, selection)
+    const hits = allHits.slice(0, MAX_PROMPT_SKILLS)
+    // P1-13：没有触发词命中时，给模型一份紧凑的技能目录。之前只注入命中
+    // 技能，模型根本不知道还有哪些技能可用（渐进式披露无从触发）。
+    if (hits.length === 0) return this.buildCatalog(workspace)
     // 渐进式披露（P6-09）：系统提示只放摘要，正文由模型按需调用 `skill` 工具加载。
     const blocks = hits.map((skill) => {
       const head = [`名称：${skill.name}`]
@@ -477,7 +519,7 @@ export class SkillService {
       if (skill.dependencies.length > 0) head.push(`依赖：${skill.dependencies.join(', ')}`)
       return [`## 技能：${skill.name}`, head.join('\n')].join('\n')
     })
-    const suffix = this.resolveFor(text, workspace).length > MAX_PROMPT_SKILLS
+    const suffix = allHits.length > MAX_PROMPT_SKILLS
       ? `\n\n（另有技能未展开，需要时用 skill 工具按名加载）`
       : ''
     return [
@@ -486,6 +528,29 @@ export class SkillService {
       '',
       ...blocks,
     ].join('\n\n') + suffix
+  }
+
+  /**
+   * 全部已启用技能的紧凑目录（名称 + 一句话说明）。
+   *
+   * 没有触发词命中时注入，让模型知道「有哪些技能可以按需加载」。
+   */
+  buildCatalog(workspace?: string, limit = 20): string {
+    const all = this.list(workspace).filter((skill) => skill.enabled)
+    const skills = all.slice(0, limit)
+    if (skills.length === 0) return ''
+    const lines = [
+      '# 可用技能目录',
+      '下面列出全部已启用技能；需要完整步骤时调用 skill 工具按名加载正文。',
+      '',
+    ]
+    for (const skill of skills) {
+      lines.push(`- ${skill.name}：${skill.description.length > 0 ? skill.description : '（无说明）'}`)
+    }
+    if (all.length > limit) {
+      lines.push(`（另有技能未展开，需要时用 skill 工具按名加载）`)
+    }
+    return lines.join('\n')
   }
 
   /** 技能热更新（P6-14）：监听全局技能目录，变化时清缓存。 */
@@ -1105,6 +1170,26 @@ function toRecord(parsed: ParsedSkill, slug: string, skillFile: string, stat: fs
     created_at: now,
     updated_at: now,
   }
+}
+
+function selectionKey(value: string): string {
+  return value.trim().toLowerCase()
+}
+
+function skillAliases(skill: SkillRecord): string[] {
+  return [skill.id, skill.name, path.basename(skill.path, SKILL_FILE), path.basename(path.dirname(skill.path))]
+    .map(selectionKey)
+    .filter((value) => value.length > 0)
+}
+
+function applyPresetToolSelection(
+  base: SkillToolConstraint,
+  allowedTools?: string[],
+): SkillToolConstraint {
+  if (allowedTools === undefined || allowedTools.length === 0) return base
+  const wanted = new Set(allowedTools.map(normalizeToolName))
+  if (!base.constrained) return { constrained: true, allowed: [...wanted], declared: base.declared }
+  return { constrained: true, allowed: base.allowed.filter((name) => wanted.has(name)), declared: base.declared }
 }
 
 function matches(skill: SkillRecord, text: string): boolean {

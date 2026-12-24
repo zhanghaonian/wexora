@@ -8,7 +8,9 @@
  *   - 会话按 server id 缓存，进程退出/失活时重建。
  */
 import fs from 'node:fs'
+import http from 'node:http'
 import path from 'node:path'
+import { createHash, randomBytes } from 'node:crypto'
 import { ensureDataDir } from '../store/paths.js'
 import { McpSession, DEFAULT_TIMEOUT, type McpToolInfo } from '../mcp/client.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
@@ -52,15 +54,65 @@ export interface McpServerView extends Omit<McpServerRecord, 'headers' | 'env'> 
   tool_count: number
 }
 
+export type McpAuthType = 'none' | 'bearer' | 'oauth2' | 'authorizationCode' | 'device'
+
 export interface McpAuth {
-  type: 'none' | 'bearer' | 'oauth2'
+  type: McpAuthType
   /** bearer: credentials ref（如 GITHUB_TOKEN）。 */
   tokenRef?: string
-  /** oauth2 client credentials。 */
+  /** oauth2 client credentials / authorizationCode / device 的 client id。 */
   clientId?: string
   clientSecret?: string
   tokenUrl?: string
   scopes?: string[]
+  /** authorizationCode：授权端点。 */
+  authorizationUrl?: string
+  /** authorizationCode：回调地址（默认 http://127.0.0.1:<随机端口>/oauth/callback）。 */
+  redirectUri?: string
+  /** authorizationCode：是否启用 PKCE（默认 true）。 */
+  pkce?: boolean
+  /** device：设备授权端点（默认由 tokenUrl 推导）。 */
+  deviceAuthorizationUrl?: string
+}
+
+/** P1-8：交互式 OAuth 的 token（含 refresh token）。 */
+export interface McpOAuthToken {
+  accessToken: string
+  refreshToken?: string
+  expiresAt?: number
+  scope?: string
+  tokenType?: string
+}
+
+/** P1-8：beginAuth 的返回（authorizationCode / device 两种形态）。 */
+export interface McpAuthStart {
+  type: 'authorizationCode' | 'device'
+  authUrl?: string
+  redirectUri?: string
+  state?: string
+  deviceCode?: string
+  userCode?: string
+  verificationUri?: string
+  expiresIn?: number
+  intervalMs?: number
+  message: string
+}
+
+interface PendingAuth {
+  serverId: string
+  state: string
+  redirectUri: string
+  createdAt: number
+  verifier?: string
+  timer?: ReturnType<typeof setTimeout>
+  resolve?: (value: { code?: string; error?: string }) => void
+  reject?: (error: Error) => void
+  wait: Promise<{ code?: string; error?: string }>
+}
+
+interface LoopbackServer {
+  server: http.Server
+  port: number
 }
 
 const SECRET_KEYS = /(key|token|secret|auth|password|pass|credential)/i
@@ -85,8 +137,20 @@ export class McpService {
   private readonly file = path.join(ensureDataDir(), 'mcp-servers.json')
   private records: McpServerRecord[] = []
   private readonly sessions = new Map<string, McpSession>()
-  /** OAuth2 client credentials 的 token 缓存：serverId → {token, expiresAt}。 */
-  private readonly oauthTokens = new Map<string, { token: string; expiresAt: number }>()
+  /**
+   * P1-8：OAuth token 缓存（client credentials / authorizationCode / device）。
+   * 落盘到 `mcp-oauth-tokens.json`，重启后仍能刷新。
+   */
+  private readonly oauthTokens = new Map<string, McpOAuthToken>()
+  private readonly tokenFile = path.join(ensureDataDir(), 'mcp-oauth-tokens.json')
+  /** P1-8：进行中的交互式授权（state → pending）。 */
+  private readonly pendingAuth = new Map<string, PendingAuth>()
+  /** P1-8：loopback 回调服务器（authorizationCode 用，懒启动）。 */
+  private loopback: LoopbackServer | undefined
+  /** P1-8：可注入 fetch，便于离线测试。 */
+  private readonly fetchImpl: typeof fetch
+  /** P1-8：打开系统浏览器（默认不打开，由调用方 / UI 决定）。 */
+  private readonly openBrowser: ((url: string) => void) | undefined
   /**
    * P2-10：sampling 处理器（由 index.ts 接到当前会话的模型）。
    * 签名与 MCP `sampling/createMessage` 的 params 一致，返回 MCP 的
@@ -102,8 +166,13 @@ export class McpService {
     private readonly onToolsChanged?: () => void,
     /** 凭据解析（bearer tokenRef）；index.ts 注入 CredentialsService。 */
     private readonly credentials?: { resolve(ref: string | undefined): string | undefined },
+    /** P1-8：测试注入（fetch / 打开浏览器）。 */
+    deps?: { fetch?: typeof fetch; openBrowser?: (url: string) => void },
   ) {
+    this.fetchImpl = deps?.fetch ?? fetch
+    this.openBrowser = deps?.openBrowser
     this.load()
+    this.loadTokens()
   }
 
   /** 工具面变化后通知（重新注册 agent 工具）。 */
@@ -412,8 +481,372 @@ export class McpService {
   }
 
   /** 健康检查（P6-04）：逐个服务器握手 / 列工具（并发，避免串行等待）。 */
+  // ---------------------------------------------------------------- P1-8 OAuth
+
+  /**
+   * 开始交互式授权。
+   *
+   * - `authorizationCode`：起 loopback 回调服务器 + PKCE，返回授权 URL；
+   * - `device`：请求 device authorization，返回 user_code / verification_uri。
+   *
+   * 两种模式都只负责「发起」；token 交换 / 轮询由 `completeAuth` 完成。
+   */
+  async beginAuth(id: string): Promise<McpAuthStart> {
+    const record = this.requireRecord(id)
+    const auth = record.auth
+    if (auth.type === 'authorizationCode') {
+      if (auth.authorizationUrl === undefined || auth.authorizationUrl.trim().length === 0) {
+        throw new Error('authorizationCode 需要 authorizationUrl')
+      }
+      if (auth.tokenUrl === undefined || auth.clientId === undefined) {
+        throw new Error('authorizationCode 需要 tokenUrl 与 clientId')
+      }
+      const loopback = await this.ensureLoopback()
+      const redirectUri = auth.redirectUri ?? loopback.redirectUri
+      const state = randomBytes(24).toString('base64url')
+      const verifier = auth.pkce === false ? undefined : randomBytes(32).toString('base64url')
+      const params = new URLSearchParams({
+        response_type: 'code',
+        client_id: auth.clientId,
+        redirect_uri: redirectUri,
+        state,
+      })
+      if (verifier !== undefined) {
+        params.set('code_challenge', createHash('sha256').update(verifier).digest('base64url'))
+        params.set('code_challenge_method', 'S256')
+      }
+      if (auth.scopes !== undefined && auth.scopes.length > 0) params.set('scope', auth.scopes.join(' '))
+      const separator = auth.authorizationUrl.includes('?') ? '&' : '?'
+      const authUrl = `${auth.authorizationUrl}${separator}${params.toString()}`
+      const pending: PendingAuth = {
+        serverId: id,
+        state,
+        redirectUri,
+        createdAt: Date.now(),
+        ...(verifier === undefined ? {} : { verifier }),
+        wait: Promise.resolve({}),
+      }
+      pending.wait = new Promise<{ code?: string; error?: string }>((resolve, reject) => {
+        pending.resolve = resolve
+        pending.reject = reject
+      })
+      pending.timer = setTimeout(() => {
+        this.pendingAuth.delete(state)
+        pending.reject?.(new Error('OAuth 授权超时（5 分钟）'))
+      }, 5 * 60_000)
+      this.pendingAuth.set(state, pending)
+      // 调用方可能永远不 completeAuth：避免超时 rejection 变成 unhandled。
+      void pending.wait.catch(() => undefined)
+      this.openBrowser?.(authUrl)
+      return {
+        type: 'authorizationCode',
+        authUrl,
+        redirectUri,
+        state,
+        message: '请在浏览器中完成授权；回调到达后调用 mcp.completeAuth 完成 token 交换。',
+      }
+    }
+    if (auth.type === 'device') {
+      const deviceUrl = auth.deviceAuthorizationUrl ?? deriveDeviceAuthorizationUrl(auth.tokenUrl)
+      if (deviceUrl === undefined) throw new Error('device 需要 deviceAuthorizationUrl 或 tokenUrl')
+      if (auth.clientId === undefined) throw new Error('device 需要 clientId')
+      const body = new URLSearchParams({ client_id: auth.clientId })
+      if (auth.scopes !== undefined && auth.scopes.length > 0) body.set('scope', auth.scopes.join(' '))
+      if (auth.clientSecret !== undefined && auth.clientSecret.length > 0) {
+        body.set('client_secret', auth.clientSecret)
+      }
+      const result = await this.tokenRequest(deviceUrl, body)
+      if (!result.ok) throw new Error(`设备授权请求失败：${result.message}`)
+      const deviceCode = asString(result.payload.device_code)
+      const userCode = asString(result.payload.user_code)
+      const verificationUri = asString(result.payload.verification_uri) ?? asString(result.payload.verification_url)
+      if (deviceCode === undefined || userCode === undefined || verificationUri === undefined) {
+        throw new Error('设备授权响应缺少 device_code / user_code / verification_uri')
+      }
+      const intervalMs = Math.max(1, asNumber(result.payload.interval) ?? 5) * 1000
+      const expiresIn = asNumber(result.payload.expires_in) ?? 900
+      const complete = asString(result.payload.verification_uri_complete)
+      this.openBrowser?.(complete ?? `${verificationUri}?user_code=${encodeURIComponent(userCode)}`)
+      return {
+        type: 'device',
+        deviceCode,
+        userCode,
+        verificationUri: complete ?? verificationUri,
+        expiresIn,
+        intervalMs,
+        message: `请在浏览器打开 ${verificationUri} 并输入代码 ${userCode}，然后调用 mcp.completeAuth。`,
+      }
+    }
+    throw new Error(`MCP 服务器「${record.name}」的认证方式不是交互式 OAuth：${record.auth.type}`)
+  }
+
+  /** 完成授权：authorizationCode 交换 code；device 轮询 token 端点。 */
+  async completeAuth(
+    id: string,
+    input: { code?: string; state?: string; deviceCode?: string; intervalMs?: number; expiresIn?: number },
+  ): Promise<{ ok: boolean; scope?: string; expiresAt?: number }> {
+    const record = this.requireRecord(id)
+    if (input.deviceCode !== undefined) {
+      const intervalMs = Math.max(1_000, input.intervalMs ?? 5_000)
+      const deadline = Date.now() + Math.max(30, input.expiresIn ?? 900) * 1000
+      let wait = intervalMs
+      while (Date.now() < deadline) {
+        await delay(wait)
+        const body = new URLSearchParams({
+          grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+          device_code: input.deviceCode,
+          client_id: record.auth.clientId ?? '',
+        })
+        if (record.auth.clientSecret !== undefined) body.set('client_secret', record.auth.clientSecret)
+        const result = await this.tokenRequest(record.auth.tokenUrl ?? '', body)
+        const error = asString(result.payload.error)
+        if (result.ok) {
+          const token = this.storeToken(record, result.payload, 'device')
+          return {
+            ok: true,
+            ...(token.scope === undefined ? {} : { scope: token.scope }),
+            ...(token.expiresAt === undefined ? {} : { expiresAt: token.expiresAt }),
+          }
+        }
+        if (error === 'authorization_pending') continue
+        if (error === 'slow_down') {
+          wait += 5_000
+          continue
+        }
+        throw new Error(`设备授权失败：${error ?? result.message}`)
+      }
+      throw new Error('设备授权超时：请重新调用 mcp.beginAuth')
+    }
+    const pending =
+      (input.state === undefined ? undefined : this.pendingAuth.get(input.state)) ??
+      [...this.pendingAuth.values()].find((item) => item.serverId === id)
+    if (pending === undefined) throw new Error('没有进行中的 OAuth 授权：请先调用 mcp.beginAuth')
+    const result = await pending.wait
+    this.pendingAuth.delete(pending.state)
+    if (pending.timer !== undefined) clearTimeout(pending.timer)
+    if (result.error !== undefined) throw new Error(`OAuth 授权失败：${result.error}`)
+    if (result.code === undefined) throw new Error('OAuth 回调缺少 code')
+    const token = await this.exchangeCode(record, result.code, pending)
+    return { ok: true, ...(token.scope === undefined ? {} : { scope: token.scope }) }
+  }
+
+  /** 当前授权状态（UI 用）。 */
+  authStatus(id: string): {
+    type: McpAuthType
+    authorized: boolean
+    expiresAt?: number
+    scope?: string
+    canRefresh: boolean
+  } {
+    const record = this.requireRecord(id)
+    const token = this.oauthTokens.get(id)
+    const authorized = token !== undefined && (token.expiresAt === undefined || token.expiresAt > Date.now())
+    return {
+      type: record.auth.type,
+      authorized,
+      ...(token?.expiresAt === undefined ? {} : { expiresAt: token.expiresAt }),
+      ...(token?.scope === undefined ? {} : { scope: token.scope }),
+      canRefresh: token?.refreshToken !== undefined,
+    }
+  }
+
+  /** 撤销授权（删除 access / refresh token）。 */
+  revokeAuth(id: string): { revoked: boolean } {
+    const record = this.requireRecord(id)
+    this.oauthTokens.delete(id)
+    this.persistTokens()
+    auditLog.record({
+      type: 'mcp.auth',
+      actor: 'user',
+      target: record.id,
+      outcome: 'ok',
+      data: { action: 'revoke' },
+    })
+    return { revoked: true }
+  }
+
+  private requireRecord(id: string): McpServerRecord {
+    const record = this.records.find((item) => item.id === id)
+    if (record === undefined) throw new Error(`MCP 服务器「${id}」不存在`)
+    return record
+  }
+
+  private async ensureLoopback(): Promise<{ port: number; redirectUri: string }> {
+    if (this.loopback !== undefined) {
+      return {
+        port: this.loopback.port,
+        redirectUri: `http://127.0.0.1:${this.loopback.port}/oauth/callback`,
+      }
+    }
+    const server = http.createServer((request, response) => {
+      void this.handleLoopback(request, response)
+    })
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', () => resolve())
+    })
+    const address = server.address()
+    const port = typeof address === 'object' && address !== null ? address.port : 0
+    this.loopback = { server, port }
+    return { port, redirectUri: `http://127.0.0.1:${port}/oauth/callback` }
+  }
+
+  private async handleLoopback(request: http.IncomingMessage, response: http.ServerResponse): Promise<void> {
+    const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+    if (url.pathname !== '/oauth/callback') {
+      response.statusCode = 404
+      response.end('not found')
+      return
+    }
+    const state = url.searchParams.get('state') ?? ''
+    const pending = this.pendingAuth.get(state)
+    if (pending === undefined) {
+      response.statusCode = 400
+      response.end('unknown state')
+      return
+    }
+    // 不在这里删除：completeAuth 还要按 state 找到 verifier 并交换 code。
+    if (pending.timer !== undefined) clearTimeout(pending.timer)
+    const code = url.searchParams.get('code')
+    const error = url.searchParams.get('error')
+    pending.resolve?.({
+      ...(code === null ? {} : { code }),
+      ...(error === null ? {} : { error }),
+    })
+    response.statusCode = 200
+    response.setHeader('content-type', 'text/html; charset=utf-8')
+    response.end('<h3>授权完成，可以关闭此页面。</h3>')
+  }
+
+  private async exchangeCode(
+    record: McpServerRecord,
+    code: string,
+    pending: PendingAuth,
+  ): Promise<McpOAuthToken> {
+    const body = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      client_id: record.auth.clientId ?? '',
+      redirect_uri: pending.redirectUri,
+    })
+    if (record.auth.clientSecret !== undefined && record.auth.clientSecret.length > 0) {
+      body.set('client_secret', record.auth.clientSecret)
+    }
+    if (pending.verifier !== undefined) body.set('code_verifier', pending.verifier)
+    const result = await this.tokenRequest(record.auth.tokenUrl ?? '', body)
+    if (!result.ok) throw new Error(`OAuth code 交换失败：${result.message}`)
+    return this.storeToken(record, result.payload, 'authorization_code')
+  }
+
+  private async tokenRequest(
+    url: string,
+    body: URLSearchParams,
+  ): Promise<{ ok: boolean; status: number; payload: Record<string, unknown>; message: string }> {
+    if (url.trim().length === 0) throw new Error('OAuth tokenUrl 未配置')
+    const response = await this.fetchImpl(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+      body,
+      signal: AbortSignal.timeout(20_000),
+    })
+    const text = await response.text()
+    let payload: Record<string, unknown> = {}
+    try {
+      const parsed = JSON.parse(text) as unknown
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        payload = parsed as Record<string, unknown>
+      }
+    } catch {
+      /* 非 JSON 响应 */
+    }
+    const detail = asString(payload.error_description) ?? asString(payload.error) ?? text.slice(0, 200)
+    return {
+      ok: response.ok,
+      status: response.status,
+      payload,
+      message: response.ok ? 'ok' : `HTTP ${response.status}${detail.length > 0 ? ` ${detail}` : ''}`,
+    }
+  }
+
+  private storeToken(record: McpServerRecord, payload: Record<string, unknown>, grant: string): McpOAuthToken {
+    const accessToken = asString(payload.access_token)
+    if (accessToken === undefined || accessToken.length === 0) {
+      throw new Error('OAuth token 响应缺少 access_token')
+    }
+    const expiresIn = asNumber(payload.expires_in) ?? 3600
+    const refreshToken = asString(payload.refresh_token)
+    const scope = asString(payload.scope)
+    const tokenType = asString(payload.token_type)
+    const token: McpOAuthToken = {
+      accessToken,
+      expiresAt: Date.now() + Math.max(60, expiresIn - 60) * 1000,
+      ...(refreshToken === undefined ? {} : { refreshToken }),
+      ...(scope === undefined ? {} : { scope }),
+      ...(tokenType === undefined ? {} : { tokenType }),
+    }
+    this.oauthTokens.set(record.id, token)
+    this.persistTokens()
+    auditLog.record({
+      type: 'mcp.auth',
+      actor: 'user',
+      target: record.id,
+      outcome: 'ok',
+      data: { grant },
+    })
+    return token
+  }
+
+  private async ensureOAuthToken(record: McpServerRecord): Promise<McpOAuthToken> {
+    const cached = this.oauthTokens.get(record.id)
+    if (cached !== undefined && (cached.expiresAt === undefined || cached.expiresAt > Date.now())) {
+      return cached
+    }
+    if (cached?.refreshToken !== undefined && record.auth.tokenUrl !== undefined) {
+      const body = new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: cached.refreshToken,
+        client_id: record.auth.clientId ?? '',
+      })
+      if (record.auth.clientSecret !== undefined) body.set('client_secret', record.auth.clientSecret)
+      const result = await this.tokenRequest(record.auth.tokenUrl, body)
+      if (result.ok) return this.storeToken(record, result.payload, 'refresh_token')
+    }
+    throw new Error(`MCP 服务器「${record.name}」需要交互式授权：请先调用 mcp.beginAuth(${record.id})`)
+  }
+
+  private loadTokens(): void {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.tokenFile, 'utf8')) as {
+        tokens?: Record<string, McpOAuthToken>
+      }
+      for (const [id, token] of Object.entries(parsed.tokens ?? {})) {
+        if (typeof token?.accessToken === 'string' && token.accessToken.length > 0) {
+          this.oauthTokens.set(id, token)
+        }
+      }
+    } catch {
+      /* 无 token 文件 */
+    }
+  }
+
+  private persistTokens(): void {
+    safeAtomicWriteFileSync(
+      this.tokenFile,
+      JSON.stringify({ tokens: Object.fromEntries(this.oauthTokens) }),
+      'mcp-oauth',
+    )
+  }
   async health(): Promise<{
-    servers: Array<{ id: string; name: string; ok: boolean; latencyMs: number; tools: number; error?: string }>
+    servers: Array<{
+      id: string
+      name: string
+      ok: boolean
+      latencyMs: number
+      tools: number
+      error?: string
+      /** P1-8：失败后经一次自动重启恢复。 */
+      restarted?: boolean
+    }>
   }> {
     const enabled = this.records.filter((record) => record.enabled)
     const servers = await Promise.all(
@@ -427,16 +860,35 @@ export class McpService {
           record.last_error = ''
           return { id: record.id, name: record.name, ok: true, latencyMs: Date.now() - started, tools: tools.length }
         } catch (error) {
-          record.status = 'error'
-          record.last_error = error instanceof Error ? error.message : String(error)
+          // P1-8：stdio 进程崩溃 / HTTP 连接被回收时自动重启一次。
           this.sessions.delete(record.id)
-          return {
-            id: record.id,
-            name: record.name,
-            ok: false,
-            latencyMs: Date.now() - started,
-            tools: 0,
-            error: record.last_error,
+          await delay(300)
+          try {
+            const session = await this.session(record)
+            const tools = await session.listTools(initializeTimeout(record))
+            record.tools = tools
+            record.status = 'ready'
+            record.last_error = ''
+            return {
+              id: record.id,
+              name: record.name,
+              ok: true,
+              latencyMs: Date.now() - started,
+              tools: tools.length,
+              restarted: true,
+            }
+          } catch (retryError) {
+            record.status = 'error'
+            record.last_error = retryError instanceof Error ? retryError.message : String(retryError)
+            this.sessions.delete(record.id)
+            return {
+              id: record.id,
+              name: record.name,
+              ok: false,
+              latencyMs: Date.now() - started,
+              tools: 0,
+              error: record.last_error,
+            }
           }
         }
       }),
@@ -446,7 +898,7 @@ export class McpService {
     return { servers }
   }
 
-  /** 构造 HTTP 鉴权头（P6-01）。 */
+  /** 构造 HTTP 鉴权头（P6-01 / P1-8）。 */
   private async authHeaders(record: McpServerRecord): Promise<Record<string, string>> {
     if (record.auth.type === 'bearer') {
       const token = this.credentials?.resolve(record.auth.tokenRef)
@@ -454,8 +906,8 @@ export class McpService {
     }
     if (record.auth.type === 'oauth2') {
       const cached = this.oauthTokens.get(record.id)
-      if (cached !== undefined && cached.expiresAt > Date.now()) {
-        return { authorization: `Bearer ${cached.token}` }
+      if (cached !== undefined && (cached.expiresAt === undefined || cached.expiresAt > Date.now())) {
+        return { authorization: `Bearer ${cached.accessToken}` }
       }
       if (record.auth.tokenUrl === undefined || record.auth.clientId === undefined) return {}
       const body = new URLSearchParams({
@@ -466,19 +918,15 @@ export class McpService {
       if (record.auth.scopes !== undefined && record.auth.scopes.length > 0) {
         body.set('scope', record.auth.scopes.join(' '))
       }
-      const response = await fetch(record.auth.tokenUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body,
-        signal: AbortSignal.timeout(15_000),
-      })
-      if (!response.ok) throw new Error(`OAuth2 token 获取失败：HTTP ${response.status}`)
-      const payload = (await response.json()) as { access_token?: unknown; expires_in?: unknown }
-      const token = typeof payload.access_token === 'string' ? payload.access_token : ''
-      if (token.length === 0) throw new Error('OAuth2 token 响应缺少 access_token')
-      const expiresIn = typeof payload.expires_in === 'number' ? payload.expires_in : 3600
-      this.oauthTokens.set(record.id, { token, expiresAt: Date.now() + Math.max(60, expiresIn - 60) * 1000 })
-      return { authorization: `Bearer ${token}` }
+      const result = await this.tokenRequest(record.auth.tokenUrl, body)
+      if (!result.ok) throw new Error(`OAuth2 token 获取失败：${result.message}`)
+      const token = this.storeToken(record, result.payload, 'client_credentials')
+      return { authorization: `Bearer ${token.accessToken}` }
+    }
+    // P1-8：authorizationCode / device —— 过期自动用 refresh_token 续期。
+    if (record.auth.type === 'authorizationCode' || record.auth.type === 'device') {
+      const token = await this.ensureOAuthToken(record)
+      return { authorization: `Bearer ${token.accessToken}` }
     }
     return {}
   }
@@ -489,9 +937,16 @@ export class McpService {
     if (record === undefined) throw new Error(`MCP 服务器「${id}」不存在`)
     try {
       const session = await this.session(record)
+      // 握手成功只说明服务器活着；工具面必须在这里一起拉取并写回，
+      // 否则「连接」后 tools 仍是空数组，collectTools 会跳过它，
+      // agent 永远看不到这个 MCP 的任何工具（市场连接后的典型故障）。
+      const tools = await session.listTools(initializeTimeout(record))
+      record.tools = tools
       record.status = 'ready'
       record.last_error = ''
+      record.updated_at = Date.now() / 1000
       this.persist()
+      this.notifyToolsChanged()
       return { ok: true, server: session.serverInfo }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -630,6 +1085,10 @@ export class McpService {
   async closeAll(): Promise<void> {
     for (const session of this.sessions.values()) await session.close()
     this.sessions.clear()
+    if (this.loopback !== undefined) {
+      await new Promise<void>((resolve) => this.loopback!.server.close(() => resolve()))
+      this.loopback = undefined
+    }
   }
 }
 
@@ -652,14 +1111,47 @@ function delay(ms: number): Promise<void> {
 function normalizeAuth(value: unknown): McpAuth {
   if (value === null || typeof value !== 'object') return { type: 'none' }
   const record = value as Record<string, unknown>
-  const type = record.type === 'bearer' || record.type === 'oauth2' ? record.type : 'none'
+  const type: McpAuthType =
+    record.type === 'bearer' ||
+    record.type === 'oauth2' ||
+    record.type === 'authorizationCode' ||
+    record.type === 'device'
+      ? record.type
+      : 'none'
   return {
     type,
     ...(typeof record.tokenRef === 'string' ? { tokenRef: record.tokenRef } : {}),
     ...(typeof record.clientId === 'string' ? { clientId: record.clientId } : {}),
     ...(typeof record.clientSecret === 'string' ? { clientSecret: record.clientSecret } : {}),
     ...(typeof record.tokenUrl === 'string' ? { tokenUrl: record.tokenUrl } : {}),
+    ...(typeof record.authorizationUrl === 'string' ? { authorizationUrl: record.authorizationUrl } : {}),
+    ...(typeof record.redirectUri === 'string' ? { redirectUri: record.redirectUri } : {}),
+    ...(typeof record.pkce === 'boolean' ? { pkce: record.pkce } : {}),
+    ...(typeof record.deviceAuthorizationUrl === 'string'
+      ? { deviceAuthorizationUrl: record.deviceAuthorizationUrl }
+      : {}),
     ...(Array.isArray(record.scopes) ? { scopes: record.scopes.filter((item): item is string => typeof item === 'string') } : {}),
+  }
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+/** device flow 端点推导：`https://host/token` → `https://host/device_authorization`。 */
+function deriveDeviceAuthorizationUrl(tokenUrl: string | undefined): string | undefined {
+  if (tokenUrl === undefined || tokenUrl.trim().length === 0) return undefined
+  try {
+    const url = new URL(tokenUrl)
+    url.pathname = url.pathname.replace(/\/[^/]*$/, '/device_authorization')
+    url.search = ''
+    return url.toString()
+  } catch {
+    return undefined
   }
 }
 

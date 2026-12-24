@@ -1338,8 +1338,6 @@ async function resolveBackendWithNotify(): Promise<void> {
  */
 interface WexoraState {
   onboardingSeen?: boolean
-  /** 插件市场的本地账本（收藏 / 渠道 / 启用偏好等），端口变化不丢。 */
-  marketState?: unknown
 }
 
 function stateFile(): string {
@@ -1404,10 +1402,6 @@ function bindIpc(): void {
   ipcMain.handle('wexora:onboarding-seen-reset', () => {
     writeState({ onboardingSeen: false })
   })
-  // 插件市场账本：渲染进程 localStorage 会随静态端口变化而清空，由主进程 userData 托管。
-  ipcMain.handle('wexora:market-state', () => readState().marketState ?? null)
-  ipcMain.on('wexora:market-state-set', (_event, state: unknown) => writeState({ marketState: state }))
-
   // 原生选择器：文件夹（工作区选择 / 技能导入）与 ZIP（技能导入）。
   // 选中的路径交后端 RPC（`workspaces.create` / `skillDir.import*`）落盘，壳只负责选择。
   const pickDialog = async (options: Electron.OpenDialogOptions) => {

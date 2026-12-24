@@ -20,7 +20,7 @@ import { ToolsTab } from './ToolsTab'
 import { BotHomePanel } from '@/features/bots/BotHomePanel'
 import { BotRoomView } from '@/features/bots/BotRoomView'
 import { getBotsRuntime } from '@/features/bots/runtime'
-import { ensureProduced, invalidateProduced, producedTurns } from './produced'
+import { ensureProduced, producedTurns } from './produced'
 import { formatSize } from './deliverable-meta'
 import { DeliverableFileCard } from './FileCard'
 import {
@@ -442,8 +442,7 @@ function DeliverablesTab({ sessionId }: { sessionId?: string }): React.JSX.Eleme
         alive = false
       }
     }
-    // 每次进入本页都重新增量扫描（回合结束会作废缓存），保证看到最新一轮的产出。
-    invalidateProduced(sessionId)
+    // 回合结束会作废缓存；这里只做增量扫描，避免长会话每次打开都全量重扫。
     void ensureProduced(sessionId).then(() => {
       if (!alive) return
       setGroups(producedTurns(sessionId))
@@ -479,7 +478,6 @@ function DeliverablesTab({ sessionId }: { sessionId?: string }): React.JSX.Eleme
                 key={path}
                 path={path}
                 sessionId={sessionId}
-                hint="点击预览"
                 onClick={() => openPreviewTab(path, sessionId)}
                 onOpenExternal={() => void openExternally(path)}
               />

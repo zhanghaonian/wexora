@@ -43,5 +43,9 @@ node_modules/
 /e2e/.data/
 /e2e/gate.json
 
+# 启动基准 / 验证脚本的临时数据目录
+/server/scripts/.bench-startup-data/
+/server/scripts/.verify-*/
+
 # Rust 沙箱辅助进程的构建目录
 /shell/sandbox-helper/target/

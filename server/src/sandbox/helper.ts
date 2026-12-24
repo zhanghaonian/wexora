@@ -13,6 +13,10 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export function findSandboxHelper(): string | undefined {
+  // P5-4：沙箱辅助进程是 Windows-only（Job Object）。macOS / Linux 上直接
+  // 返回 undefined，工具回落到普通 spawn；否则打包时放一个占位 exe 会被
+  // 误当成可用沙箱，运行时报错。
+  if (process.platform !== 'win32') return undefined
   const here = path.dirname(fileURLToPath(import.meta.url))
   // `process.resourcesPath` 是 Electron 注入的，Node 类型里没有。
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath

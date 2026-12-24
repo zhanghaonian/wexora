@@ -5,7 +5,7 @@
  *   1. 提供一个容器，把 `uiRenderer` 挂上去（真正的对话 UI 由
  *      dsh-client-ui-conversation / ui-layout / ui-sidebar / ... 渲染）；
  *   2. 显示装配状态与失败清单（未连宿主时框架自己渲染空状态壳）；
- *   3. 顶部应用栏与侧栏「插件 / 插件市场」入口。
+ *   3. 顶部应用栏与侧栏「智能体 / 机器人 / MCP 与技能」入口。
  *
  * 装配逻辑在 `boot.ts`（幂等，StrictMode 安全）。
  */
@@ -18,7 +18,6 @@ import { TopBar } from '@/features/topbar'
 import { Onboarding } from '@/features/onboarding'
 import { SidebarNav } from '@/features/sidebar-nav/SidebarNav'
 import { openWexoraSettings } from '@/features/sidebar-nav/bridge'
-import { openPage } from '@/features/pages/store'
 import { CommandPalette } from './command-palette'
 import { SessionTabs } from './session-tabs'
 import { openSessionById } from './rpc-bridge'
@@ -234,10 +233,6 @@ export function ChatDomain(): React.JSX.Element {
         <Onboarding
           onClose={() => setOnboarding(false)}
           onOpenSettings={() => openWexoraSettings('模型')}
-          onBrowseThemes={() => {
-            setOnboarding(false)
-            openPage('plugins-market')
-          }}
         />
       )}
 

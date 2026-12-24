@@ -21,7 +21,7 @@ export interface ClientPluginDescriptor {
   load: () => Promise<unknown>
 }
 
-export const CLIENT_GRAPH_REV = "wexora-chat-7"
+export const CLIENT_GRAPH_REV = "wexora-chat-8"
 
 export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
   {
@@ -102,8 +102,9 @@ export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
     load: () => import("@deepseek-ai/dsh-client-ui-layout/client"),
   },
   {
-    // Wexora 页面层：把「插件 / 插件市场」做成整片页面（挂 dsh 的 shell.overlay）。
-    // 必须排在 ui-layout 之后 —— 它声明了 shell.overlay 插槽。
+    // Wexora 页面层：把「智能体 / 机器人 / MCP 与技能」做成整片页面
+    // （挂 dsh 的 shell.overlay）。必须排在 ui-layout 之后 —— 它声明了
+    // shell.overlay 插槽。
     id: "@wexora/client-pages",
     inject: ["slots","locale"],
     immediately: false,
@@ -326,9 +327,6 @@ export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
     load: () => import("@deepseek-ai/dsh-client-ui-plan/client"),
   },
   {
-    // 官方「插件」设置分区（dsh-client-ui-settings-plugins /
-    // -plugin-inventory）已有意不注册：按桌面版的形态，插件 / 插件市场
-    // 只在侧栏工作区上方出现（见 @wexora/client-pages），不进设置弹框。
     id: "@deepseek-ai/dsh-client-ui-user-questions",
     inject: ["slots","locale"],
     immediately: false,
@@ -404,6 +402,55 @@ export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
     load: () => import("@deepseek-ai/dsh-client-ui-agent-preset/client"),
   },
   {
+    // 官方「权限预设」：会话级工具权限投影（commandUi / sessions / settingsSchema）。
+    id: "@deepseek-ai/dsh-client-ui-permission-presets",
+    inject: ["commandUi","sessions","slots","locale","connection","remote","settingsScope","settingsSchema"],
+    immediately: false,
+    load: () => import("@deepseek-ai/dsh-client-ui-permission-presets/client"),
+  },
+  {
+    // 官方「目标」条：会话目标进度 + 远程 goals 命名空间。
+    id: "@deepseek-ai/dsh-client-ui-goal",
+    inject: ["slots","sessions","remote","remote.goals","locale"],
+    immediately: false,
+    load: () => import("@deepseek-ai/dsh-client-ui-goal/client"),
+  },
+  {
+    // 官方「轨迹」：会话历史事件回放（sessionHistory 由 connection 提供）。
+    id: "@deepseek-ai/dsh-client-ui-trajectory",
+    inject: ["slots","sessionHistory"],
+    immediately: false,
+    load: () => import("@deepseek-ai/dsh-client-ui-trajectory/client"),
+  },
+  {
+    // 官方「工作流运行」：conversationEvents 注册 + 会话内运行卡片。
+    id: "@deepseek-ai/dsh-client-ui-workflow-run",
+    inject: ["conversationEvents","slots","sessions","locale"],
+    immediately: false,
+    load: () => import("@deepseek-ai/dsh-client-ui-workflow-run/client"),
+  },
+  {
+    // 官方品牌（仅 DSH_CLIENT_BUILD_PROFILE=official 时非空转）。
+    id: "@deepseek-ai/dsh-client-ui-brand-official",
+    inject: ["slots"],
+    immediately: false,
+    load: () => import("@deepseek-ai/dsh-client-ui-brand-official/client"),
+  },
+  {
+    // 目录选择器：浏览器内浏览（workspaces 提供目录列表）。
+    id: "@deepseek-ai/dsh-client-ui-directory-picker-browse",
+    inject: ["slots","workspaces","locale"],
+    immediately: false,
+    load: () => import("@deepseek-ai/dsh-client-ui-directory-picker-browse/client"),
+  },
+  {
+    // 目录选择器：调用宿主原生对话框。
+    id: "@deepseek-ai/dsh-client-ui-directory-picker-native",
+    inject: ["slots","workspaces"],
+    immediately: false,
+    load: () => import("@deepseek-ai/dsh-client-ui-directory-picker-native/client"),
+  },
+  {
     // Wexora 智能体域（src/features/agent）：把 plans / tasks / tools /
     // toolPermissions / memory 五个新域接到客户端装配里。
     // inject 是服务名（connection / locale），不是包名。
@@ -414,20 +461,6 @@ export const UI_CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
       const mod = await import("@/features/agent/client")
       window.__ModuleLoader__?.load({
         id: "@wexora/client-agent",
-        factory: () => mod as unknown as Record<string, unknown>,
-      })
-    },
-  },
-  {
-    // Wexora 插件域（src/features/plugins）。只注册文案；页面在侧栏入口
-    // （src/features/pages）里替换右侧对话区，不进设置弹框。
-    id: "@wexora/client-ui-plugins",
-    inject: ["locale"],
-    immediately: false,
-    load: async () => {
-      const mod = await import("@/features/plugins/client")
-      window.__ModuleLoader__?.load({
-        id: "@wexora/client-ui-plugins",
         factory: () => mod as unknown as Record<string, unknown>,
       })
     },

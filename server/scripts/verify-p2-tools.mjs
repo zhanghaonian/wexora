@@ -182,7 +182,7 @@ try {
   // ---------------------------------------------------------------- P2-5
   write('src/auth.ts', 'export function requireLogin(req) {\n  if (!req.session.user) return 401\n  return next()\n}\n')
   write('src/util.ts', 'export function add(a, b) { return a + b }\n')
-  const indexed = codeIndex.indexWorkspace(root)
+  const indexed = await codeIndex.indexWorkspace(root)
   check('P2-5 索引建立', indexed.chunks > 0, JSON.stringify(indexed))
   const hits = codeIndex.searchWorkspace(root, '登录鉴权 requireLogin', 5)
   check('P2-5 语义检索命中', hits.indexed === true && hits.hits.length > 0 && hits.hits[0]?.path === 'src/auth.ts', JSON.stringify(hits.hits.map((hit) => hit.path)))

@@ -13,13 +13,6 @@ import type { ClientModuleSystem } from '@deepseek-ai/dsh-client-modules/client'
 import { bootWexoraClient } from '@/client/bootstrap'
 import { UI_CLIENT_PLUGINS } from './roster'
 import { getFacade, installModuleSystem } from './module-system'
-import {
-  pluginMarketHostFromApiBase,
-  pluginMarketHostFromConnection,
-  type PluginMarketHost,
-} from '@/features/plugins/market/host'
-import { pluginRuntime } from '@/features/plugins/market/runtime'
-import { ensureClientDependency } from '@/features/plugins/market/clientDependencies'
 
 export interface PluginFailure {
   id: string
@@ -109,19 +102,7 @@ async function doBoot(): Promise<ChatDomainSession> {
     }
   }
 
-  // 5. 插件运行时：把「插件市场」里已安装且启用的浏览器插件真正物化进模块图。
-  //    这些 bundle 不在预载名册里，由 pluginMarket.bundle 取文本后执行注册，
-  //    再经 ClientModuleSystem 的 factory 分支物化并 apply 到同一个 ctx。
-  const connection = ctx.get('connection')
-  const pluginHost =
-    pluginMarketHostFromConnection(connection) ??
-    pluginMarketHostFromApiBase(base.connection.apiBase)
-  pluginRuntime.attach(ctx, modules, pluginHost, ensureClientDependency)
-  void applyInstalledWhenReady(pluginHost).then((ids) => {
-    loaded.push(...ids)
-  })
-
-  // 6. 等待 uiRenderer（ui-renderer 安装好 slot 渲染器后提供）。
+  // 5. 等待 uiRenderer（ui-renderer 安装好 slot 渲染器后提供）。
   const renderer = await waitForService<{ mount(container: HTMLElement): () => void }>(
     ctx,
     'uiRenderer',
@@ -142,7 +123,6 @@ async function doBoot(): Promise<ChatDomainSession> {
     connection: base.connection,
     mount,
     dispose: async () => {
-      pluginRuntime.reset()
       await ctx.fiber.dispose()
     },
   }
@@ -150,49 +130,6 @@ async function doBoot(): Promise<ChatDomainSession> {
 
 interface ServiceScope {
   [key: string]: any
-}
-
-/**
- * 装载已安装插件的浏览器端，后端未就绪时重试。
- *
- * 壳先起窗口再解析后端，boot 早期 `pluginMarket.list` 会拿到静态服务的 503；
- * 只试一次就等于「重启后插件一律不装载，直到手动刷新」。这里先试一次，
- * 失败就等 `wexora:backend-ready`（并挂轮询兜底，信号错过也能恢复）。
- */
-async function applyInstalledWhenReady(host: PluginMarketHost): Promise<string[]> {
-  const attempt = async (): Promise<boolean> => {
-    try {
-      const entries = await host.list()
-      await pluginRuntime.applyInstalled(entries)
-      return true
-    } catch (error) {
-      console.warn(
-        '[wexora] 插件市场清单暂不可用（后端可能仍在启动）：',
-        error instanceof Error ? error.message : String(error),
-      )
-      return false
-    }
-  }
-
-  if (await attempt()) return pluginRuntime.loadedIds()
-
-  const off = window.wexora?.onBackendReady(() => resolveReady())
-  let resolveReady!: () => void
-  const ready = new Promise<void>((resolve) => {
-    resolveReady = resolve
-  })
-  // 兜底：信号错过 / 无桥（浏览器 dev）时 2s 后也要再试。
-  const timer = setTimeout(resolveReady, 2_000)
-  await ready
-  clearTimeout(timer)
-  off?.()
-
-  // 后端就绪后仍可能有一个 RPC 冷启动窗口，轮询几次。
-  for (let i = 0; i < 15; i += 1) {
-    if (await attempt()) break
-    await new Promise((resolve) => setTimeout(resolve, 1_000))
-  }
-  return pluginRuntime.loadedIds()
 }
 
 /** 等待某个服务就绪；超时抛错，避免 UI 无限停在装配态。 */

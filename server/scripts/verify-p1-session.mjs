@@ -120,8 +120,18 @@ try {
   {
     let running = 0
     let maxRunning = 0
+    let parallelCalls = 0
     const parallelExecutor = {
       async *chatStream() {
+        parallelCalls += 1
+        if (parallelCalls > 1) {
+          // 第二步：给出最终答复，让回合正常收束（并发已在第一步测到）。
+          // 没有步数上限后，executor 必须自己结束，否则会一直跑下去。
+          yield { type: 'text-delta', index: 0, text: '完成' }
+          yield { type: 'usage', usage: { output_tokens: 2 } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+          return
+        }
         // 第一步：请求 8 个工具。
         for (let index = 0; index < 8; index += 1) {
           yield { type: 'block-start', index: index + 2, blockType: 'tool-call' }

@@ -17,6 +17,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { ensureDataDir } from '../store/paths.js'
 import { decodeConsoleOutput } from '../utils/console-output.js'
 import { buildToolEnv } from './toolEnv.js'
+import { findSandboxHelper, toolSandboxEnabled } from '../sandbox/helper.js'
+import { sandboxArgvFor, shellSpawnCommand, type ShellKind } from '../utils/shell.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 import type { TaskCenter } from './taskCenter.js'
 
@@ -171,16 +173,17 @@ export class JobService {
     let proc: ChildProcessWithoutNullStreams
     // Windows 的 cmd 会把多行命令截断成第一行；bash / powershell 走临时
     // 脚本文件，换行和引号都安全（与 run_command 的 shell 参数一致）。
+    const shell: ShellKind = opts.shell ?? 'cmd'
     let spawnCommand = trimmed
     let tempFile: string | undefined
-    if (process.platform === 'win32' && opts.shell === 'bash') {
+    if (process.platform === 'win32' && shell === 'bash') {
       tempFile = path.join(this.logDir, `${id}.sh`)
       fs.writeFileSync(tempFile, trimmed, 'utf8')
-      spawnCommand = `bash "${tempFile}"`
-    } else if (process.platform === 'win32' && opts.shell === 'powershell') {
+      spawnCommand = shellSpawnCommand(shell, trimmed, tempFile)
+    } else if (process.platform === 'win32' && shell === 'powershell') {
       tempFile = path.join(this.logDir, `${id}.ps1`)
       fs.writeFileSync(tempFile, trimmed.replace(/\r?\n/g, '\r\n'), 'utf8')
-      spawnCommand = `powershell -NoProfile -ExecutionPolicy Bypass -File "${tempFile}"`
+      spawnCommand = shellSpawnCommand(shell, trimmed, tempFile)
     }
     const cleanupTemp = (): void => {
       if (tempFile === undefined) return
@@ -192,17 +195,30 @@ export class JobService {
       tempFile = undefined
     }
     try {
-      proc = spawn(spawnCommand, [], {
-        cwd: record.cwd,
-        shell: true,
-        windowsHide: true,
-        // POSIX 独立成组：停止时按进程组杀，否则只杀掉 shell，子孙进程
-        // （npm / make / 后台子进程）会继续跑。
-        detached: process.platform !== 'win32',
-        // P0-5：只透传白名单变量，不继承主进程的全部环境变量。
-        env: buildToolEnv(),
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }) as unknown as ChildProcessWithoutNullStreams
+      // P0-6：后台任务与 run_command 走同一套 OS 沙箱。之前 job_start 直接
+      // spawn，绕过了 Job Object 进程树隔离。
+      const sandboxArgv = sandboxArgvFor(shell, trimmed, tempFile)
+      const helper = sandboxArgv === undefined || !toolSandboxEnabled() ? undefined : findSandboxHelper()
+      const childEnv = buildToolEnv()
+      proc =
+        helper === undefined || sandboxArgv === undefined
+          ? (spawn(spawnCommand, [], {
+              cwd: record.cwd,
+              shell: true,
+              windowsHide: true,
+              // POSIX 独立成组：停止时按进程组杀，否则只杀掉 shell，子孙进程
+              // （npm / make / 后台子进程）会继续跑。
+              detached: process.platform !== 'win32',
+              // P0-5：只透传白名单变量，不继承主进程的全部环境变量。
+              env: childEnv,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            }) as unknown as ChildProcessWithoutNullStreams)
+          : (spawn(helper, ['--cwd', record.cwd, '--', ...sandboxArgv], {
+              cwd: record.cwd,
+              windowsHide: true,
+              env: childEnv,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            }) as unknown as ChildProcessWithoutNullStreams)
     } catch (error) {
       cleanupTemp()
       logFile.close()

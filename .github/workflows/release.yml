@@ -1,0 +1,101 @@
+name: Release
+
+# 推送 v* 标签时，自动构建 Windows 安装包并发布到 GitHub Releases。
+# electron-builder 会一并生成 latest.yml 与 *.blockmap，客户端
+# electron-updater 正是靠 latest.yml 检测新版本。
+#
+# 用法：
+#   1. 更新 package.json 的 version（如 0.1.1）
+#   2. git commit -am "chore: release v0.1.1" && git push github main
+#   3. git tag v0.1.1 && git push github v0.1.1
+#
+# 权限：仓库 Settings → Actions → General → Workflow permissions 需选
+#       "Read and write permissions"，让 GITHUB_TOKEN 能创建 Release。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的已有标签（留空则用当前 refs/tags）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: 构建并发布 Windows Release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 校验标签与 package.json 版本一致
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $pkgVersion = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tagVersion = $tag -replace '^v', ''
+          Write-Host "tag=$tag  package.json=$pkgVersion"
+          if ($tagVersion -ne $pkgVersion) {
+            throw "标签版本 ($tagVersion) 与 package.json 版本 ($pkgVersion) 不一致，请先对齐版本号再打标签。"
+          }
+
+      - name: 静态检查与单元测试
+        run: |
+          npm run check
+          npm run test
+
+      - name: 创建 Release 草稿（生成发行说明）
+        shell: pwsh
+        run: |
+          # 先建草稿并自动生成 changelog；electron-builder --publish always
+          # 随后会把安装包与 latest.yml 上传到同一个标签下。
+          $tag = '${{ github.ref_name }}'
+          $args = @('release', 'create', $tag, '--title', "Wexora $tag", '--generate-notes', '--draft')
+          if ($tag -match '-(alpha|beta|rc)') { $args += '--prerelease' }
+          gh @args
+
+      - name: 打包并发布到 GitHub Releases
+        run: npm run dist:publish
+
+      - name: 发布包自检
+        run: npm run verify:dist
+
+      - name: 正式发布 Release
+        shell: pwsh
+        run: gh release edit '${{ github.ref_name }}' --draft=false
+
+      - name: 上传构建产物（排查用）
+        uses: actions/upload-artifact@v4
+        with:
+          name: wexora-release-${{ github.ref_name }}
+          path: |
+            dist/*.exe
+            dist/latest.yml
+            dist/*.blockmap
+          if-no-files-found: warn

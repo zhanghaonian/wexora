@@ -127,9 +127,14 @@ interface BreakerState {
 
 const breakers = new Map<string, BreakerState>()
 
+/** 熔断键：带会话时按会话隔离（P1-26）。 */
+function breakerKey(name: string, sessionId?: string): string {
+  return sessionId === undefined || sessionId.length === 0 ? name : `${sessionId}:${name}`
+}
+
 /** 熔断是否打开。 */
-export function isCircuitOpen(name: string): boolean {
-  const state = breakers.get(name)
+export function isCircuitOpen(name: string, sessionId?: string): boolean {
+  const state = breakers.get(breakerKey(name, sessionId))
   if (state === undefined) return false
   if (state.openUntil > Date.now()) return true
   if (state.openUntil !== 0) {
@@ -141,16 +146,23 @@ export function isCircuitOpen(name: string): boolean {
   return false
 }
 
-/** 记录一次工具结果；连续失败达到阈值打开熔断。 */
-export function recordToolOutcome(name: string, isError: boolean): void {
+/**
+ * 记录一次工具结果；连续失败达到阈值打开熔断。
+ *
+ * P1-26：按会话隔离，且确定性错误（文件不存在 / 参数错误）不计数——
+ * 之前一个会话的缺文件错误会熔断所有会话的该工具。
+ */
+export function recordToolOutcome(name: string, isError: boolean, code?: string, sessionId?: string): void {
+  if (isError && code !== undefined && !TRANSIENT_CODES.has(code)) return
   const now = Date.now()
   const config = configOf(name)
-  const state = breakers.get(name) ?? { failures: 0, windowStart: now, openUntil: 0 }
+  const key = breakerKey(name, sessionId)
+  const state = breakers.get(key) ?? { failures: 0, windowStart: now, openUntil: 0 }
   if (!isError) {
     state.failures = 0
     state.windowStart = now
     state.openUntil = 0
-    breakers.set(name, state)
+    breakers.set(key, state)
     return
   }
   if (now - state.windowStart > config.circuitWindowMs) {
@@ -162,14 +174,20 @@ export function recordToolOutcome(name: string, isError: boolean): void {
     state.openUntil = now + config.circuitOpenMs
     state.failures = 0
   }
-  breakers.set(name, state)
+  breakers.set(key, state)
 }
 
 /** 手动重置熔断（测试 / 管理工具用）。 */
 export function resetCircuit(name?: string): number {
   if (name !== undefined) {
-    breakers.delete(name)
-    return 1
+    let removed = 0
+    for (const key of [...breakers.keys()]) {
+      if (key === name || key.endsWith(`:${name}`)) {
+        breakers.delete(key)
+        removed += 1
+      }
+    }
+    return removed
   }
   const count = breakers.size
   breakers.clear()
@@ -178,8 +196,8 @@ export function resetCircuit(name?: string): number {
 
 /** 当前熔断状态（诊断用）。 */
 export function circuitSnapshot(): Array<{ name: string; failures: number; openUntil: number }> {
-  return [...breakers.entries()].map(([name, state]) => ({
-    name,
+  return [...breakers.entries()].map(([key, state]) => ({
+    name: key,
     failures: state.failures,
     openUntil: state.openUntil,
   }))

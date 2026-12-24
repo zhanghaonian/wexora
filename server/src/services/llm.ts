@@ -96,7 +96,12 @@ export class LlmService {
     const displayName = stored?.displayName ?? builtin?.name ?? provider
     const api = stored?.api ?? builtin?.api ?? 'openai-completions'
     const baseURL = stored?.baseURL ?? builtin?.baseUrl ?? ''
-    const models = stored?.models ?? builtin?.models ?? []
+    // 空数组表示「用户没有显式登记模型」，应回退到内置目录；只有非空数组
+    // 才整体替换。否则「添加提供方只填 API 密钥」会写成 models: []，
+    // 该 route 在模型选择器里凭空消失（用户反馈的「只能显示一个」）。
+    const models = stored?.models !== undefined && stored.models.length > 0
+      ? stored.models
+      : builtin?.models ?? []
     return { displayName, api, baseURL, models }
   }
 
@@ -133,7 +138,9 @@ export class LlmService {
     const stored = this.storedProviders()
     const profile = this.resolveProfile(provider, stored[provider])
     if (profile.models.length === 0) return false
-    const ref = stored[provider]?.apiKeyEnv
+    // 与 resolveRoute 同一条凭据解析链：用户没写 apiKeyEnv 的内置 route
+    // 回退到内置 envKey，否则「已登记 + 环境变量有 key」仍被判为不可用。
+    const ref = stored[provider]?.apiKeyEnv ?? builtinProvider(provider)?.envKey
     if (ref === undefined) return true
     return this.credentials.resolve(ref) !== undefined
   }
@@ -171,13 +178,18 @@ export class LlmService {
     return undefined
   }
 
-  /** llm.models：每个「已登记且可用」的 route 的模型分组。 */
+  /** llm.models：每个「已登记」route 的模型分组。
+   *
+   * 这里不再要求凭据已配置：模型选择器要能把用户登记过的全部 route 与模型
+   * 都列出来（缺密钥的 route 由运行时给出明确错误，而不是在目录里凭空消失）。
+   * 只有「登记了但没有模型」的 route 才进 failures。
+   */
   models(): { groups: ModelProviderGroup[]; failures: ModelCatalogFailure[] } {
     const stored = this.storedProviders()
     const groups: ModelProviderGroup[] = []
     const failures: ModelCatalogFailure[] = []
     for (const entry of this.providers()) {
-      if (!entry.active || !this.isRegistered(entry.provider)) continue
+      if (!this.isRegistered(entry.provider)) continue
       const profile = this.resolveProfile(entry.provider, stored[entry.provider])
       const models: ModelCatalogModel[] = profile.models.map((model) => toCatalogModel(model))
       if (models.length === 0) {

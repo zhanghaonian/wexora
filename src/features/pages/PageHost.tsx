@@ -2,8 +2,9 @@
  * 页面宿主（挂在框架布局的 `shell.overlay` 上）。
  *
  * 有页面时只铺满**右侧对话区**（布局的 centerCol），侧栏与详情列仍在 ——
- * 这是桌面版点侧栏「插件 / 插件市场」的效果：内容直接落在左侧栏右边，
- * 不跳页、没有额外的页面外壳（页标题 / 刷新等由各页自己画，与桌面版一致）。
+ * 这是桌面版点侧栏「智能体 / 机器人 / MCP 与技能」的效果：内容直接落在
+ * 左侧栏右边，不跳页、没有额外的页面外壳（页标题 / 刷新等由各页自己画，
+ * 与桌面版一致）。
  *
  * `shell.overlay` 是绝对定位、`pointer-events:none` 的全局层，其直接子节点
  * `pointer-events:auto`。所以这里按 centerCol 的实测量裁 box：盒子只盖住对话区，
@@ -13,21 +14,15 @@
 
 import React, { useEffect, useState, useSyncExternalStore } from 'react'
 import { getPage, subscribePage } from './store'
-import { PluginsSection } from '@/features/plugins/PluginsSection'
-import { MarketSection } from '@/features/plugins/MarketSection'
 import { McpSkillsSection } from '@/features/mcp-skills/McpSkillsSection'
 import { AgentSection } from '@/features/agent/AgentSection'
 import { BotsPage } from '@/features/bots/BotsPage'
-import type { PluginsSectionInjected } from '@/features/plugins/PluginsSection'
-import type { MarketSectionInjected } from '@/features/plugins/MarketSection'
 import type { McpSkillsSectionInjected } from '@/features/mcp-skills/McpSkillsSection'
 import type { AgentSectionInjected } from '@/features/agent/AgentSection'
 import type { BotsSectionInjected } from '@/features/bots/client'
 
 interface PageHostProps {
   agent: AgentSectionInjected
-  plugins: PluginsSectionInjected
-  market: MarketSectionInjected
   mcpSkills: McpSkillsSectionInjected
   bots: BotsSectionInjected
 }
@@ -138,10 +133,6 @@ export function PageHost(props: PageHostProps): React.JSX.Element | null {
         >
           {page === 'agent' ? (
             <AgentSection {...props.agent} />
-          ) : page === 'plugins' ? (
-            <PluginsSection {...props.plugins} />
-          ) : page === 'plugins-market' ? (
-            <MarketSection {...props.market} />
           ) : page === 'bots' ? (
             <BotsPage {...props.bots} />
           ) : (

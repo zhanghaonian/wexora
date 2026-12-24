@@ -42,6 +42,7 @@ import { SessionQueue, type QueueItem } from './sessionQueue.js'
 import { buildPrompt, parsePromptFile, type ProjectChannel, type PromptFile } from './promptLayers.js'
 import { shrinkForFirstTurn } from './promptBudget.js'
 import type { TaskCenter } from './taskCenter.js'
+import type { AgentPresetConfig } from './agentPresetSchema.js'
 
 export interface SessionEvent {
   type: string
@@ -98,6 +99,10 @@ export interface SessionRecord {
   toolAllowlist?: string[]
   /** 最近一个回合累计的输出 token（子智能体配额用）。 */
   turnTokens?: number
+  /** 会话累计输出 token（P1-21：子智能体跨轮配额用）。 */
+  totalTokens?: number
+  /** 会话累计成本（美元，P2-37：子智能体成本回传）。 */
+  totalCost?: number
   /** P1-10：回合级输出 token 预算；0 / 未设置 = 不限。 */
   budgetTokens?: number
   /** P1-10：回合级成本预算（美元）；0 / 未设置 = 不限。 */
@@ -137,8 +142,6 @@ export interface SessionRecord {
   stopped?: { turn: number; openSteps: number; done: number; total: number; focusStep?: string }
   /** 会话备注（P1-7）：走 user 通道，不提升权限。 */
   sessionNote?: string
-  /** P1-8：子智能体轮次预算（缺省 8）。 */
-  maxTurns?: number
   /** P1-8：允许写入的目录（子智能体能力交集）。 */
   writeScope?: string[]
   /** P2-9：最近一回合的分段耗时（ms）。 */
@@ -162,6 +165,8 @@ export interface SessionSummary {
   updatedAt: number
   running: boolean
   blank: boolean
+  /** P3-44：会话状态（标签页状态点用）。 */
+  state?: 'idle' | 'running' | 'waiting-approval' | 'stopped' | 'error'
   parentSessionId?: string
   cwd?: string
   agentPreset?: string
@@ -264,7 +269,7 @@ export interface LlmExecutor {
 /** 会话可选的增强面：技能注入、记忆注入、Agent 预设、工具执行。 */
 export interface SessionEnhancements {
   /** 按本轮输入生成技能提示片段（返回空串表示没命中）。`workspacePath` 让工作区本地技能参与。 */
-  skillsPrompt: (text: string, workspacePath?: string) => string
+  skillsPrompt: (text: string, workspacePath?: string, sessionId?: string) => string
   /** 按本轮输入生成长期记忆片段（返回空串表示没有相关记忆）。 */
   memoryPrompt?: (sessionId: string, text: string, workspaceId?: string) => string
   /** bot 身份 / 记忆注入（P0）：返回空串表示该会话不是 bot 会话。 */
@@ -273,6 +278,8 @@ export interface SessionEnhancements {
   onTurnEnd?: (sessionId: string) => void
   /** 取会话绑定的 Agent 预设正文。 */
   agentPreset: (sessionId: string) => string | undefined
+  /** P1-1：取会话绑定的预设组装配置（工具面 / 预算 / 权限）。 */
+  agentPresetConfig?: (sessionId: string) => AgentPresetConfig | undefined
   /** 工具执行器（agent 工具循环用）。失败以 `isError` 返回，不抛飞。 */
   tools: {
     run: (
@@ -332,6 +339,20 @@ export interface SessionEnhancements {
   planStopped?: (sessionId: string) => { openSteps: number; done: number; total: number; focusStep?: string } | undefined
   /** P1-6：继续执行时取下一个未完成步骤的 prompt；没有则 undefined。 */
   planNextStep?: (sessionId: string) => string | undefined
+  /** P2-36：回合开始前打 git 快照（工作区是 git 仓库时）。 */
+  turnCheckpoint?: (sessionId: string) => void
+  /**
+   * 回合正常结束（模型给出最终答复）时，把已批准计划里剩下的条目补成 completed。
+   * 计划清单只是辅助，不能让残留的 pending 条目把会话钉在 stopped 终态里反复「继续」。
+   */
+  completePlan?: (sessionId: string) => void
+  /**
+   * 任务清单（todo_write）里还有未完成项时返回统计；没有清单或全部完成时返回 undefined。
+   * 用于「任务没做完就自动续跑」，避免用户必须手动回复「继续」。
+   */
+  todoOpen?: (
+    sessionId: string,
+  ) => { pending: number; inProgress: number; focus?: string; items?: string[] } | undefined
 }
 
 // ------------------------------------------------------------------ 消息构造
@@ -380,6 +401,8 @@ export class SessionService {
   private records: SessionRecord[] = []
   /** 本次持久化需要写回分片的会话。 */
   private readonly dirty = new Set<string>()
+  /** P1-27：节流落库定时器。 */
+  private persistTimer: ReturnType<typeof setTimeout> | undefined
   private readonly running = new Map<string, AbortController>()
   private readonly locks = new Map<string, Promise<unknown>>()
   /** 正在生成 LLM 标题的会话（避免同一会话重复发起）。 */
@@ -507,6 +530,28 @@ export class SessionService {
     this.dirty.clear()
   }
 
+  /**
+   * 节流落库（P1-27）：回合内每一步都全量写分片会把长会话拖慢。
+   * 1 秒内多次调用只写一次；回合收尾仍走同步 `persist()`。
+   */
+  private persistSoon(): void {
+    if (this.persistTimer !== undefined) return
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined
+      this.persist()
+    }, 1_000)
+    if (typeof this.persistTimer.unref === 'function') this.persistTimer.unref()
+  }
+
+  /** 立即落库：取消待写的节流定时器。 */
+  private persistNow(): void {
+    if (this.persistTimer !== undefined) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = undefined
+    }
+    this.persist()
+  }
+
   private record(sessionId: string): SessionRecord {
     const found = this.records.find((r) => r.sessionId === sessionId)
     if (found === undefined) throw new RpcFailure('session-not-found', `session "${sessionId}" not found`, { sessionId })
@@ -529,6 +574,7 @@ export class SessionService {
       updatedAt: record.updatedAt,
       running: record.running,
       blank: record.blank,
+      ...(record.state === undefined ? {} : { state: record.state }),
       ...(record.agentPreset === undefined ? {} : { agentPreset: record.agentPreset }),
       ...(record.cwd.length === 0 ? {} : { cwd: record.cwd }),
       ...(record.botId === undefined ? {} : { botId: record.botId }),
@@ -701,6 +747,21 @@ export class SessionService {
     return { title: trimmed, seq: record.seq }
   }
 
+  /** 删除会话（子智能体重试清理孤儿会话用）。 */
+  remove(sessionId: string): { removed: boolean } {
+    const index = this.records.findIndex((item) => item.sessionId === sessionId)
+    if (index < 0) return { removed: false }
+    this.records.splice(index, 1)
+    this.dirty.delete(sessionId)
+    try {
+      fs.rmSync(this.shardFile(sessionId), { force: true })
+    } catch {
+      /* 分片已被删除 */
+    }
+    this.persist()
+    return { removed: true }
+  }
+
   fork(sessionId: string): { sessionId: string } {
     const source = this.record(sessionId)
     const sessionId2 = newId()
@@ -763,20 +824,24 @@ export class SessionService {
     return this.records.find((item) => item.sessionId === sessionId)?.toolAllowlist
   }
 
+  /** 会话所属工作区（记忆 scope 等需要按工作区落库的场景）。 */
+  workspaceOf(sessionId: string): string | undefined {
+    return this.records.find((item) => item.sessionId === sessionId)?.workspaceId
+  }
+
   /** P1-8：会话的写范围（子智能体能力交集）。 */
   writeScopeOf(sessionId: string): string[] | undefined {
     return this.records.find((item) => item.sessionId === sessionId)?.writeScope
   }
 
-  /** P1-8：给子会话写入能力交集结果（工具面 / 轮次预算 / 写范围）。 */
+  /** P1-8：给子会话写入能力交集结果（工具面 / 写范围）。 */
   setSubagentCaps(
     sessionId: string,
-    caps: { tools?: string[]; maxTurns?: number; writeScope?: string[] },
+    caps: { tools?: string[]; writeScope?: string[] },
   ): void {
     const record = this.records.find((item) => item.sessionId === sessionId)
     if (record === undefined) return
     if (caps.tools !== undefined) record.toolAllowlist = [...new Set(caps.tools)]
-    if (caps.maxTurns !== undefined) record.maxTurns = caps.maxTurns
     if (caps.writeScope !== undefined) record.writeScope = [...caps.writeScope]
     this.dirty.add(sessionId)
     this.persist()
@@ -803,7 +868,15 @@ export class SessionService {
 
   /** 最近一个回合的输出 token（子智能体配额用）。 */
   tokenUsageOf(sessionId: string): number {
-    return this.records.find((item) => item.sessionId === sessionId)?.turnTokens ?? 0
+    const record = this.records.find((item) => item.sessionId === sessionId)
+    // P1-21：返回会话累计 token。之前只返回最后一轮，10 轮各不超配额、
+    // 合计超了也检测不到。
+    return record?.totalTokens ?? record?.turnTokens ?? 0
+  }
+
+  /** 会话累计成本（美元，P2-37）。 */
+  costUsageOf(sessionId: string): number {
+    return this.records.find((item) => item.sessionId === sessionId)?.totalCost ?? 0
   }
 
   /** P2-9：最近一回合的分段耗时（模型 / 工具 / 总计）。 */
@@ -1188,12 +1261,35 @@ export class SessionService {
     })
     this.append(this.record(sessionId), 'session/queue-enqueued', { itemId: item.id, position })
     this.persist()
+    this.publishQueue(sessionId)
     return { queued: true, position, itemId: item.id }
   }
 
   queueView(sessionId: string): { items: QueueItem[]; paused: boolean; reason?: string } {
     this.record(sessionId)
     return this.queue.list(sessionId)
+  }
+
+  /**
+   * 把队列快照推给客户端。框架的 QueueDock 只认 mux 上的 `session/queue` 帧；
+   * 之前只发 `session/queue-enqueued` 事件，客户端镜像永远为空——运行中发的
+   * 消息显示「排队发送」后就消失，不能编辑 / 删除 / 插话（P0-3）。
+   */
+  private publishQueue(sessionId: string): void {
+    const view = this.queue.list(sessionId)
+    const items = view.items
+      .filter((item) => item.status === 'pending')
+      .map((item) => ({
+        id: item.id,
+        message: {
+          id: item.requestId,
+          role: 'user' as const,
+          content: [{ type: 'text' as const, text: item.content }],
+          source: { kind: 'user' },
+        },
+        placement: 'queued' as const,
+      }))
+    eventBus.publish('mux', 'session/queue', { type: 'session/queue', sessionId, items })
   }
 
   queueUpdate(
@@ -1206,21 +1302,47 @@ export class SessionService {
       throw new RpcFailure('queue-item-not-found', `queue item "${id}" not found or already started`, { sessionId, id })
     }
     this.persist()
+    this.publishQueue(sessionId)
     return item
   }
 
   queueRemove(sessionId: string, id: string): { removed: boolean } {
     const removed = this.queue.remove(sessionId, id)
     this.persist()
+    this.publishQueue(sessionId)
     return { removed }
   }
 
   queueReorder(sessionId: string, ids: readonly string[]): { items: QueueItem[] } {
-    return { items: this.queue.reorder(sessionId, ids).items }
+    const view = this.queue.reorder(sessionId, ids)
+    this.publishQueue(sessionId)
+    return { items: view.items }
+  }
+
+  /**
+   * 把某条排队消息提到队首并打断当前回合（框架 QueueDock 的逐条 steer）。
+   * Wexora 的 steer 语义是「中断当前回合，让这条消息成为下一轮」。
+   */
+  queueSteer(sessionId: string, id: string): { accepted: true } {
+    const view = this.queue.list(sessionId)
+    const target = view.items.find((item) => item.id === id && item.status === 'pending')
+    if (target === undefined) {
+      throw new RpcFailure('queue-item-not-found', `queue item "${id}" not found or already started`, { sessionId, id })
+    }
+    const ids = [
+      target.id,
+      ...view.items.filter((item) => item.id !== target.id && item.status === 'pending').map((item) => item.id),
+    ]
+    this.queue.reorder(sessionId, ids)
+    this.publishQueue(sessionId)
+    const inFlight = this.running.get(sessionId)
+    if (inFlight !== undefined) inFlight.abort()
+    return { accepted: true }
   }
 
   queueResume(sessionId: string): { items: QueueItem[]; paused: boolean } {
     const view = this.queue.resume(sessionId)
+    this.publishQueue(sessionId)
     this.dispatchQueue(sessionId)
     return { items: view.items, paused: view.paused }
   }
@@ -1232,6 +1354,8 @@ export class SessionService {
     const next = this.queue.claim(sessionId)
     if (next === undefined) return
     this.activeQueueItem.set(sessionId, next.id)
+    // 领取后从 QueueDock 消失（status 变为 starting）。
+    this.publishQueue(sessionId)
     void this.prompt(sessionId, {
       mode: 'queue',
       content: [{ type: 'text', text: next.content }],
@@ -1246,7 +1370,8 @@ export class SessionService {
   }
 
   /** 创建一个回合检查点（保留最近 10 个）。 */
-  checkpoint(sessionId: string): { id: string; createdAt: number } {    const record = this.record(sessionId)
+  checkpoint(sessionId: string): { id: string; createdAt: number } {
+    const record = this.record(sessionId)
     const checkpoint: SessionCheckpoint = {
       id: `cp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
       createdAt: Date.now(),
@@ -1282,6 +1407,29 @@ export class SessionService {
     this.dirty.add(sessionId)
     this.persist()
     return { restored: true, turn: checkpoint.turn }
+  }
+
+  /** P4-18 / P6：列出会话检查点（只读摘要，不返回 LLM 上下文）。 */
+  checkpoints(sessionId: string): { sessionId: string; checkpoints: Array<{
+    id: string
+    createdAt: number
+    turn: number
+    messagesLength: number
+    seq: number
+    hasHistorySummary: boolean
+  }> } {
+    const record = this.record(sessionId)
+    return {
+      sessionId,
+      checkpoints: (record.checkpoints ?? []).map((item) => ({
+        id: item.id,
+        createdAt: item.createdAt,
+        turn: item.turn,
+        messagesLength: item.messagesLength,
+        seq: item.seq,
+        hasHistorySummary: item.historySummary !== undefined,
+      })),
+    }
   }
 
   cancel(sessionId: string): { accepted: true } {
@@ -1343,6 +1491,20 @@ export class SessionService {
     for (const message of record.messages) {
       const role = message.role === 'user' ? '用户' : message.role === 'assistant' ? '助手' : '工具'
       lines.push(`## ${role}`, '', message.content, '')
+    }
+    // P3-3：图片附件以 base64 data URL 内嵌，导出的 Markdown 自包含，
+    // 外部渲染器（Typora / GitHub / VS Code）都能直接显示。
+    const images = (record.attachments ?? []).filter((item) => item.mimeType.startsWith('image/'))
+    if (images.length > 0) {
+      lines.push('## 附件', '')
+      for (const attachment of images) {
+        try {
+          const data = fs.readFileSync(attachment.path).toString('base64')
+          lines.push(`![${attachment.name}](data:${attachment.mimeType};base64,${data})`, '')
+        } catch {
+          lines.push(`（附件读取失败：${attachment.name}）`, '')
+        }
+      }
     }
     return { text: lines.join('\n'), filename: `${safeTitle}.md` }
   }
@@ -1808,6 +1970,30 @@ export class SessionService {
   }
 
   /**
+   * P2-1：回合结束遥测快照。只读，不触发持久化。
+   * 预设治理用它聚合使用率 / 成本 / 轮次 / 错误状态。
+   */
+  telemetryOf(sessionId: string): {
+    sessionId: string
+    agentPreset?: string
+    turn: number
+    totalTokens: number
+    totalCost: number
+    state: 'idle' | 'running' | 'waiting-approval' | 'stopped' | 'error'
+  } | null {
+    const record = this.records.find((item) => item.sessionId === sessionId)
+    if (record === undefined) return null
+    return {
+      sessionId,
+      ...(record.agentPreset === undefined ? {} : { agentPreset: record.agentPreset }),
+      turn: record.turn ?? 0,
+      totalTokens: record.totalTokens ?? 0,
+      totalCost: record.totalCost ?? 0,
+      state: this.stateOf(sessionId),
+    }
+  }
+
+  /**
    * 发起一轮对话：把用户消息落库 -> 流式调 LLM -> 工具循环 -> 事件流。
    *
    * payload 与框架的 `session.prompt` wire 形状一致：
@@ -1885,10 +2071,6 @@ export class SessionService {
     const run = async (): Promise<{ accepted: true }> => {
       // 新回合开始：清掉上一回合的「已被 cancel 收束」标记。
       this.closedTurns.delete(sessionId)
-      if (mode === 'steer') {
-        const inFlight = this.running.get(sessionId)
-        if (inFlight !== undefined) inFlight.abort()
-      }
       const controller = new AbortController()
       this.running.set(sessionId, controller)
       const onAbort = (): void => controller.abort()
@@ -1900,7 +2082,57 @@ export class SessionService {
       eventBus.publishHost('host/session-status', { type: 'host/session-status', sessionId, running: true })
 
       const turn = (record.turn ?? 0) + 1
+      // P1-1：预设的 limits 是运行时硬边界（不是提示词建议）。
+      const presetConfig = (() => {
+        try {
+          return this.enhancements?.agentPresetConfig?.(record.sessionId)
+        } catch {
+          return undefined
+        }
+      })()
+      // 硬边界失败时必须把会话恢复成 idle：否则用户改完预设也修不好
+      // 一个永远停在 running 的会话（旧实现直接 throw，跳过了收尾）。
+      const failLimit = (message: string, details: Record<string, unknown>): never => {
+        payload.signal?.removeEventListener('abort', onAbort)
+        this.running.delete(sessionId)
+        record.running = false
+        record.state = 'idle'
+        this.dirty.add(sessionId)
+        // 只 throw 不够：prompt 立即返回 accepted，失败仅进服务端日志，
+        // 用户会看到「什么都没发生」。补一条可见说明 + turn/end 错误。
+        try {
+          this.emit(
+            record,
+            'assistant/message',
+            {
+              turn,
+              step: 1,
+              message: createAssistantMessage(
+                [{ type: 'text', text: `（${message}）` }],
+                this.currentSelection(sessionId) ?? { provider: 'system', model: 'preset-limit' },
+              ),
+            },
+            { surfaceOp: 'append' },
+          )
+          this.emitTurnEnd(record, turn, { kind: 'error', error: { code: 'preset-limit-exceeded', message } })
+        } catch {
+          /* 事件写入失败不影响限额语义 */
+        }
+        this.persist()
+        eventBus.publishHost('host/session-status', { type: 'host/session-status', sessionId, running: false })
+        throw new RpcFailure('preset-limit-exceeded', message, details)
+      }
+      const maxTurns = presetConfig?.limits?.maxTurns
+      if (maxTurns !== undefined && turn > maxTurns) {
+        failLimit(`Agent 预设达到最大回合数 ${maxTurns}`, { preset: record.agentPreset ?? null, maxTurns, turn })
+      }
+      const maxCostUsd = presetConfig?.limits?.maxCostUsd
+      if (maxCostUsd !== undefined && (record.totalCost ?? 0) >= maxCostUsd) {
+        failLimit(`Agent 预设达到成本上限 ${maxCostUsd}`, { preset: record.agentPreset ?? null, maxCostUsd, totalCost: record.totalCost ?? 0 })
+      }
       let turnFailure: { kind: 'error'; code?: string; message?: string } | { kind: 'aborted' } | undefined
+      // P1-23：供外层 catch 落库（流式抛错时走不到回合收尾的持久化）。
+      let turnContext: LlmMessage[] | undefined
       try {
         if (record.title.length === 0) {
           record.title = content.slice(0, 40)
@@ -1909,6 +2141,13 @@ export class SessionService {
         record.turn = turn
         record.turnTokens = 0
         this.dirty.add(sessionId)
+        // P2-36：回合开始前自动打 git 快照。之前只能手动 git_checkpoint，
+        // agent 改乱代码后用户没有「回到回合前」的入口。
+        try {
+          this.enhancements?.turnCheckpoint?.(sessionId)
+        } catch {
+          /* 非 git 仓库 / git 不可用 */
+        }
         // 回合检查点：保存用户输入前的消息 / 上下文，供回滚用。
         this.checkpoint(sessionId)
         this.emit(record, 'turn/start', { turn, promptVersion: SYSTEM_PROMPT_VERSION })
@@ -1933,7 +2172,14 @@ export class SessionService {
         if (selection === undefined) {
           throw new Error('尚未选择模型：请先在设置里登记并选择一个供应商')
         }
-        const allTools = this.enhancements?.toolList(content, record.cwd, sessionId) ?? []
+        let allTools = this.enhancements?.toolList(content, record.cwd, sessionId) ?? []
+        // P1-1：预设 tools.allow / tools.deny 是硬边界；空 allow 表示不限制。
+        const presetTools = presetConfig?.tools
+        if (presetTools !== undefined) {
+          const allow = new Set(presetTools.allow ?? [])
+          const deny = new Set(presetTools.deny ?? [])
+          allTools = allTools.filter((tool) => !deny.has(tool.name) && (allow.size === 0 || allow.has(tool.name)))
+        }
         // 子智能体工具面裁剪：只保留 allowlist 内的工具。
         const tools =
           record.toolAllowlist === undefined
@@ -1947,7 +2193,7 @@ export class SessionService {
             primary: selection,
           }) ?? selection
         const preset = this.enhancements?.agentPreset(sessionId) ?? ''
-        let skillPrompt = this.enhancements?.skillsPrompt(content, record.cwd) ?? ''
+        let skillPrompt = this.enhancements?.skillsPrompt(content, record.cwd, sessionId) ?? ''
         // 长期记忆：与技能同级的系统提示片段（A4 的 memory 服务经此注入）。
         const memoryPrompt = this.enhancements?.memoryPrompt?.(sessionId, content, record.workspaceId) ?? ''
         // bot 身份 / 记忆 / 规则（P0）：插在记忆之后、动态环境之前。
@@ -2016,6 +2262,7 @@ export class SessionService {
           ...prepared.kept,
           { role: 'user', turn, content: llmUserText, ...(images.length > 0 ? { images } : {}) },
         ]
+        turnContext = llmMessages
         // P1-1：上下文用量落库，供 `session.contextUsage` / 占用环读取。
         record.contextUsage = buildContextUsage({
           system,
@@ -2027,6 +2274,7 @@ export class SessionService {
         })
 
         let maxTokens = false
+        let budgetWindowStart = 0
         let turnTokens = 0
         // P1-10：回合累计成本（美元），用于预算护栏。
         let turnCost = 0
@@ -2038,16 +2286,50 @@ export class SessionService {
         // 空回复只重试一次：模型偶尔返回空内容且没有工具调用（上游截断 /
         // 长连接抖动）。直接收束会让用户看到「什么都没发生」。
         let emptyRetried = false
-        // 是否因为步数上限而退出（需要给用户一条可见提示）。
-        let hitStepCap = false
+        // 计划里还有未完成步骤时自动续跑（不等用户点「继续」）。
+        // nudgedForPlan：上一步刚发出过续跑提示；若下一步连工具都没调用，
+        // 说明模型认为已完成（计划列表只是没更新），不再空转。
+        // 模型停下但清单未完成时的提醒次数（最多 3 次，不是任务步数上限）。
+        let planNudges = 0
+        // 停滞保护（结果感知）：只有「工具名 + 参数 + 返回结果」都完全相同时
+        // 才累计。单纯重复同一调用但结果在变（轮询进度 / 重试）不算停滞，
+        // 避免把正常的长任务误杀。这不是任务步数上限。
+        let lastToolResultSignature = ''
+        let stagnantSteps = 0
+        // 本回合最后一步是否给了最终答复（没有工具调用）。用于回合收尾时
+        // 把计划清单补齐，避免残留 pending 条目把会话钉在 stopped 终态。
+        let answeredWithoutTools = false
         const turnStartedAt = Date.now()
-        // agent 工具循环：最多 maxTurns 步（P1-8 子智能体预算），直到 LLM 不再请求工具。
-        // 默认 24 步：真实任务（生成 PPT / 海报、多文件改造）8 步常常不够，
-        // 到顶时模型还没来得及给最终答复，用户只看到一串工具结果。
-        const maxTurns = Math.max(1, Math.min(32, record.maxTurns ?? 24))
-        for (let index = 0; index < maxTurns; index += 1) {
-          const step = index + 1
+        // agent 工具循环：直到模型不再请求工具、用户取消、预算触发或撞上
+        // P0-10 的硬上限。正常长任务会持续执行到完成，不会中途要求用户
+        // 手动回复「继续」。
+        let step = 0
+        for (;;) {
+          step += 1
           stepCount = step
+          // P0-10：回合硬上限。到顶后给一条可见提示并收束，避免失控循环
+          // 无限烧 token；用户回复「继续」即可接着做。
+          if (step > 1 && (step > MAX_TURN_STEPS || Date.now() - turnStartedAt >= MAX_TURN_MS)) {
+            const minutes = Math.round((Date.now() - turnStartedAt) / 60_000)
+            const note =
+              `（已达到本回合上限：${step - 1} 步 / ${minutes} 分钟。任务可能尚未完成，` +
+              '请回复「继续」让我接着做。）'
+            record.messages.push({ role: 'assistant', content: note, time: Date.now() })
+            this.emit(
+              record,
+              'assistant/message',
+              {
+                turn,
+                step,
+                message: createAssistantMessage([textBlock(note)], {
+                  provider: selection.provider,
+                  model: selection.model,
+                }),
+              },
+              { surfaceOp: 'append' },
+            )
+            break
+          }
           this.emit(record, 'step/start', { turn, step })
           if (step === 1) this.emit(record, 'user/message', userMessage, { surfaceOp: 'append' })
 
@@ -2110,7 +2392,7 @@ export class SessionService {
               return { call, callEvent, toolContent: '工具已取消', isError: true }
             }
             // 熔断：冷却期内直接拒绝，避免模型反复撞同一堵墙。
-            if (isCircuitOpen(call.name)) {
+            if (isCircuitOpen(call.name, sessionId)) {
               return {
                 call,
                 callEvent,
@@ -2158,7 +2440,7 @@ export class SessionService {
                 return { call, callEvent, toolContent: '工具已取消', isError: true }
               }
             }
-            recordToolOutcome(call.name, isError)
+            recordToolOutcome(call.name, isError, lastCode, sessionId)
             toolContent = redactSecrets(
               isError
                 ? `${toolContent}\n（工具执行失败；请检查参数或换一种方式，不要重复同样的调用。）`
@@ -2218,6 +2500,7 @@ export class SessionService {
             chunkSeqs.push(event.seq)
             byIndex.set(0, textBlock(text))
           } else {
+            try {
             for await (const chunk of this.executor.chatStream({
               provider: routed.provider,
               model: routed.model,
@@ -2239,11 +2522,16 @@ export class SessionService {
                 if (typeof output === 'number' && Number.isFinite(output)) {
                   turnTokens += output
                   record.turnTokens = (record.turnTokens ?? 0) + output
+                  record.totalTokens = (record.totalTokens ?? 0) + output
                 }
                 // 附带成本估算（未收录模型为 0）；UI / 审计可读 usage.cost。
-                const cost = estimateCost(routed.provider, routed.model, usage)
-                chunk.usage = { ...usage, cost }
-                if (typeof cost === 'number' && Number.isFinite(cost)) turnCost += cost
+                const costEstimate = estimateCost(routed.provider, routed.model, usage)
+                const cost = costEstimate.total
+                chunk.usage = { ...usage, cost: costEstimate }
+                if (Number.isFinite(cost)) {
+                  turnCost += cost
+                  record.totalCost = (record.totalCost ?? 0) + cost
+                }
                 recordUsage({ sessionId, provider: routed.provider, model: routed.model, usage })
               }
               if (chunk.type === 'finish') {
@@ -2283,6 +2571,18 @@ export class SessionService {
                 startTool(chunk.block)
               }
             }
+            } catch (error) {
+              // P1-23：流式抛错时保留已收到的正文（不带 tool_calls，避免半截
+              // 调用让上游报协议错误），再交给外层 catch 收束回合。
+              const partialText = [...byIndex.entries()]
+                .sort((a, b) => a[0] - b[0])
+                .map(([, block]) => (block.type === 'text' ? block.text : ''))
+                .join('')
+              if (partialText.trim().length > 0) {
+                llmMessages.push({ role: 'assistant', turn, content: partialText })
+              }
+              throw error
+            }
           }
           modelMs += Date.now() - modelStartedAt
 
@@ -2311,6 +2611,10 @@ export class SessionService {
           // 正文：思考内容是模型内部产物，回灌既浪费 token 又容易泄露/干扰。
           const contextText = blocks.filter((block) => block.type === 'text').map((block) => block.text).join('')
           const toolCalls = blocks.filter((block): block is Extract<AssistantBlock, { type: 'tool-call' }> => block.type === 'tool-call')
+          // 只要这一步有工具调用，就说明模型还在推进，清掉计划提醒计数。
+          // 停滞检测挪到工具结果回来之后（见下方），因为只有结果才能判断
+          // 是不是真的原地打转。
+          if (toolCalls.length > 0) planNudges = 0
           // 模型经常「只丢工具调用、不写正文」，用户会看到一片空白。这里给
           // UI 补一条进度提示（只进 assistant/message 事件，不进 record.messages
           // / llmMessages，避免污染模型上下文和转录）。
@@ -2336,9 +2640,11 @@ export class SessionService {
           // 空回复保护：模型偶尔返回空内容且没有工具调用（上游截断 / 长连接
           // 抖动）。直接收束会让用户看到「什么都没发生」。先带一句提示重试
           // 一次；仍然为空才落一条可见的兜底消息，保证回合不会静默结束。
+          // 模型这一步有实际产出（正文或工具调用）时，重置空回复重试标记：
+          // 之前只在回合开头置一次，导致后续步骤再空回复不再重试。
+          if (assistantText.trim().length > 0 || toolCalls.length > 0) emptyRetried = false
           if (assistantText.trim().length === 0 && toolCalls.length === 0 && !maxTokens) {
-            // 最后一步没有重试机会（continue 后循环就结束了），直接落兜底消息。
-            if (!emptyRetried && index < maxTurns - 1) {
+            if (!emptyRetried) {
               emptyRetried = true
               llmMessages.push({
                 role: 'user',
@@ -2444,7 +2750,7 @@ export class SessionService {
               ...(result.isError ? { error: { name: 'ToolError', code: 'TOOL_FAILED' } } : {}),
             }, { surfaceOp: 'append', sourceEventSeqs: [result.callEvent.seq] })
           }
-          this.persist()
+          this.persistSoon()
 
           if (controller.signal.aborted) {
             // 工具在中途遇取消：直接收束，没必要再发一次必然中止的请求。
@@ -2454,10 +2760,96 @@ export class SessionService {
           }
 
           this.emit(record, 'step/end', { turn, step })
-          if (turnTokens > MAX_TURN_TOKENS) {
-            // 输出预算耗尽：不再继续工具循环，回合以 max-tokens 收束。
-            maxTokens = true
-            break
+
+          // 停滞保护（结果感知）：工具名 + 参数 + 结果都完全一样才算原地打转。
+          // 15 次时给一次可见提示并注入「换方法」的指令（不停）；60 次仍完全
+          // 相同才判定真死循环并收束，避免无限烧 token。
+          if (toolResults.length > 0) {
+            const toolSignature = toolCalls
+              .map(
+                (call) =>
+                  `${call.name}:${typeof call.arguments === 'string' ? call.arguments : JSON.stringify(call.arguments)}`,
+              )
+              .join('|')
+            const resultSignature = toolResults
+              .map((result) => `${result.call.id}:${result.isError ? 'E' : 'O'}:${result.toolContent.slice(0, 500)}`)
+              .join('|')
+            const combined = `${toolSignature}#${resultSignature}`
+            if (combined === lastToolResultSignature) stagnantSteps += 1
+            else {
+              lastToolResultSignature = combined
+              stagnantSteps = 0
+            }
+            if (stagnantSteps === 15) {
+              const notice = '（检测到连续重复调用同一工具且结果完全相同，请换一种方法或参数继续推进任务，不要原地打转。）'
+              record.messages.push({ role: 'assistant', content: notice, time: Date.now() })
+              this.emit(
+                record,
+                'assistant/message',
+                {
+                  turn,
+                  step,
+                  message: createAssistantMessage([textBlock(notice)], {
+                    provider: routed.provider,
+                    model: routed.model,
+                  }),
+                },
+                { surfaceOp: 'append' },
+              )
+              llmMessages.push({
+                role: 'user',
+                turn,
+                content: '你已连续多次以相同参数调用同一工具且得到相同结果。请立即改用不同的方法、参数或工具继续推进任务，不要重复无效调用。',
+              })
+              this.persistSoon()
+            } else if (stagnantSteps >= 60) {
+              const notice = `（连续 ${stagnantSteps} 步重复完全相同的工具调用与结果，已停止以避免无限循环。请调整方案后再试。）`
+              record.messages.push({ role: 'assistant', content: notice, time: Date.now() })
+              this.emit(
+                record,
+                'assistant/message',
+                {
+                  turn,
+                  step,
+                  message: createAssistantMessage([textBlock(notice)], {
+                    provider: routed.provider,
+                    model: routed.model,
+                  }),
+                },
+                { surfaceOp: 'append' },
+              )
+              break
+            }
+          }
+
+          // P1-25：只在模型还在调用工具时开启下一个输出窗口。之前这个检查在
+          // 「无工具调用 → 最终答复」之前，长最终答复会被多余地续跑一次。
+          if (toolCalls.length > 0 && turnTokens - budgetWindowStart > MAX_TURN_TOKENS && turnFailure === undefined) {
+            // 单个输出窗口用完：自动开启下一个窗口继续，不结束任务。
+            budgetWindowStart = turnTokens
+            maxTokens = false
+            llmMessages.push({
+              role: 'user',
+              turn,
+              content:
+                '本轮输出预算已用尽。请从停下的地方继续，不要重复已输出的内容；如果任务已完成，请给出最终答复。',
+            })
+            this.persistSoon()
+            continue
+          }
+
+          // 断点续传：模型单次输出被 max-tokens 截断时，自动追加「继续」再跑一步。
+          // 续写不改变回合语义（turn/end 仍是 completed），用户不需要手动发「继续」。
+          if (maxTokens && turnFailure === undefined) {
+            maxTokens = false
+            llmMessages.push({
+              role: 'user',
+              turn,
+              content:
+                '上一次输出被长度上限截断。请从停下的地方继续，不要重复已输出的内容；如果任务已完成，请给出最终答复。',
+            })
+            this.persistSoon()
+            continue
           }
           // P1-10：回合级预算护栏。超限时暂停并给出可见提示，而不是无限烧钱。
           if (
@@ -2484,30 +2876,43 @@ export class SessionService {
             )
             break
           }
-          if (toolCalls.length === 0) break
-          // 最后一步还有工具调用：循环即将因步数上限退出，标记后给用户提示。
-          if (index === maxTurns - 1) hitStepCap = true
-          this.persist()
-        }
-
-        // 步数上限：任务可能还没做完，但循环已经退出。发一条可见提示
-        // （只进事件流，不进 record.messages / llmMessages，避免污染上下文），
-        // 让用户知道该回复「继续」而不是以为任务已完成。
-        if (turnFailure === undefined && hitStepCap && !maxTokens) {
-          const note = `（已到达本轮步骤上限 ${maxTurns} 步，任务可能尚未完成。请回复「继续」让我接着做。）`
-          this.emit(
-            record,
-            'assistant/message',
-            {
-              turn,
-              step: stepCount,
-              message: createAssistantMessage([textBlock(note)], {
-                provider: routed.provider,
-                model: routed.model,
-              }),
-            },
-            { surfaceOp: 'append' },
-          )
+          if (toolCalls.length === 0) {
+            // 计划未做完 → 自动续跑，不等用户手动回复「继续」。
+            // 没有步数上限：只要模型还在调用工具，就会一直跑到计划做完。
+            // nudgedForPlan 只防止「模型说做完了但清单没更新」时无限空转。
+            if (turnFailure === undefined && planNudges < 3) {
+              // 计划提案与任务清单（todo_write）任一有未完成项就续跑。
+              const stopped = this.enhancements?.planStopped?.(sessionId)
+              const todo = this.enhancements?.todoOpen?.(sessionId)
+              const planOpen = stopped?.openSteps ?? 0
+              const todoOpen = (todo?.pending ?? 0) + (todo?.inProgress ?? 0)
+              if (planOpen > 0 || todoOpen > 0) {
+                const focus = stopped?.focusStep ?? todo?.focus
+                const remaining = Math.max(planOpen, todoOpen)
+                const remainingItems = todo?.items ?? []
+                planNudges += 1
+                llmMessages.push({
+                  role: 'user',
+                  turn,
+                  content:
+                    `任务清单里还有 ${remaining} 项没有完成`
+                    + (focus === undefined ? '' : `（下一步：${focus}）`)
+                    + (remainingItems.length > 0
+                      ? `\n未完成项：\n${remainingItems.map((item) => `- ${item}`).join('\n')}`
+                      : '')
+                    + '\n请继续执行，不要停在半路；全部完成后给出最终答复。'
+                    + (planNudges > 1
+                      ? `\n（这是第 ${planNudges} 次提醒：请立即调用工具继续，不要只输出文字。）`
+                      : ''),
+                })
+                this.persistSoon()
+                continue
+              }
+            }
+            answeredWithoutTools = true
+            break
+          }
+          this.persistSoon()
         }
 
         // 失败 / 中止的回合不写 llmMessages：半截的 tool_calls 没有对应 tool
@@ -2527,6 +2932,15 @@ export class SessionService {
           // 8MB 级别的图片撑爆（下一轮模型已经“看过”这张图，不需要再带）。
           record.llmMessages = prepareHistory(
             stored.map((message) =>
+              message.images === undefined ? message : { ...message, images: undefined },
+            ),
+          ).kept
+        } else {
+          // P1-23：失败 / 中止的回合也要落库，否则用户回复「继续」时模型
+          // 不知道刚才在做什么。去掉半截 tool_calls 与孤儿 tool 结果，
+          // 避免上游协议错误。
+          record.llmMessages = prepareHistory(
+            sanitizeFailedHistory(llmMessages).map((message) =>
               message.images === undefined ? message : { ...message, images: undefined },
             ),
           ).kept
@@ -2552,9 +2966,21 @@ export class SessionService {
                 ? { kind: 'max-tokens' }
                 : { kind: 'completed' },
         )
+        // 回合正常结束（模型给了最终答复）时，把已批准计划里剩下的条目补成
+        // completed：计划清单只是辅助，不能让残留的 pending 条目把会话钉在
+        // stopped 终态里反复「继续」。被中断（取消 / 预算 / 超长）的回合不动。
+        // P0-9：只有本回合真的调用过工具才算「执行过任务」；模型只是回答了一个
+        // 旁支问题（比如问天气）时不能把计划补完。
+        if (turnFailure === undefined && answeredWithoutTools && hadTools) {
+          try {
+            this.enhancements?.completePlan?.(sessionId)
+          } catch {
+            /* 计划服务不可用时忽略 */
+          }
+        }
         // P1-6：回合成功但计划没做完 → `stopped` 终态（不是 failed）。
         // 停止条 / 继续按钮由前端读 `record.stopped` 与 `plan/stop` 事件。
-        if (turnFailure === undefined) {
+        if (turnFailure === undefined && !maxTokens) {
           const stopped = this.enhancements?.planStopped?.(sessionId)
           if (stopped !== undefined && stopped.openSteps > 0) {
             record.stopped = { turn, ...stopped }
@@ -2591,7 +3017,7 @@ export class SessionService {
           status: turnFailure === undefined ? 'completed' : 'failed',
           ...(turnFailure?.kind === 'error' ? { error: turnFailure.message ?? 'turn failed' } : {}),
         })
-        this.persist()
+        this.persistNow()
         // bot 回合收尾：first-run 清除 / MEMORY 写保护（P0）。
         if (turnFailure === undefined) {
           try {
@@ -2644,7 +3070,16 @@ export class SessionService {
         record.running = false
         record.state = aborted ? 'idle' : 'error'
         recordError(aborted ? 'turn-aborted' : 'turn-exception')
-        this.persist()
+        // P1-23：流式抛错时走不到回合收尾，这里补落上下文，让用户回复
+        // 「继续」时模型知道刚才在做什么。
+        if (turnContext !== undefined) {
+          record.llmMessages = prepareHistory(
+            sanitizeFailedHistory(turnContext).map((message) =>
+              message.images === undefined ? message : { ...message, images: undefined },
+            ),
+          ).kept
+        }
+        this.persistNow()
         // 失败已经落在 turn/end 事件里（前端渲染成 turn-error 节点）；
         // prompt 本身仍回 accepted，避免把 RPC 调用变成第二个错误出口。
         return { accepted: true }
@@ -2668,6 +3103,8 @@ export class SessionService {
           }
         }
         this.dispatchQueue(sessionId)
+        // 队列项完成 / 失败后同步给客户端（QueueDock 只认 session/queue 帧）。
+        this.publishQueue(sessionId)
         // 这一轮结束后把会话顶到工作区最前（框架侧栏按最近活跃倒序）。
         this.attach?.(record.workspaceId, sessionId)
         this.persist()
@@ -2675,6 +3112,13 @@ export class SessionService {
       }
     }
 
+    // P0-2：steer 必须在排队之前打断在途回合。之前 abort 写在 run() 里，
+    // 而 run() 排在 this.locks 之后——执行时上一回合的 controller 已被 finally
+    // 删除，abort 永远打空，框架的「插话」静默降级成排队。
+    if (mode === 'steer') {
+      const inFlight = this.running.get(sessionId)
+      if (inFlight !== undefined) inFlight.abort()
+    }
     // 串行化：挂在前一次之后。
     const previous = this.locks.get(sessionId) ?? Promise.resolve()
     const next = previous.then(run, run)
@@ -2808,15 +3252,42 @@ const MAX_PARALLEL_TOOLS = (() => {
   return Math.min(16, Math.floor(raw))
 })()
 
-/** 单回合输出 token 预算；超过后停止工具循环，避免无限烧钱。 */
+/**
+ * 单个输出窗口的 token 大小；超过后自动开启下一个窗口继续。
+ *
+ * 这里不是任务步数上限：窗口用完只会追加一条续写提示，循环继续，直到
+ * 模型不再请求工具、用户取消或用户显式预算触发。
+ */
 const MAX_TURN_TOKENS = Number(process.env.WEXORA_MAX_TURN_TOKENS ?? 32_000)
+
+/**
+ * 回合硬上限（P0-10）：步数 / 墙钟时间。之前为了「长任务不被中途打断」
+ * 移除了步数上限，但参数变化的重复调用可以无限跑下去。默认 500 步 /
+ * 30 分钟，到顶后给出可见提示并收束，用户回复「继续」接着做。
+ */
+const MAX_TURN_STEPS = (() => {
+  const raw = Number(process.env.WEXORA_MAX_TURN_STEPS)
+  if (!Number.isFinite(raw) || raw < 1) return 500
+  return Math.min(2_000, Math.floor(raw))
+})()
+
+const MAX_TURN_MS = (() => {
+  const raw = Number(process.env.WEXORA_MAX_TURN_MS)
+  if (!Number.isFinite(raw) || raw <= 0) return 30 * 60_000
+  return Math.min(6 * 60 * 60_000, Math.floor(raw))
+})()
 
 /** 回灌模型上下文时，单条工具结果的字符上限（UI / 事件仍保留完整结果）。 */
 const MAX_TOOL_RESULT_CHARS = 24_000
 
 function trimToolResult(content: string): string {
   if (content.length <= MAX_TOOL_RESULT_CHARS) return content
-  return `${content.slice(0, MAX_TOOL_RESULT_CHARS)}\n…（工具结果已截断，共 ${content.length} 字符）`
+  // P2-30：之前只写「已截断」，模型不知道该怎么拿剩下的内容。给出续读提示。
+  return (
+    `${content.slice(0, MAX_TOOL_RESULT_CHARS)}\n` +
+    `…（工具结果已截断，共 ${content.length} 字符，只回灌前 ${MAX_TOOL_RESULT_CHARS} 字符。` +
+    '需要剩余内容请用 read_file 的 start_line / offset 续读，或缩小查询范围。）'
+  )
 }
 
 /** 有界并发 map：保持结果顺序，最多 limit 个同时跑。 */
@@ -2880,6 +3351,42 @@ const MAX_HISTORY_TOTAL_CHARS = 120_000
  *   - 窗口若从 tool 结果中间开始，丢掉开头的 tool 消息 —— 否则会留下
  *     「tool_call_id 找不到对应 assistant tool_calls」的非法上下文。
  */
+/**
+ * 清理失败 / 中止回合的上下文（P1-23）。
+ *
+ * 半截的 assistant tool_calls 没有对应 tool 结果，或 tool 结果找不到对应
+ * 调用，都会让上游报协议错误。这里只保留「调用与结果成对」的部分，
+ * 其余正文 / 用户消息原样保留。
+ */
+function sanitizeFailedHistory(messages: readonly LlmMessage[]): LlmMessage[] {
+  const resultIds = new Set<string>()
+  for (const message of messages) {
+    if (message.role === 'tool' && message.tool_call_id !== undefined) resultIds.add(message.tool_call_id)
+  }
+  const callIds = new Set<string>()
+  for (const message of messages) {
+    if (message.role === 'assistant' && message.tool_calls !== undefined) {
+      for (const call of message.tool_calls) callIds.add(call.id)
+    }
+  }
+  const out: LlmMessage[] = []
+  for (const message of messages) {
+    if (message.role === 'tool') {
+      if (message.tool_call_id !== undefined && !callIds.has(message.tool_call_id)) continue
+      out.push(message)
+      continue
+    }
+    if (message.role === 'assistant' && (message.tool_calls?.length ?? 0) > 0) {
+      const calls = message.tool_calls!.filter((call) => resultIds.has(call.id))
+      if (calls.length === 0) continue
+      out.push({ ...message, tool_calls: calls })
+      continue
+    }
+    out.push(message)
+  }
+  return out
+}
+
 function prepareHistory(
   previous: LlmMessage[] | undefined,
   options?: { maxTokens?: number; excludedTurns?: readonly number[]; focus?: string },

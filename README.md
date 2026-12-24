@@ -3,12 +3,23 @@
 > **抵达未至之境**
 
 Wexora 是一款**本地优先的智能体工作台**：一个 Windows 桌面应用，把对话、工具调用、
-工作区、插件与模型管理收进同一个界面。数据留在本机，能力可以一层层长出来，
+工作区、MCP 与模型管理收进同一个界面。数据留在本机，能力可以一层层长出来，
 装好就能用。
 
 ![license](https://img.shields.io/badge/license-MIT-blue.svg)
 ![platform](https://img.shields.io/badge/platform-Windows-0078d4.svg)
 ![node](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)
+[![CI](https://github.com/zhanghaonian/wexora/actions/workflows/ci.yml/badge.svg)](https://github.com/zhanghaonian/wexora/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/zhanghaonian/wexora?label=release)](https://github.com/zhanghaonian/wexora/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/zhanghaonian/wexora/total?label=downloads)](https://github.com/zhanghaonian/wexora/releases)
+
+---
+
+## 下载
+
+- **官方网站**：<https://zhanghaonian.github.io/wexora/>（自动展示最新版本、安装包与更新日志）
+- **Windows 安装包**：[GitHub Releases](https://github.com/zhanghaonian/wexora/releases/latest)（下载 `Wexora Setup <version>.exe`，双击安装）
+- **应用内更新**：设置 → 系统 → 版本更新，启动后自动检查 GitHub Releases，有新版本可直接下载并一键安装重启。
 
 ---
 
@@ -23,8 +34,8 @@ Wexora 是一款**本地优先的智能体工作台**：一个 Windows 桌面应
 **模型自由，不被一家绑定。** 同时支持 OpenAI 兼容接口、Responses 接口、Anthropic 协议与
 Ollama。自建网关、本地推理、第三方中转都能接；模型清单自动发现，换一家不用改代码。
 
-**三层扩展，能力按需生长。** 插件市场装现成的，MCP 接外部工具，技能目录沉淀自己的方法论。
-三层互不干扰，装了就生效，不用重启。
+**两层扩展，能力按需生长。** MCP 接外部工具，技能市场与技能目录沉淀自己的方法论。
+两层互不干扰，装了就生效，不用重启。
 
 **能力完整，不只是聊天。** 工具调用、文件预览、任务编排、子智能体、记忆、工作流、
 审计与备份都在一个应用里，而不是散落在十几个命令行工具中。
@@ -60,14 +71,6 @@ Ollama。自建网关、本地推理、第三方中转都能接；模型清单�
 - 一键发现可用模型，内置常见提供方的默认端点
 - 凭据本机加密存储，支持轮换与清除
 - Agent 预设：系统提示、模型、技能、权限一次配好，随时复用
-
-### 插件与插件市场
-
-- 从 npm、GitHub 或任意 URL 安装插件包
-- 安装即生效，无需重启应用
-- 插件可配置、可停用、可卸载
-- 市场页提供发现、分类、搜索、收藏、最近收录
-- 主题类插件直接改变界面观感
 
 ### MCP 与技能
 

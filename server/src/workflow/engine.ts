@@ -5,7 +5,7 @@
  * `nodes.<id>.output`，供后续节点用 `{{ }}` 引用。
  *
  * 支持的节点：tool / llm / branch / present / wait / http / foreach / loop /
- * parallel / checkpoint / subagent（占位）/ subworkflow（占位）。
+ * parallel / checkpoint / subagent / subworkflow。
  * 失败按 optional 决定跳过还是中断；retry 按次数退避重试。
  */
 import { evaluateCondition, interpolateDeep, type Scope } from './expr.js'
@@ -57,9 +57,18 @@ export interface EngineOptions {
     prompt: string
     role?: string
     tools?: string[]
+    /** P1-22：节点超时 / 取消时中止子智能体。 */
+    signal?: AbortSignal
   }) => Promise<unknown>
   /** subworkflow 节点：运行另一个工作流（P5-02）。 */
-  runSubworkflow?: (input: { runId: string; nodeId: string; id: string; inputs: Record<string, unknown> }) => Promise<unknown>
+  runSubworkflow?: (input: {
+    runId: string
+    nodeId: string
+    id: string
+    inputs: Record<string, unknown>
+    /** P1-22：节点超时 / 取消时中止子工作流。 */
+    signal?: AbortSignal
+  }) => Promise<unknown>
   /** 每层节点完成后的进度回调（P5-04 持久化 checkpoint）。 */
   onProgress?: (state: {
     runId: string
@@ -324,21 +333,36 @@ export class WorkflowEngine {
         const tools = Array.isArray(node.config.tools)
           ? node.config.tools.filter((item): item is string => typeof item === 'string')
           : undefined
-        return this.options.runSubagent({
-          runId,
-          nodeId: node.id,
-          prompt,
-          ...(role === undefined ? {} : { role }),
-          ...(tools === undefined ? {} : { tools }),
-        })
+        const controller = new AbortController()
+        return withTimeout(
+          this.options.runSubagent({
+            runId,
+            nodeId: node.id,
+            prompt,
+            ...(role === undefined ? {} : { role }),
+            ...(tools === undefined ? {} : { tools }),
+            signal: controller.signal,
+          }),
+          this.options.nodeTimeoutMs,
+          () => controller.abort(),
+        )
       }
       case 'subworkflow': {
         if (this.options.runSubworkflow === undefined) {
           return { skipped: true, reason: 'subworkflow 节点未接线' }
         }
-        const id = String(interpolateDeep(node.config.id ?? '', scope))
-        const inputs = (interpolateDeep(node.config.inputs ?? {}, scope)) as Record<string, unknown>
-        return this.options.runSubworkflow({ runId, nodeId: node.id, id, inputs })
+        const controller = new AbortController()
+        return withTimeout(
+          this.options.runSubworkflow({
+            runId,
+            nodeId: node.id,
+            id: String(interpolateDeep(node.config.id ?? '', scope)),
+            inputs: interpolateDeep(node.config.inputs ?? {}, scope) as Record<string, unknown>,
+            signal: controller.signal,
+          }),
+          this.options.nodeTimeoutMs,
+          () => controller.abort(),
+        )
       }
       default:
         throw new Error(`未知节点类型：${node.type}`)
@@ -377,10 +401,15 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number | undefined): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number | undefined, onTimeout?: () => void): Promise<T> {
   if (timeoutMs === undefined) return promise
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`节点执行超时（${timeoutMs}ms）`)), timeoutMs)
+    // P1-22：超时不仅 reject，还要通知调用方中止底层操作（子智能体 /
+    // 子工作流），否则它们会在工作流继续后继续写文件。
+    const timer = setTimeout(() => {
+      onTimeout?.()
+      reject(new Error(`节点执行超时（${timeoutMs}ms）`))
+    }, timeoutMs)
     promise.then(
       (value) => {
         clearTimeout(timer)

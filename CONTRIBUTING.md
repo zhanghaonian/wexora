@@ -126,7 +126,7 @@ npm run docs:check
 这几条是硬约束，改之前先想清楚：
 
 1. **UI 与后端语义以 dsh 桌面版为准。** 不要自创形态；优先复用 dsh 已安装但未装配的 bundle。
-2. **插件市场走自研 `pluginMarket` + cordis + bundle 下发**，不引入 pnpm/patch 路径。
+2. **扩展面只保留 MCP 与技能市场**；dsh 插件与插件市场已从应用中移除，不要重新引入。
 3. **后端只监听 `127.0.0.1`。** 不要加 CORS，不要暴露到局域网。
 4. **工具执行有 OS 沙箱**（`wexora-sandbox.exe`，Job Object）。新增执行类工具时，
    确认它走 `runShell` 而不是自己 `spawn`。

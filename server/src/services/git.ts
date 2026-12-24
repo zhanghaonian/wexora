@@ -242,13 +242,27 @@ export async function commit(
 /**
  * 恢复工作区文件到某个 ref（默认 HEAD）。
  *
- * 只允许恢复**已跟踪**的文件；未跟踪文件不会被删除（`git restore` 对未跟踪
- * 文件本来也无效）。这是「改坏了就退回」的最小实现。
+ * 默认只恢复**已跟踪**的文件；`cleanUntracked` 为 true 时同时删除这些路径下
+ * 的未跟踪文件（`git clean -fd`），让「回到回合前」真正干净。这是破坏性操作，
+ * 工具层要求审批。
  */
-export async function restore(cwd: string, paths: string[], ref = 'HEAD'): Promise<{ restored: string[] }> {
+export async function restore(
+  cwd: string,
+  paths: string[],
+  ref = 'HEAD',
+  options: { cleanUntracked?: boolean } = {},
+): Promise<{ restored: string[]; cleaned: string[] }> {
   if (paths.length === 0) throw new GitError(1, 'paths 不能为空')
   await runGit(['restore', '--source', ref, '--', ...paths], { cwd })
-  return { restored: paths }
+  let cleaned: string[] = []
+  if (options.cleanUntracked === true) {
+    const result = await runGit(['clean', '-fd', '--', ...paths], { cwd })
+    cleaned = result.stdout
+      .split('\n')
+      .map((line) => line.replace(/^Removing\s+/, '').trim())
+      .filter((line) => line.length > 0)
+  }
+  return { restored: paths, cleaned }
 }
 
 /**

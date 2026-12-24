@@ -369,14 +369,44 @@ html body[data-wexora-focus][data-wexora-right-panel-open]
   }
 }
 
+/* 组内正文与组标题文字（图标 16 + 间距 6 + chevron 14 + 间距 6 = 42px）
+   共用同一条左基线；不再画竖线，避免在图标下露出半截。 */
 .wx-process-group__body {
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
-  margin-left: 7px;
-  padding-left: 16px;
-  border-left: 1px solid var(--dsw-alias-border-l2);
+  margin-left: 0;
+  padding-left: 42px;
+}
+
+/* 结论正文与组标题文字对齐：图标 16px + 间距 6px + chevron 14px + 间距 6px。 */
+.wx-answer {
+  min-width: 0;
+  margin-top: 6px;
+}
+
+/* 组内进度说明：一行灰字 + 小标签，不再渲染成整段正文，避免与结论混淆。 */
+.wx-process-group__text {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  min-width: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 13px;
+  line-height: 20px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.wx-process-group__textLabel {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  line-height: 16px;
 }
 
 /* 推理行（复刻 0.2.3 ReasoningRow 的极简形态）。 */
@@ -883,11 +913,12 @@ button[aria-label^='Access mode, current']:not(.wx-access-mode__trigger) {
 
 .wx-process-group__text {
   color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-  line-height: 18px;
+  font-size: 13px;
+  line-height: 20px;
   white-space: pre-wrap;
   word-break: break-word;
-  padding: 2px 0 2px 22px;
+  /* 父级 body 已经缩进到 42px，这里不再额外缩进，避免正文比结论更靠右。 */
+  padding: 2px 0;
 }
 
 /* 对话里的交付物卡片 */
@@ -897,6 +928,11 @@ button[aria-label^='Access mode, current']:not(.wx-access-mode__trigger) {
   padding: 0;
   border: 0;
   background: none;
+}
+
+/* 交付物卡片与组内正文 / 结论共用同一条左基线（42px）。 */
+.wx-deliverables[data-count] {
+  margin-left: 42px;
 }
 
 .wx-deliverables__head {
@@ -922,4 +958,24 @@ button[aria-label^='Access mode, current']:not(.wx-access-mode__trigger) {
   font-size: 12px;
   line-height: 20px;
   color: var(--dsw-alias-label-dimmed, var(--dsw-alias-label-caption));
+}
+
+/* 「查看全部」：推到行尾，点开右侧交付物页。 */
+.wx-deliverables__more {
+  margin-left: auto;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--dsw-alias-label-tertiary);
+  font-family: var(--wx-font-sans);
+  font-size: 12px;
+  line-height: 20px;
+  cursor: pointer;
+  transition: color 160ms ease, background 160ms ease;
+}
+
+.wx-deliverables__more:hover {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.06));
 }

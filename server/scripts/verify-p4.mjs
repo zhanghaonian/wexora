@@ -90,7 +90,8 @@ try {
   )
   const agents = agentFiles.loadAgentFiles(workspace)
   check('P4-6 解析出 agent 定义', agents.length === 1 && agents[0].name === 'reviewer', JSON.stringify(agents))
-  check('P4-6 frontmatter 字段', agents[0]?.description === '审查代码' && agents[0]?.maxTurns === 12, JSON.stringify(agents[0]))
+  // 不设子智能体轮次上限（用户明确要求不要步骤上限）：maxTurns 不再解析成运行期硬边界。
+  check('P4-6 frontmatter 字段（不设轮次上限）', agents[0]?.description === '审查代码', JSON.stringify(agents[0]))
   check('P4-6 tools 列表', JSON.stringify(agents[0]?.tools) === JSON.stringify(['read_file', 'search_text']), JSON.stringify(agents[0]?.tools))
   check('P4-6 正文作为 prompt', agents[0]?.prompt === '你是审查员。', JSON.stringify(agents[0]?.prompt))
   check('P4-6 按名字查找', agentFiles.findAgentFile(workspace, 'reviewer') !== undefined)

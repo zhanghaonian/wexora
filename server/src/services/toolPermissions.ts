@@ -47,6 +47,9 @@ export const TOOL_PERMISSIONS: Readonly<Record<string, ToolPermission>> = {
 
   // ---- 新增内置工具 ----
   read_file: { category: 'read', approval: 'never', reason: '读取工作区内文本文件' },
+  stat: { category: 'read', approval: 'never', reason: '查看工作区内文件 / 目录元数据' },
+  move_file: { category: 'write', approval: 'always', reason: '移动 / 重命名工作区文件' },
+  delete_file: { category: 'write', approval: 'always', reason: '删除工作区文件 / 目录' },
   view_image: { category: 'read', approval: 'never', reason: '读取工作区内图片（视觉模型）' },
   list_dir: { category: 'read', approval: 'never', reason: '列出工作区目录内容' },
   glob: { category: 'read', approval: 'never', reason: '按通配符查找工作区文件' },
@@ -104,6 +107,13 @@ export const TOOL_PERMISSIONS: Readonly<Record<string, ToolPermission>> = {
   git_checkpoint: { category: 'write', approval: 'never', reason: '记录一个回合快照（只写 ref，不改工作区）' },
   git_commit: { category: 'write', approval: 'always', reason: '提交 git 变更' },
   git_restore: { category: 'write', approval: 'always', reason: '把工作区文件恢复到某个提交' },
+  git_merge_worktree: { category: 'write', approval: 'always', reason: '把 worktree 的改动合并回主工作区' },
+  // ---- 多智能体编排（P0-4） ----
+  // 之前这四个工具不在表里，`effectivePermissionOf` 回落成 meta/never：
+  // 既不走写串行链，也不要求审批。子会话自己的工具仍按子会话的权限表审批。
+  task: { category: 'exec', approval: 'never', reason: '派发子智能体任务（子会话工具面独立审批）' },
+  task_parallel: { category: 'exec', approval: 'never', reason: '并行派发多个子智能体任务' },
+  orchestrate: { category: 'exec', approval: 'never', reason: '多智能体角色轮转编排' },
 }
 
 /** 白名单：初始为全部内置工具；registry.register() 会补充 MCP 工具。 */
@@ -235,6 +245,14 @@ export function removePermissionRule(id: string): boolean {
 }
 
 /** 通配符 -> 正则（只支持 `*` / `?`，其余字符转义）。 */
+/** P1-8???? / ??????`*` / `?`?? */
+export function matchesToolPattern(name: string, pattern: string): boolean {
+  const value = pattern.trim()
+  if (value.length === 0) return false
+  if (value === '*' || value === name) return true
+  return wildcardToRegExp(value).test(name)
+}
+
 function wildcardToRegExp(pattern: string, options?: { prefix?: boolean }): RegExp {
   const escaped = pattern
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
@@ -649,10 +667,12 @@ export function classifyCommand(command: string): CommandVerdict {
  * sessionId 可缺省（例如 workflows 直接调 registry.run）：缺省时按默认
  * （工作区内修改）行为，不套用会话访问模式。
  */
-export function checkExecutionGate(
+function checkExecutionGateUncounted(
   name: string,
   sessionId?: string,
   args?: Record<string, unknown>,
+  /** P1-8?Agent ??? tools.requireApproval???????? allow ???? */
+  extra?: { requireApproval?: string[] },
 ): ToolGate {
   const effectiveSessionId = sessionId ?? ACCESS_MODE_SESSION.getStore()
   let accessMode = effectiveSessionId === undefined ? undefined : getSessionAccessMode(effectiveSessionId)
@@ -777,6 +797,20 @@ export function checkExecutionGate(
       details: { tool: name, ruleId: rule.rule.id, effect: 'deny' },
     }
   }
+  // P1-8??????????????????????????????
+  if (
+    extra?.requireApproval !== undefined &&
+    extra.requireApproval.length > 0 &&
+    !isApproved(name, effectiveSessionId) &&
+    extra.requireApproval.some((pattern) => matchesToolPattern(name, pattern))
+  ) {
+    return {
+      ok: false,
+      code: 'TOOL_APPROVAL_REQUIRED',
+      message: `Agent ?????????${name}?`,
+      details: { tool: name, reason: 'preset-require-approval' },
+    }
+  }
   if (rule?.effect === 'allow') {
     return { ok: true }
   }
@@ -812,6 +846,47 @@ export function checkExecutionGate(
     }
   }
   return { ok: true }
+}
+
+/**
+ * P2-1：按会话统计「被闸门拦下的工具调用」。
+ *
+ * 预设遥测需要区分「模型没调用工具」与「调用了但被权限 / 审批 / 只读模式
+ * 拦下」；后者是提示词或权限配置有问题的强信号。计数只增内存，不落盘，
+ * 由 presetGovernance 在回合结束时读取。
+ */
+const TOOL_DENIAL_STATS = new Map<string, { total: number; tools: string[] }>()
+
+function recordToolDenial(sessionId: string, tool: string): void {
+  const stats = TOOL_DENIAL_STATS.get(sessionId) ?? { total: 0, tools: [] }
+  stats.total += 1
+  if (!stats.tools.includes(tool)) stats.tools.push(tool)
+  TOOL_DENIAL_STATS.set(sessionId, stats)
+}
+
+/** 会话级工具拒绝统计（P2-1 预设遥测）。 */
+export function toolDenialStats(sessionId: string): { total: number; tools: string[] } {
+  const stats = TOOL_DENIAL_STATS.get(sessionId)
+  return stats === undefined ? { total: 0, tools: [] } : { total: stats.total, tools: [...stats.tools] }
+}
+
+/** 测试 / 重置用。 */
+export function resetToolDenialStats(sessionId?: string): void {
+  if (sessionId === undefined) TOOL_DENIAL_STATS.clear()
+  else TOOL_DENIAL_STATS.delete(sessionId)
+}
+
+/** 执行闸门包装：统计被拒绝的调用，再原样返回判定结果。 */
+export function checkExecutionGate(
+  name: string,
+  sessionId?: string,
+  args?: Record<string, unknown>,
+  extra?: { requireApproval?: string[] },
+): ToolGate {
+  const effectiveSessionId = sessionId ?? ACCESS_MODE_SESSION.getStore()
+  const result = checkExecutionGateUncounted(name, sessionId, args, extra)
+  if (result.ok === false && effectiveSessionId !== undefined) recordToolDenial(effectiveSessionId, name)
+  return result
 }
 
 /** 审批快照（前端 / 调试用）。 */

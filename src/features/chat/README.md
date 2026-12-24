@@ -8,7 +8,7 @@ Host 侧拥有的那半段（`__DSH_BOOT__` 图 + 模块系统 `create()` + entr
 
 | 文件 | 作用 |
 | --- | --- |
-| `roster.ts` | 对话域 client bundle 名册（27 条），顺序 = 包依赖拓扑；每条含 `id` / 服务级 `inject` / `immediately` / `load()` |
+| `roster.ts` | 对话域 client bundle 名册（57 条：40 个官方 dsh entry + 17 个 `@wexora/*` 自有插件），顺序 = 包依赖拓扑；每条含 `id` / 服务级 `inject` / `immediately` / `load()` |
 | `module-system.ts` | 把 `src/client/bootstrap.tsx` 的 queue 门面补齐成框架 Host 的引导门面，物化 `ClientModuleSystem`，并组成 `__DSH_BOOT__` 图 |
 | `static-modules.ts` | 平台模块种子（react / react-dom / cordis / ui-slots / ui-primitives），与 dsh-client-web 的 `PLATFORM_MODULES` 一致 |
 | `boot.ts` | 装配主流程：`bootWexoraClient()` → 注册 UI bundle → 物化模块系统 → 逐个 `ctx.plugin` → 等 `uiRenderer` → `mount()` |
@@ -17,32 +17,47 @@ Host 侧拥有的那半段（`__DSH_BOOT__` 图 + 模块系统 `create()` + entr
 | `cordis.patch.yml` | 与 dsh-web-app 同形的 `dsh.client` 名册参考层（Host 侧对齐用） |
 | `ambient.d.ts` | 临时通配类型声明，仅用于包安装前让 `tsc` 通过 |
 
-## 注册顺序（27 条）
+## 注册顺序（57 条）
 
 ```
 modules → connection → typert-registry → api-gateway → api-remotes →
-runtime → ui-settings → locale → ui-theme → ui-layout → conversation →
-tool → sidebar → workspace → deliverables → plan → user-questions →
-jobs → input-trigger → subagent → attachment → message-feedback →
-commands → model-selection → permission-presets → reference → skill
+connection-api → runtime → ui-settings → locale → ui-theme → ui-layout →
+pages → ui-renderer → ui-conversation → chat-chrome → attachment-paste →
+preview → ui-tool → process-group → access-mode → template-dock →
+menu-direction → deliverable-card → preset-button → ui-cordis →
+ui-sidebar → ui-workspace → chat-workspace → onboarding →
+ui-deliverables → ui-plan → ui-user-questions → ui-jobs → input-trigger →
+ui-subagent → ui-attachment → message-feedback → commands →
+model-selection → settings-general → settings-models → agent-preset →
+permission-presets → goal → trajectory → workflow-run → settings-plugins →
+settings-plugin-inventory → brand-official → directory-picker-browse →
+directory-picker-native → agent → ui-plugins → mcp-skills → bots →
+reference → skill
 ```
 
-后 7 个（`message-feedback` / `reference` 等）依赖的 `remote.messageFeedback` /
-`remote.fileReferences` / `remote.sessionReferenceResolver` 命名空间只有在 Host
-挂载了对应 Remote 贡献时才就绪；缺失时对应插件保持 pending，**不影响对话主界面**
+名册尾部（`message-feedback` / `reference` / `skill` 等）依赖的
+`remote.messageFeedback` / `remote.fileReferences` /
+`remote.sessionReferenceResolver` 命名空间只有在 Host 挂载了对应 Remote
+贡献时才就绪；缺失时对应插件保持 pending，**不影响对话主界面**
 （cordis 的 inject 等待是逐插件的）。
 
-名册边界（有意排除）：
+名册边界（不在 `UI_CLIENT_PLUGINS` 里，但各有既定接线）：
 
-- `@deepseek-ai/dsh-client-hmr` / `@deepseek-ai/dsh-cordis-client-runner`：
-  两者 `inject` 都含 `loader`，而本装配走 loader-free 路径，不引入
-  `cordis-plugin-loader`。它们仍由 `bootWexoraClient()` 注册进队列，但不进图、不被
-  apply（hot-reload 与动态 cordis 插件不是对话域必需）。
+- `@deepseek-ai/dsh-client-hmr`：`inject` 含 `loader`，而本装配走 loader-free
+  路径，不引入 `cordis-plugin-loader`。它不进对话域名册，由
+  `src/client/bootstrap.tsx` 的 `CLIENT_PLUGINS` 在 dev 下注册，仅用于
+  hot-reload。
 - `@deepseek-ai/dsh-client-ui-primitives` / `@deepseek-ai/dsh-client-ui-slots`：
   没有 `./client`、没有 `dsh.client`，是纯 ESM 静态库，由 `static-modules.ts`
-  播进平台种子，不作为 entry。
-- `@deepseek-ai/dsh-client-ui-brand-official`：品牌由 A5 负责，本域只留
-  `brand.tsx` seam，不注册官方品牌 occupant。
+  播进 `STATIC_PLATFORM_MODULES`，不作为 entry。
+- `@deepseek-ai/dsh-client-web`：框架内核（`AppWebEntry` + plugin loader），
+  Wexora 走 loader-free 的自有 `src/client/bootstrap.tsx`，不把它当 entry。
+- `@deepseek-ai/dsh-cordis-client-runner`：动态 cordis 插件运行器，对话域不需要，
+  有意排除。
+
+以上 4 类之外，9 个官方 UI bundle（permission-presets / goal / trajectory /
+workflow-run / settings-plugins / settings-plugin-inventory / brand-official /
+directory-picker-browse / directory-picker-native）已全部进入名册。
 
 ## 为什么不用 `AppWebEntry` / `cordis-plugin-loader`
 
@@ -61,45 +76,20 @@ alias + define 绕过了这一点（它的产物里 `node:module` 是抛错桩�
 > `resolve.alias['node:module']` → 一个抛错桩；`define['process.env.CORDIS_SHARED'] = 'undefined'`、
 > `define['process.versions.node'] = '0.0.0'`。本目录的 `boot.ts` 不依赖该改动。
 
-## 阻塞项（A1 / 主会话）
+## 历史阻塞项（均已解除）
 
-1. **缺包**（本机 `node_modules` 未安装；`npm view` 确认都在 npm 上）：
-   ```
-   @deepseek-ai/dsh-typert-registry      @deepseek-ai/dsh-api-gateway
-   @deepseek-ai/dsh-api-remotes          @deepseek-ai/dsh-client-ui-settings
-   @deepseek-ai/dsh-client-ui-layout      @deepseek-ai/dsh-client-ui-conversation
-   @deepseek-ai/dsh-client-ui-tool        @deepseek-ai/dsh-client-ui-sidebar
-   @deepseek-ai/dsh-client-ui-workspace   @deepseek-ai/dsh-client-ui-deliverables
-   @deepseek-ai/dsh-client-ui-plan        @deepseek-ai/dsh-client-ui-user-questions
-   @deepseek-ai/dsh-client-ui-jobs        @deepseek-ai/dsh-client-ui-input-trigger
-   @deepseek-ai/dsh-client-ui-subagent    @deepseek-ai/dsh-client-ui-attachment
-   @deepseek-ai/dsh-client-ui-message-feedback
-   @deepseek-ai/dsh-client-ui-commands    @deepseek-ai/dsh-client-ui-model-selection
-   @deepseek-ai/dsh-client-ui-permission-presets
-   @deepseek-ai/dsh-client-ui-reference    @deepseek-ai/dsh-client-ui-skill
-   @deepseek-ai/dsh-client-ui-slots       @deepseek-ai/dsh-client-ui-primitives
-   ```
-   （`cordis-plugin-loader` 仅在走 canonical `AppWebEntry` 路径时才需要，本装配不 import。）
-   约束：未运行 `npm install`，未改 `package.json`。
-2. **接线**：`ChatDomain` 目前没有进入应用根。主会话在 `src/app/App.tsx` 或
-   `src/main.tsx` 里 `import { ChatDomain } from '@/features/chat'` 并渲染即可。
-   在接线之前，`vite build` 不会打包本目录（见下方验收说明）。
+1. **缺包**：官方 dsh client 包已安装到 `node_modules`（含 9 个新增 UI bundle），
+   `npx tsc -p tsconfig.json --noEmit` 通过。
+2. **接线**：`ChatDomain` 已进入 `src/app/App.tsx` 并作为应用根渲染。
 3. **连接协议**：`bootWexoraClient()` 已推导 `POST /api/<method>` 与
    `ws(s):///api/events.mux`、`ws(s):///api/events.host`。壳的 `/api` 代理必须
    同时转发 HTTP 与 WebSocket upgrade（壳侧核对）。
 
 ## 验收结果
 
-- `npx tsc --noEmit`：**通过**（2026-12-14）。靠 `ambient.d.ts` 的通配声明兜住
-  未安装的 `./client` 子路径与两个静态 UI 库；包安装后真实类型优先，可删该文件。
-- `npx vite build`：**通过**，但**尚未覆盖本目录**——`ChatDomain` 还没接进
-  `App.tsx`，构建图里没有它（`✓ 26 modules transformed`）。
-  作为反证，用临时 probe 配置把 `ChatDomain` 拉进构建图后，Build 立刻失败于：
-  ```
-  [vite]: Rollup failed to resolve import "@deepseek-ai/dsh-client-ui-slots"
-  from "D:/Wexora/src/features/chat/static-modules.ts".
-  ```
-  即：接线后、装包前必然失败；包装齐后应通过。probe 文件已删除。
+- `npx tsc -p tsconfig.json --noEmit`：**通过**（2026-12-24）。官方 dsh
+  client 包已安装，`./client` 子路径与静态 UI 库都有真实类型。
+- `ChatDomain` 已接进 `src/app/App.tsx`，`vite build` 的构建图包含本目录。
 
 ## 已知风险 / 下一步
 

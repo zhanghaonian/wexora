@@ -1,5 +1,6 @@
 /**
- * 「页面」状态：侧栏的插件 / 插件市场入口打开的是整片页面，不是设置弹框。
+ * 「页面」状态：侧栏的「智能体 / 机器人 / MCP 与技能」入口打开的是整片页面，
+ * 不是设置弹框。
  *
  * 页面本身由 `shell.overlay` 插槽承载（框架布局自带的全局覆盖层），
  * 这里只存「当前是哪一页」，并暴露给侧栏入口与顶部菜单用。
@@ -8,21 +9,17 @@
  * 侧栏入口同时引用，拆包后可能是两个模块实例，各自持状态会导致「设了页面却不显示」。
  */
 
-export type PageId = 'agent' | 'plugins' | 'plugins-market' | 'mcp-skills' | 'bots'
+export type PageId = 'agent' | 'mcp-skills' | 'bots'
 
 /** 页面对应的框架设置分区 id（`settings.section` 的注册 id）。 */
 export const PAGE_SECTION: Record<PageId, string> = {
   agent: 'wexora-agent',
-  plugins: 'plugins',
-  'plugins-market': 'wexora-plugins-market',
   'mcp-skills': 'wexora-mcp-skills',
   bots: 'wexora-bots',
 }
 
 export const PAGE_TITLE: Record<PageId, string> = {
   agent: '智能体',
-  plugins: '插件',
-  'plugins-market': '插件市场',
   'mcp-skills': 'MCP 与技能',
   bots: '机器人',
 }

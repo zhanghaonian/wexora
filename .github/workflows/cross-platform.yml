@@ -61,3 +61,32 @@ jobs:
 
       - name: 前端构建（冒烟）
         run: npm run build:web
+
+  package-smoke:
+    name: 打包冒烟（Linux）
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 构建
+        run: npm run build
+
+      # P5-4：非 Windows 平台由 before-pack 钩子写入沙箱占位文件，
+      # after-pack 钩子直接返回；这里验证 Linux 目录打包能跑通。
+      - name: 目录打包（不签名）
+        run: npm run pack:dir
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wexora-linux-dir
+          path: dist/
+          if-no-files-found: warn
