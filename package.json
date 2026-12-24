@@ -240,6 +240,10 @@
         "to": "server/package.json"
       },
       {
+        "from": "server/data",
+        "to": "server/data"
+      },
+      {
         "from": "server/node_modules",
         "to": "server/node_modules"
       },
