@@ -96,13 +96,24 @@ jobs:
           if ($notes) { gh release edit $tag --notes $notes }
           if ($tag -match '-(alpha|beta|rc)') { gh release edit $tag --prerelease }
 
-      - name: 上传构建日志（排查用）
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: wexora-release-log-${{ github.ref_name }}
-          path: build-release.log
-          if-no-files-found: ignore
+      - name: 失败时把日志推到 ci-logs 分支（公开可读）
+        if: failure()
+        shell: pwsh
+        run: |
+          # 匿名无法下载 Actions artifact / 读失败 job 日志，但 raw.githubusercontent.com
+          # 是公开的：把日志推到 ci-logs 分支即可直接读取定位问题。
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin ci-logs 2>$null
+          git checkout -B ci-logs origin/ci-logs 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            git checkout --orphan ci-logs
+            git rm -rf . 2>$null
+          }
+          Copy-Item build-release.log latest-release-failure.log -Force
+          git add -f latest-release-failure.log
+          git commit -m "ci: 记录 ${{ github.ref_name }} 发布失败日志" || $true
+          git push -f origin HEAD:ci-logs
 
       - name: 上传构建产物（排查用）
         uses: actions/upload-artifact@v4
