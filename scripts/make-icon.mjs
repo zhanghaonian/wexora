@@ -88,8 +88,14 @@ async function viaPng2icons() {
   try {
     mod = await import('png2icons')
   } catch {
+    // CI 干净环境既无 Pillow 也无 png2icons：只要仓库里已有现成 app.ico
+    // （特意纳入 git），就沿用，不阻断打包；否则才给出明确的安装指引。
+    if (fs.existsSync(TARGET) && fs.statSync(TARGET).size > 0) {
+      console.warn('[icon] 未找到 Pillow / png2icons，沿用仓库现有 app.ico')
+      return 'reused'
+    }
     fail(
-      '未找到 png2icons，且没有可用的 Pillow。请二选一：\n' +
+      '未找到 png2icons，且没有可用的 Pillow，也没有现成的 app.ico。请二选一：\n' +
         '  1) 准备 .venv 并安装 Pillow：python -m venv .venv；.venv\\Scripts\\python.exe -m pip install Pillow\n' +
         '  2) 安装 png2icons：npm install -D png2icons',
     )
@@ -101,6 +107,7 @@ async function viaPng2icons() {
   if (!ico) fail('png2icons 未能生成 ICO')
   fs.writeFileSync(TARGET, ico)
   console.log('[icon] 使用 png2icons 回退')
+  return 'generated'
 }
 
 function report() {
@@ -115,8 +122,8 @@ async function main() {
     return
   }
   console.warn('[icon] 未找到可用的 Pillow，回退 png2icons')
-  await viaPng2icons()
-  report()
+  const result = await viaPng2icons()
+  if (result !== 'reused') report()
 }
 
 main()

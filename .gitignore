@@ -12,7 +12,8 @@ node_modules/
 # 壳的源码态旧产物（现在由 `npm run build:shell` 生成到 shell/dist）
 /shell/main.js
 /shell/preload.js
-/shell/assets/app.ico
+# 注：shell/assets/app.ico 特意纳入版本控制——它是打包期图标输入，
+# CI 干净 checkout 没有 Pillow / png2icons，靠这份现成图标兜底保证打包不断。
 
 # 签名材料：含私钥，严禁入库；需要时本地自建 build/wexora-signing.pfx
 /build/
