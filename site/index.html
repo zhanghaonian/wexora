@@ -1,338 +1,314 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="Wexora（问境）· 抵达未至之境。本地优先的智能体工作台：7 种模型协议、80+ 内置工具、MCP 与技能生态、Bots 体系、三档权限与本机审计，数据留在本机，装好就能用。" />
-    <meta name="theme-color" content="#4176e6" />
-    <meta property="og:title" content="Wexora · 抵达未至之境" />
-    <meta property="og:description" content="本地优先的智能体工作台 · 数据留在本机 · 模型自由 · MIT 开源" />
-    <title>Wexora · 抵达未至之境</title>
+    <meta name="description" content="Wexora（问境）· 抵达未至之境。本地优先的智能体工作台：7 种模型协议、80+ 内置工具、MCP 与技能生态、有身份的 Bots，数据留在本机，装好就能用。MIT 开源。" />
+    <meta name="theme-color" content="#000000" />
+    <meta property="og:title" content="Wexora — 本地优先的智能体工作台" />
+    <meta property="og:description" content="Ship with agents, on your own machine. 数据留在本机 · MIT 开源" />
+    <title>Wexora — The local-first agent workspace</title>
     <link rel="icon" type="image/png" href="./logo-mark.png" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <!-- 内联 SVG 线性图标库：风格统一，不用 emoji -->
     <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
-      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4.5 6v5.5c0 4.7 3.1 8.4 7.5 9.5 4.4-1.1 7.5-4.8 7.5-9.5V6L12 3Z"/><path d="m9 12 2 2 4-4"/></symbol>
-      <symbol id="i-box" viewBox="0 0 24 24"><path d="M12 2.8 20.5 7v10L12 21.2 3.5 17V7L12 2.8Z"/><path d="M3.5 7 12 11.5 20.5 7M12 11.5v9.7"/></symbol>
-      <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2"/><path d="M9.5 3v3.5M14.5 3v3.5M9.5 17.5V21M14.5 17.5V21M3 9.5h3.5M3 14.5h3.5M17.5 9.5H21M17.5 14.5H21"/></symbol>
-      <symbol id="i-nodes" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8 7.4 10.8 15.8M16 7.4 13.2 15.8M8.5 6h7"/></symbol>
-      <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 2.5 2.1 6.4L20.5 11l-6.4 2.1L12 19.5l-2.1-6.4L3.5 11l6.4-2.1L12 2.5Z"/><path d="m19 17 .8 2.2L22 20l-2.2.8L19 23l-.8-2.2L16 20l2.2-.8L19 17Z"/></symbol>
-      <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
+      <symbol id="i-github" viewBox="0 0 24 24"><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 6v-3.9c0-1.1.1-1.6-.6-2.3 2.8-.3 5.6-1.4 5.6-6.1a4.8 4.8 0 0 0-1.3-3.3 4.5 4.5 0 0 0-.1-3.3s-1-.3-3.4 1.3a11.5 11.5 0 0 0-6.2 0C6.6 2.5 5.6 2.8 5.6 2.8a4.5 4.5 0 0 0-.1 3.3 4.8 4.8 0 0 0-1.3 3.3c0 4.7 2.8 5.8 5.6 6.1-.7.7-.7 1.4-.6 2.3V22"/></symbol>
       <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m0 0-4.5-4.5M12 15l4.5-4.5M4 18.5v1a1.5 1.5 0 0 0 1.5 1.5h13a1.5 1.5 0 0 0 1.5-1.5v-1"/></symbol>
       <symbol id="i-external" viewBox="0 0 24 24"><path d="M13.5 5H19v5.5M18.5 5.5 11 13M17.5 14v4.5h-13v-13H9"/></symbol>
-      <symbol id="i-github" viewBox="0 0 24 24"><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 6v-3.9c0-1.1.1-1.6-.6-2.3 2.8-.3 5.6-1.4 5.6-6.1a4.8 4.8 0 0 0-1.3-3.3 4.5 4.5 0 0 0-.1-3.3s-1-.3-3.4 1.3a11.5 11.5 0 0 0-6.2 0C6.6 2.5 5.6 2.8 5.6 2.8a4.5 4.5 0 0 0-.1 3.3 4.8 4.8 0 0 0-1.3 3.3c0 4.7 2.8 5.8 5.6 6.1-.7.7-.7 1.4-.6 2.3V22"/></symbol>
-      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M18.7 5.3l-1.4 1.4M6.7 17.3l-1.4 1.4"/></symbol>
-      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5Z"/></symbol>
-      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5 8 8 0 0 1-3.5-.8L4 20l1.7-4.5A7.5 7.5 0 1 1 20 11.5Z"/></symbol>
-      <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M12.5 15H17"/></symbol>
-      <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></symbol>
-      <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6.5 8h11v3.5a5.5 5.5 0 0 1-11 0V8ZM12 19v2"/></symbol>
-      <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21V5.5Z"/><path d="M4 18.5A2.5 2.5 0 0 1 6.5 16H20"/></symbol>
-      <symbol id="i-history" viewBox="0 0 24 24"><path d="M3.5 12a8.5 8.5 0 1 0 2.2-5.7M3.5 4v4h4M12 7.5V12l3 2"/></symbol>
-      <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></symbol>
       <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
-      <symbol id="i-bot" viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 4h6M9 13.5h.01M15 13.5h.01M9.5 17h5"/></symbol>
-      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
-      <symbol id="i-palette" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18c1.7 0 2.5-1.2 2-2.4-.5-1.1.2-2.1 1.4-2.1H18a3 3 0 0 0 3-3A9 9 0 0 0 12 3Z"/><circle cx="8" cy="10" r="1"/><circle cx="12" cy="7.5" r="1"/><circle cx="16" cy="10" r="1"/></symbol>
-      <symbol id="i-wf" viewBox="0 0 24 24"><rect x="3" y="3" width="6" height="5" rx="1.5"/><rect x="15" y="3" width="6" height="5" rx="1.5"/><rect x="9" y="16" width="6" height="5" rx="1.5"/><path d="M6 8v3h12V8M12 11v5"/></symbol>
-      <symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></symbol>
+      <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
       <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     </svg>
 
-    <div class="bg-aurora" aria-hidden="true"><span></span><span></span><span></span></div>
-
+    <!-- ============================================================== 顶栏 -->
     <header class="site-header">
       <div class="wrap header-inner">
-        <a class="brand" href="./" aria-label="Wexora 首页">
-          <img class="brand-mark" src="./logo-mark.png" alt="" width="32" height="32" />
+        <a class="brand" href="./">
+          <span class="brand-mark">◈</span>
           <span class="brand-name">Wexora</span>
         </a>
         <nav class="nav" aria-label="主导航">
-          <a href="#features">特性</a>
-          <a href="#ecosystem">生态</a>
-          <a href="#security">安全</a>
-          <a href="#capabilities">能力</a>
-          <a href="#download">下载</a>
+          <a href="#bots">Bots</a>
+          <a href="#loop">Workspace</a>
+          <a href="#models">Models</a>
+          <a href="#compare">Compare</a>
+          <a href="#faq">FAQ</a>
         </nav>
         <div class="header-right">
-          <button class="theme-toggle" id="theme-toggle" type="button" aria-label="切换明暗主题" title="切换明暗主题">
-            <svg class="icon-sun"><use href="#i-sun"/></svg>
-            <svg class="icon-moon"><use href="#i-moon"/></svg>
-          </button>
-          <a class="nav-repo" href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">
-            <svg class="ic"><use href="#i-github"/></svg> GitHub
+          <a class="github-pill" href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">
+            <svg class="ic"><use href="#i-github"/></svg>
+            <span>Star on GitHub</span>
           </a>
+          <a class="header-download" href="#download">Download</a>
         </div>
       </div>
     </header>
 
     <main>
-      <!-- ============================================================ HERO -->
+      <!-- ============================================================== HERO -->
       <section class="hero">
-        <div class="wrap hero-grid">
-          <div class="hero-copy">
-            <a class="pill" href="https://github.com/zhanghaonian/wexora/releases" target="_blank" rel="noopener noreferrer">
-              <span class="pill-dot"></span>
-              <span id="hero-pill-text">本地优先 · Windows 桌面 · MIT 开源</span>
-              <svg class="ic"><use href="#i-external"/></svg>
+        <div class="wrap hero-inner">
+          <p class="eyebrow">MIT 开源 · 本地优先 · Windows 桌面</p>
+          <h1 class="hero-title">抵达未至之境</h1>
+          <p class="hero-sub">
+            在本地并行运行任意模型与智能体，让 Bots 从对话、邮件或定时任务接活。
+            数据留在本机，装好就用。
+          </p>
+          <div class="hero-actions">
+            <a id="hero-download" class="btn btn-white" href="#download">
+              <svg class="ic"><use href="#i-download"/></svg> 下载 Windows 安装包
             </a>
-            <h1 class="hero-title">抵达<span class="grad">未至之境</span></h1>
-            <p class="hero-lead">
-              <strong>Wexora（问境）</strong>是本地优先的智能体工作台。7 种模型协议、
-              80+ 内置工具、MCP 与技能生态、有身份的 Bots，都收进同一个 Windows 窗口。
-              数据留在本机，装好就能用。
-            </p>
-            <div class="hero-actions">
-              <a id="hero-download" class="btn btn-primary" href="#download">
-                <svg class="ic"><use href="#i-download"/></svg> 下载 Windows 安装包
-              </a>
-              <a class="btn btn-ghost" href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">
-                <svg class="ic"><use href="#i-github"/></svg> 查看源码
-              </a>
-            </div>
-            <div class="hero-trust">
-              <span><svg class="ic"><use href="#i-check"/></svg> 数据不出本机</span>
-              <span><svg class="ic"><use href="#i-check"/></svg> 单安装包零依赖</span>
-              <span><svg class="ic"><use href="#i-check"/></svg> MIT 可审计</span>
-            </div>
+            <a class="btn btn-border" href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">
+              <svg class="ic"><use href="#i-github"/></svg> 查看 GitHub
+            </a>
+          </div>
+          <p class="hero-foot" id="hero-pill-text">Also MIT · 自托管 · 无需账号</p>
+        </div>
+      </section>
+
+      <!-- ================================ 特性 tab + 真实桌面版界面（主角） -->
+      <section class="showcase">
+        <div class="wrap">
+          <div class="tabbar" role="tablist" aria-label="核心能力">
+            <button class="tab on" data-tab="orchestrate" role="tab" aria-selected="true">Orchestrate agents</button>
+            <button class="tab" data-tab="bots" role="tab" aria-selected="false">Bots</button>
+            <button class="tab" data-tab="tools" role="tab" aria-selected="false">80+ tools</button>
+            <button class="tab" data-tab="preview" role="tab" aria-selected="false">Workspace &amp; preview</button>
+            <button class="tab" data-tab="local" role="tab" aria-selected="false">Local-first</button>
           </div>
 
-          <!-- 1:1 还原真实桌面版界面（浅色为真实默认态，Windows 标题栏、240px 侧栏、
-               会话头 + 预设 chip + 布局三钮、过程组、权限 chip、右侧预览面板） -->
-          <div class="hero-visual" aria-label="Wexora 桌面应用真实界面预览">
+          <div class="stage">
+            <div class="stage-caption" id="stage-caption">多智能体编排、子任务与共享记忆，都在同一个窗口。</div>
+            <!-- 真实桌面版 UI（浅色窗口置于纯黑舞台，与 orca.dev 的产品界面展示同构） -->
             <div class="app-window" data-app-theme="light">
-              <!-- Windows titleBarOverlay：40px，只有「应用 / 编辑」+ 系统按钮 -->
               <div class="app-titlebar">
                 <div class="app-menu"><span>应用</span><span>编辑</span></div>
                 <span class="app-titlebar-spacer"></span>
                 <div class="app-sysbtn"><i class="sym-min"></i><i class="sym-max"></i><i class="sym-close"></i></div>
               </div>
               <div class="app-body">
-                <!-- 侧栏 240px（按比例缩放） -->
                 <aside class="app-sidebar">
-                  <div class="app-side-top"><img src="./logo-mark.png" alt="" width="18" height="18" /><span>Wexora</span></div>
+                  <div class="app-side-top"><span class="side-logo">◈</span><span>Wexora</span></div>
                   <div class="app-side-new"><svg class="ic"><use href="#i-plus"/></svg> 新会话</div>
                   <div class="app-side-label">工作台</div>
-                  <div class="app-side-item active"><svg class="ic"><use href="#i-spark"/></svg> 智能体</div>
-                  <div class="app-side-item"><svg class="ic"><use href="#i-bot"/></svg> 机器人</div>
-                  <div class="app-side-item"><svg class="ic"><use href="#i-plug"/></svg> MCP 与技能</div>
+                  <div class="app-side-item active"><span>✦</span> 智能体</div>
+                  <div class="app-side-item"><span>▣</span> 机器人</div>
+                  <div class="app-side-item"><span>⚗</span> MCP 与技能</div>
                   <div class="app-side-label">工作区与会话</div>
-                  <div class="app-side-item"><svg class="ic"><use href="#i-chat"/></svg> 季度分析报告</div>
-                  <div class="app-side-item"><svg class="ic"><use href="#i-chat"/></svg> 数据管道重构</div>
-                  <div class="app-side-item"><svg class="ic"><use href="#i-chat"/></svg> 竞品调研与 PPT</div>
-                  <div class="app-side-foot"><svg class="ic"><use href="#i-monitor"/></svg> 设置</div>
+                  <div class="app-side-item"><span>▤</span> 季度分析报告</div>
+                  <div class="app-side-item"><span>▤</span> 数据管道重构</div>
+                  <div class="app-side-item"><span>▤</span> 竞品调研与 PPT</div>
+                  <div class="app-side-foot"><span>⚙</span> 设置</div>
                 </aside>
 
-                <!-- 主会话区 -->
                 <div class="app-main">
                   <div class="app-main-head">
-                    <span class="app-session-title">季度分析报告</span>
+                    <span class="app-session-title">Fix ACME-412: EU promo tax</span>
                     <span class="app-mode-chip">默认助手</span>
                     <span class="app-titlebar-spacer"></span>
                     <span class="app-layout-btns"><i></i><i></i><i></i></span>
                   </div>
                   <div class="app-chat">
-                    <div class="app-msg-user">帮我整理这份季度数据，输出一份带图表的分析报告。</div>
+                    <div class="app-msg-user">把 EU 促销税则拆成两个 worker 并行处理，完成后汇总。</div>
                     <div class="app-process">
-                      <div class="app-process-head"><svg class="ic"><use href="#i-spark"/></svg><span>思考</span><em>已完成 · 3 项</em></div>
+                      <div class="app-process-head"><span>✦</span><span>思考</span><em>已完成 · 3 项</em></div>
                       <div class="app-process-body">
                         <div><span class="app-step-dot done"></span>读取工作区文件 <em>完成</em></div>
-                        <div><span class="app-step-dot done"></span>提取表格数据（docx / xlsx）<em>完成</em></div>
-                        <div><span class="app-step-dot done"></span>生成分析图表 <em>完成</em></div>
+                        <div><span class="app-step-dot done"></span>拆分 tax-rules / promo-tests <em>完成</em></div>
+                        <div><span class="app-step-dot done"></span>汇总结果与交付物 <em>完成</em></div>
                       </div>
                     </div>
-                    <div class="app-answer">已提取 12 个核心指标并完成趋势对比，报告与图表已生成：</div>
-                    <div class="app-deliverable"><svg class="ic"><use href="#i-file"/></svg><div><strong>季度分析报告.xlsx</strong><span>交付物 · 5 张工作表</span></div><em>查看</em></div>
+                    <div class="app-answer">两个 worker 已在独立工作区完成，27 个回归测试全部通过：</div>
+                    <div class="app-deliverable"><span>▤</span><div><strong>季度分析报告.xlsx</strong><span>交付物 · 5 张工作表</span></div><em>查看</em></div>
                   </div>
                   <div class="app-composer">
                     <div class="app-composer-text">给智能体发消息</div>
                     <div class="app-composer-foot">
-                      <span class="app-access"><svg class="ic"><use href="#i-shield"/></svg>工作区内修改 ▾</span>
+                      <span class="app-access"><span>◈</span>工作区内修改 ▾</span>
                       <span class="app-send">↑</span>
                     </div>
                   </div>
                 </div>
 
-                <!-- 右侧预览面板：标签 + 「开始」指南胶囊 -->
                 <aside class="app-right">
-                  <div class="app-right-tabs"><span class="on">开始</span><span>工作区文件</span><span>交付物</span><span>终端</span><span>浏览器</span></div>
+                  <div class="app-right-tabs"><span class="on">开始</span><span>工作区文件</span><span>交付物</span><span>终端</span></div>
                   <div class="app-right-guide">
-                    <div class="app-guide-title"><svg class="ic"><use href="#i-book"/></svg> 开始</div>
-                    <div class="app-guide-item"><svg class="ic"><use href="#i-file"/></svg>工作区文件</div>
-                    <div class="app-guide-item"><svg class="ic"><use href="#i-box"/></svg>交付物</div>
-                    <div class="app-guide-item"><svg class="ic"><use href="#i-terminal"/></svg>新建终端</div>
-                    <div class="app-guide-item"><svg class="ic"><use href="#i-monitor"/></svg>浏览器</div>
+                    <div class="app-guide-title">开始</div>
+                    <div class="app-guide-item"><span>▤</span>工作区文件</div>
+                    <div class="app-guide-item"><span>▣</span>交付物</div>
+                    <div class="app-guide-item"><span>&gt;_</span>新建终端</div>
+                    <div class="app-guide-item"><span>◉</span>浏览器</div>
                   </div>
                 </aside>
               </div>
             </div>
-            <div class="app-float app-float-left"><svg class="ic"><use href="#i-lock"/></svg><div><strong>127.0.0.1</strong><span>仅本机监听</span></div></div>
-            <div class="app-float app-float-right"><svg class="ic"><use href="#i-bot"/></svg><div><strong>Bots 自动化</strong><span>定时任务 · 连接器</span></div></div>
           </div>
         </div>
       </section>
 
-      <!-- ======================================================= 数字指标条 -->
-      <section class="metrics-band">
-        <div class="wrap metrics-grid">
-          <div><strong>80+</strong><span>内置工具开箱可用</span></div>
-          <div><strong>7</strong><span>模型协议 · 12 家提供方</span></div>
-          <div><strong>400+</strong><span>本地 RPC 方法</span></div>
-          <div><strong>100%</strong><span>本地优先 · MIT 开源</span></div>
+      <!-- ======================================================= 技术栈背书 -->
+      <section class="strip">
+        <div class="wrap strip-inner">
+          <span class="strip-label">Built with</span>
+          <div class="strip-logos">
+            <span>Electron 41</span><span>React 18</span><span>TypeScript</span><span>Rust</span><span>cordis</span><span>MCP</span><span>node-pty</span>
+          </div>
         </div>
       </section>
 
-      <!-- ============================================================ 特性 -->
-      <section class="section" id="features">
+      <!-- ============================================================ BOTS -->
+      <section class="section" id="bots">
         <div class="wrap">
-          <div class="section-head reveal">
-            <span class="eyebrow">WHY WEXORA</span>
-            <h2>为「真正好用」而设计</h2>
-            <p>不是网页套壳，也不是十几个命令行工具的拼盘</p>
-          </div>
-          <div class="bento">
-            <article class="bento-card b-span2 b-hero reveal">
-              <div class="bento-icon" data-tone="blue"><svg class="ic"><use href="#i-shield"/></svg></div>
-              <h3>本地优先，数据不出门</h3>
-              <p>后端只监听 <code>127.0.0.1</code>，会话、工作区、凭据、技能、记忆全部落在本机；断网也能打开界面、翻历史、读文档。凭据用 AES + DPAPI 本机加密，RPC 令牌鉴权，外部进程不能随意驱动你的智能体。</p>
-              <div class="bento-tag-row"><span>DPAPI 加密凭据</span><span>RPC 令牌鉴权</span><span>一键备份与恢复</span></div>
-            </article>
-            <article class="bento-card reveal">
-              <div class="bento-icon" data-tone="green"><svg class="ic"><use href="#i-box"/></svg></div>
-              <h3>一个安装包</h3>
-              <p>不用先装 Node、Python 或任何运行时。Rust 启动器 + 内置后端与沙箱辅助进程，双击安装、启动即用。</p>
-            </article>
-            <article class="bento-card reveal">
-              <div class="bento-icon" data-tone="purple"><svg class="ic"><use href="#i-cpu"/></svg></div>
-              <h3>七种模型协议</h3>
-              <p>OpenAI Completions / Responses、Anthropic、Ollama、Gemini、Azure OpenAI、AWS Bedrock；内置 12 家提供方目录，模型清单自动发现，换一家不用改代码。</p>
-            </article>
-            <article class="bento-card reveal">
-              <div class="bento-icon" data-tone="orange"><svg class="ic"><use href="#i-nodes"/></svg></div>
-              <h3>三层扩展生态</h3>
-              <p>MCP（stdio / http / sse）、本地技能市场、插件市场各自独立，导入即生效；支持 OAuth2、工具 allowlist、健康分与 SBOM 校验。</p>
-            </article>
-            <article class="bento-card b-span2 reveal">
-              <div class="bento-icon" data-tone="cyan"><svg class="ic"><use href="#i-monitor"/></svg></div>
-              <h3>原生桌面体验，不是网页套壳</h3>
-              <p>40px Windows 原生标题栏、系统托盘、原生菜单与文件选择器、命令面板（Ctrl+P）、多标签与多窗口、分屏与专注模式、系统通知、开机自启、全局快捷键，以及自动检查 GitHub Releases 一键升级。</p>
-              <div class="bento-tag-row"><span>命令面板</span><span>多窗口 / 分屏</span><span>系统托盘</span><span>自动更新</span></div>
-            </article>
-          </div>
-        </div>
-      </section>
+          <p class="eyebrow">WEXORA BOTS, YOUR AI TEAMMATES</p>
+          <h2 class="section-title">有身份的本地智能体</h2>
+          <p class="section-sub">
+            在对话里 @ 它，或让邮件、定时任务把它叫醒。它们在你自己的机器上运行，
+            用你已经配置好的模型与工具，按工作项追踪每一件事直到完成。
+          </p>
 
-      <!-- ============================================================ 生态 -->
-      <section class="section section-alt" id="ecosystem">
-        <div class="wrap">
-          <div class="section-head reveal">
-            <span class="eyebrow">ECOSYSTEM</span>
-            <h2>工具、模型与自动化，一个都不少</h2>
-            <p>把散落在十几个工具里的能力，收进同一个可观测、可管控的工作台</p>
-          </div>
-          <div class="eco-grid">
-            <div class="eco-card reveal"><div class="eco-ic"><svg class="ic"><use href="#i-terminal"/></svg></div><h3>80+ 内置工具</h3><p>文件读写与 patch、命令执行、代码搜索、网页抓取、Git 操作、办公文档读写、OCR / 截图 / 录屏、语义检索、TTS、浏览器 CDP、电脑操作、Notebook 执行……工具调用过程全程可见。</p></div>
-            <div class="eco-card reveal"><div class="eco-ic"><svg class="ic"><use href="#i-cpu"/></svg></div><h3>模型自由</h3><p>7 种协议、12 家提供方并存，各自持有独立凭据。支持流式输出、reasoning 回灌、thinking budget、prompt caching、模型对比与降级可观测；Agent 预设一次配好随时复用。</p></div>
-            <div class="eco-card reveal"><div class="eco-ic"><svg class="ic"><use href="#i-bot"/></svg></div><h3>有身份的 Bots</h3><p>独立 home 目录 + <code>SOUL.md</code> / <code>MEMORY.md</code>、工作项看板、定时与事件自动化（含 24h 补跑）、Webhook / Telegram / 飞书 / GitHub 连接器、独立 git worktree worker、群聊 <code>@bot</code>。</p></div>
-            <div class="eco-card reveal"><div class="eco-ic"><svg class="ic"><use href="#i-wf"/></svg></div><h3>工作流与编排</h3><p>12 种工作流节点（tool / llm / branch / present / wait / http / foreach / loop / parallel / checkpoint / subagent / subworkflow）、cron 定时、子智能体能力交集与预算继承、多智能体共享记忆与结构化产物。</p></div>
-            <div class="eco-card reveal"><div class="eco-ic"><svg class="ic"><use href="#i-palette"/></svg></div><h3>办公与模板库</h3><p>DOCX / XLSX / PPTX 读取与写入，PPT 10 套配色 × 8 种版式、Word / Excel 模板，图表与 SVG 生成、Notebook 单元格执行、<code>node-pty</code> 交互式终端，产出直接汇入交付物列表。</p></div>
-            <div class="eco-card reveal"><div class="eco-ic"><svg class="ic"><use href="#i-db"/></svg></div><h3>记忆与上下文治理</h3><p>global / workspace / session 三作用域事实记忆，相关性与新鲜度混合打分召回；上下文预算环、自动 compact 与检查点、部分清理与撤销、<code>WEXORA.md</code> / <code>AGENTS.md</code> 提示词分层。</p></div>
-          </div>
-        </div>
-      </section>
-
-      <!-- ============================================================ 安全 -->
-      <section class="section" id="security">
-        <div class="wrap">
-          <div class="section-head reveal">
-            <span class="eyebrow">SECURITY &amp; TRUST</span>
-            <h2>能力强，边界更清楚</h2>
-            <p>权限、审批、沙箱、审计层层设防，危险动作先问过你</p>
-          </div>
-          <div class="cap-grid">
-            <div class="cap-card reveal"><div class="cap-ic"><svg class="ic"><use href="#i-lock"/></svg></div><h3>三档访问模式</h3><p>仅可查看 / 工作区内修改（默认）/ 完全权限，切到完全权限需风险确认；参数级 allow / ask / deny 规则与单次授权账本，回合结束即失效。</p></div>
-            <div class="cap-card reveal"><div class="cap-ic"><svg class="ic"><use href="#i-shield"/></svg></div><h3>沙箱与危险命令拦截</h3><p>插件子进程隔离与能力声明、Windows Rust Job Object 沙箱（随包分发并 SHA256 校验）、路径越界拒绝、18 类高危命令分类、网络出站 allowlist。</p></div>
-            <div class="cap-card reveal"><div class="cap-ic"><svg class="ic"><use href="#i-history"/></svg></div><h3>可导出审计链</h3><p>关键操作写哈希链审计日志，路径 / URL / IP 字段级脱敏，5 分钟告警去重、8MB 轮转、随时导出；一键备份与恢复覆盖设置、凭据、会话与技能全套。</p></div>
-          </div>
-        </div>
-      </section>
-
-      <!-- ============================================================ 能力 -->
-      <section class="section section-alt" id="capabilities">
-        <div class="wrap">
-          <div class="section-head reveal">
-            <span class="eyebrow">CAPABILITIES</span>
-            <h2>完整能力，一屏掌控</h2>
-            <p>计划、任务、审批、子智能体、会话与预览都在同一界面</p>
-          </div>
-          <div class="cap-grid">
-            <div class="cap-card reveal"><div class="cap-ic"><svg class="ic"><use href="#i-chat"/></svg></div><h3>智能体对话</h3><p>多轮流式输出、随时中断、会话搜索 / 置顶 / 导出 / 分叉、多模型并行、附件与多模态输入，工具调用与过程组全程可见。</p></div>
-            <div class="cap-card reveal"><div class="cap-ic"><svg class="ic"><use href="#i-plug"/></svg></div><h3>MCP、技能与插件市场</h3><p>MCP 三种传输与工具 allowlist；技能 <code>SKILL.md</code> 三层来源、按指纹缓存、导入即生效；插件 zip / GitHub 资产安装、崩溃归因与健康分。</p></div>
-            <div class="cap-card reveal"><div class="cap-ic"><svg class="ic"><use href="#i-wf"/></svg></div><h3>计划、目标与检查点</h3><p>DAG 计划与人工审批闸门、目标 Token 预算、任务板与待办、会话检查点与回滚（保留最近 10 个），长任务可回看可撤销。</p></div>
-            <div class="cap-card reveal"><div class="cap-ic"><svg class="ic"><use href="#i-file"/></svg></div><h3>工作区与右侧面板</h3><p>原生目录选择与路径打开；右侧面板覆盖「开始 / 工作区文件 / 交付物 / 终端 / 浏览器 / 群聊」，支持拖拽、分屏与全屏。</p></div>
-            <div class="cap-card reveal"><div class="cap-ic"><svg class="ic"><use href="#i-nodes"/></svg></div><h3>子智能体与多智能体</h3><p>主对话派生独立子任务、能力交集与预算继承；多角色编排共享记忆与结构化产物，支持单角色重试与预算拦截。</p></div>
-            <div class="cap-card reveal"><div class="cap-ic"><svg class="ic"><use href="#i-clock"/></svg></div><h3>定时任务与任务中心</h3><p>cron 5 段表达式、定时重试状态机、触发器与任务中心；Bots 自动化支持补跑 24 小时内错过的任务。</p></div>
-          </div>
-        </div>
-      </section>
-
-      <!-- ============================================================ 下载 -->
-      <section class="section" id="download">
-        <div class="wrap">
-          <div class="section-head reveal">
-            <span class="eyebrow">GET STARTED</span>
-            <h2>下载 Wexora</h2>
-            <p>Windows 10 22H2+（x64）· 安装包内置全部依赖</p>
-          </div>
-          <div class="download-card reveal">
-            <div class="download-main">
-              <div class="download-badge" id="dl-version">正在获取版本…</div>
-              <h3 id="dl-title">Wexora · Windows 安装包</h3>
-              <p id="dl-desc">下载后双击安装即可。首次启动会显示引导，帮你配置模型与默认工作区。</p>
-              <div class="download-actions" id="dl-actions">
-                <a id="dl-primary" class="btn btn-primary" href="#download">
-                  <svg class="ic"><use href="#i-download"/></svg> 检查安装包
-                </a>
-                <a class="btn btn-ghost" href="https://github.com/zhanghaonian/wexora/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">
-                  构建与排障说明 <svg class="ic"><use href="#i-external"/></svg>
-                </a>
-              </div>
-              <p class="download-tip" id="dl-status"></p>
+          <div class="three-col">
+            <div class="three-item">
+              <h3>Ask it in a thread</h3>
+              <p>在会话里提问或派活。它能检索工作区文件、记忆与技能，并在同一线程里回复。</p>
             </div>
-            <div class="download-side">
-              <div class="side-title">发布资产</div>
-              <div class="download-files" id="dl-files"><p class="files-hint">正在读取…</p></div>
-              <div class="side-note"><svg class="ic"><use href="#i-history"/></svg> 应用内「设置 → 系统 → 版本更新」可自动检查并一键升级。</div>
+            <div class="three-item">
+              <h3>Its work, in one list</h3>
+              <p>工作项看板追踪 Needs you / In progress / Done，需要你拍板时主动提醒，不丢上下文。</p>
+            </div>
+            <div class="three-item">
+              <h3>Bots work together</h3>
+              <p>给几个 Bot 一个共同目标，它们拆分任务、共享记忆、带上结构化产物回来汇总。</p>
+            </div>
+          </div>
+
+          <div class="bot-board">
+            <div class="bot-board-left">
+              <div class="bb-title"><span class="bb-logo">◈</span> Scout <span class="bb-tag">1 needs you</span></div>
+              <div class="bb-group">Needs you</div>
+              <div class="bb-row"><span>#42</span> Refund reply for Dana <em>2m</em></div>
+              <div class="bb-group">In progress</div>
+              <div class="bb-row"><span>#40</span> Stale search results <em>18m</em></div>
+              <div class="bb-row"><span>#39</span> Weekly metrics report <em>41m</em></div>
+            </div>
+            <div class="bot-board-right">
+              <div class="bb-thread">#42 Refund reply for Dana <span class="bb-tag">Needs you</span></div>
+              <div class="bb-msg"><strong>Scout</strong> “Hi Dana, your refund is on its way. It lands in 3 to 5 days.”</div>
+              <div class="bb-msg bb-q">Send this reply to Dana?</div>
+              <div class="bb-opts"><span>1</span> Send it now &nbsp; <span>2</span> Send it at 9 AM &nbsp; <span>3</span> Other…</div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- ======================================================== 更新日志 -->
-      <section class="section section-alt" id="changelog">
+      <!-- ==================================================== DEV LOOP -->
+      <section class="section section-alt" id="loop">
         <div class="wrap">
-          <div class="section-head reveal">
-            <span class="eyebrow">RELEASE NOTES</span>
-            <h2>更新日志</h2>
-            <p>来自 GitHub Releases 的最新发行说明</p>
+          <p class="eyebrow">YOUR DEV LOOP, AGENTIFIED</p>
+          <h2 class="section-title">一个工作台，覆盖完整链路</h2>
+          <p class="section-sub">
+            对话、工具、文件预览、终端、浏览器、定时任务与 Git 集成都在同一个应用里，
+            每一步都摊在对话流中，看得见、管得住、可回看。
+          </p>
+
+          <div class="feature-rows">
+            <div class="feature-row"><h3>Workspaces</h3><p>会话级隔离工作区，原生目录选择与路径打开，多个任务互不干扰。</p></div>
+            <div class="feature-row"><h3>Orchestration</h3><p>子智能体能力交集与预算继承，多角色编排共享记忆与结构化产物。</p></div>
+            <div class="feature-row"><h3>Chat or terminal</h3><p>对话流内嵌 80+ 工具调用过程，同时提供 <code>node-pty</code> 交互式终端。</p></div>
+            <div class="feature-row"><h3>MCP, skills &amp; plugins</h3><p>stdio / http / sse 三种传输，技能 <code>SKILL.md</code> 三层来源，插件市场一键安装。</p></div>
+            <div class="feature-row"><h3>Memory &amp; context</h3><p>三作用域事实记忆、上下文预算环、自动 compact 与检查点回滚。</p></div>
+            <div class="feature-row"><h3>Automations</h3><p>cron 定时、事件与 webhook 触发，Bots 自动补跑 24 小时内错过的任务。</p></div>
+            <div class="feature-row"><h3>Office &amp; previews</h3><p>Word / Excel / PPT 读写与模板库，OCR、截图、录屏、SVG 图表与富预览。</p></div>
+            <div class="feature-row"><h3>Git &amp; governance</h3><p>Git 操作、参数级权限审批、沙箱隔离、哈希链审计与一键备份恢复。</p></div>
           </div>
-          <div class="changelog-card reveal" id="changelog-body"><p class="files-hint">正在加载发行说明…</p></div>
+        </div>
+      </section>
+
+      <!-- =================================================== MODELS -->
+      <section class="section" id="models">
+        <div class="wrap">
+          <p class="eyebrow">BRING YOUR OWN MODEL / PROVIDER</p>
+          <h2 class="section-title">模型自由，不被一家绑定</h2>
+          <p class="section-sub">
+            7 种协议、12 家提供方并存，各自持有本机加密凭据。
+            接自建网关、本地推理或第三方中转，模型清单自动发现，换一家不用改代码。
+          </p>
+          <div class="provider-list">
+            <span>DeepSeek</span><span>OpenAI</span><span>Anthropic</span><span>Qwen</span>
+            <span>Moonshot</span><span>Zhipu</span><span>MiniMax</span><span>Ollama</span>
+            <span>Gemini</span><span>Azure OpenAI</span><span>AWS Bedrock</span><span>LongCat</span>
+            <span>OpenAI Responses</span><span>Any compatible endpoint</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- =================================================== 对比表 -->
+      <section class="section section-alt" id="compare">
+        <div class="wrap">
+          <p class="eyebrow">BUILT FOR AGENTS, NOT RETROFITTED</p>
+          <h2 class="section-title">本地优先，边界清楚</h2>
+          <p class="section-sub">网页套壳把数据交给云端，命令行拼盘把能力散在十几个工具里。Wexora 是完整的本地环境。</p>
+          <div class="compare-table">
+            <div class="ct-head"><span>Capability</span><span>Wexora</span><span>Web wrappers / CLI kits</span></div>
+            <div class="ct-row"><span>数据留在本地，仅监听 127.0.0.1</span><span class="yes">✓</span><span class="no">—</span></div>
+            <div class="ct-row"><span>单安装包，零外部运行时依赖</span><span class="yes">✓</span><span class="no">—</span></div>
+            <div class="ct-row"><span>7 种模型协议 / 12 家提供方</span><span class="yes">✓</span><span>Limited</span></div>
+            <div class="ct-row"><span>80+ 内置工具 + MCP / 技能 / 插件</span><span class="yes">✓</span><span>Partial</span></div>
+            <div class="ct-row"><span>有身份的 Bots + 定时 / 连接器</span><span class="yes">✓</span><span class="no">—</span></div>
+            <div class="ct-row"><span>三档权限 + 参数级审批 + 沙箱 + 审计链</span><span class="yes">✓</span><span>Limited</span></div>
+            <div class="ct-row"><span>原生窗口 / 托盘 / 命令面板 / 自动更新</span><span class="yes">✓</span><span class="no">—</span></div>
+            <div class="ct-row"><span>MIT 开源，可审计可贡献</span><span class="yes">✓</span><span class="no">—</span></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================================================= FAQ -->
+      <section class="section" id="faq">
+        <div class="wrap">
+          <p class="eyebrow">FREQUENTLY ASKED QUESTIONS</p>
+          <h2 class="section-title">常见问题</h2>
+          <div class="faq-list">
+            <details class="faq"><summary>什么是 Wexora？<span class="faq-ic"></span></summary><p>一款本地优先的智能体工作台，把对话、工具调用、工作区、MCP 与模型管理收进同一个 Windows 桌面应用，MIT 开源。</p></details>
+            <details class="faq"><summary>数据会上传到云端吗？<span class="faq-ic"></span></summary><p>不会。后端只监听 <code>127.0.0.1</code>，会话、工作区、凭据、技能与记忆全部落在本机；凭据用 AES + DPAPI 加密存储。</p></details>
+            <details class="faq"><summary>支持哪些模型？<span class="faq-ic"></span></summary><p>OpenAI Completions / Responses、Anthropic、Ollama、Gemini、Azure OpenAI、AWS Bedrock 共 7 种协议，内置 12 家提供方目录，也支持任意兼容端点。</p></details>
+            <details class="faq"><summary>需要预先安装 Node 或 Python 吗？<span class="faq-ic"></span></summary><p>不需要。安装包内置自研后端、Rust 启动器与沙箱辅助进程，双击安装、启动即用，升级就是覆盖安装或应用内一键更新。</p></details>
+            <details class="faq"><summary>如何保证工具调用安全？<span class="faq-ic"></span></summary><p>三档访问模式（默认「工作区内修改」）、参数级 allow/ask/deny、单次授权账本、危险命令分类、Job Object 沙箱与可导出的哈希链审计日志。</p></details>
+            <details class="faq"><summary>是免费的吗？<span class="faq-ic"></span></summary><p>是。Wexora 采用 MIT 许可，完全免费且开源；你只需自备所用模型的 API 凭据或本地模型。</p></details>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================================================= CTA -->
+      <section class="cta" id="download">
+        <div class="wrap cta-inner">
+          <p class="eyebrow">GET WEXORA</p>
+          <h2 class="cta-title">免费、开源，装好即用。</h2>
+          <p class="cta-sub" id="dl-version">正在获取最新版本…</p>
+          <div class="hero-actions">
+            <a id="dl-primary" class="btn btn-white" href="#download">
+              <svg class="ic"><use href="#i-download"/></svg> 检查安装包
+            </a>
+            <a class="btn btn-border" href="https://github.com/zhanghaonian/wexora/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">
+              构建与排障说明 <svg class="ic"><use href="#i-external"/></svg>
+            </a>
+          </div>
+          <p class="cta-note" id="dl-status"></p>
+          <div class="release-assets" id="dl-files"></div>
         </div>
       </section>
     </main>
 
+    <!-- ========================================================= FOOTER -->
     <footer class="site-footer">
       <div class="wrap footer-inner">
-        <div class="footer-brand"><img src="./logo-mark.png" alt="" width="24" height="24" /><span>Wexora（问境）· 抵达未至之境</span></div>
-        <div class="footer-links">
-          <a href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">仓库</a>
-          <a href="https://github.com/zhanghaonian/wexora/releases" target="_blank" rel="noopener noreferrer">Releases</a>
-          <a href="https://github.com/zhanghaonian/wexora/issues" target="_blank" rel="noopener noreferrer">反馈问题</a>
-          <span>MIT © Wexora</span>
+        <div class="footer-brand"><span class="brand-mark">◈</span><span>Wexora · 抵达未至之境</span></div>
+        <div class="footer-cols">
+          <div><strong>Product</strong><a href="#download">Download</a><a href="https://github.com/zhanghaonian/wexora/releases">Changelog</a><a href="#faq">FAQ</a></div>
+          <div><strong>Community</strong><a href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">GitHub</a><a href="https://github.com/zhanghaonian/wexora/issues" target="_blank" rel="noopener noreferrer">Issues</a><a href="https://github.com/zhanghaonian/wexora/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">Contributing</a></div>
+          <div><strong>Docs</strong><a href="https://github.com/zhanghaonian/wexora/blob/main/README.md" target="_blank" rel="noopener noreferrer">README</a><a href="https://github.com/zhanghaonian/wexora/blob/main/docs/OPS.md" target="_blank" rel="noopener noreferrer">运维与发布</a><a href="https://github.com/zhanghaonian/wexora/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a></div>
         </div>
       </div>
+      <div class="wrap footer-bottom"><span>© 2026 Wexora · MIT License</span><span>本地优先 · 为使用智能体的人而造</span></div>
     </footer>
 
     <script src="./app.js" defer></script>
