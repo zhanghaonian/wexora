@@ -161,16 +161,16 @@ computing gzip size...
 [2mweb/[22m[36massets/css-Z72CF80r.js                           [39m[1m[2m   53.37 kB[22m[1m[22m[2m │ gzip:  12.44 kB[22m
 [2mweb/[22m[36massets/client-C1zvJGgs.js                        [39m[1m[2m   54.29 kB[22m[1m[22m[2m │ gzip:  13.49 kB[22m
 [2mweb/[22m[36massets/client-8gT_MMC2.js                        [39m[1m[2m   58.58 kB[22m[1m[22m[2m │ gzip:  16.71 kB[22m
-[2mweb/[22m[36massets/markdown-Cvjx9yec.js                      [39m[1m[2m   59.34 kB[22m[1m[22m[2m │ gzip:   5.64 kB[22m
-[2mweb/[22m[36massets/client-BnHzzPwM.js                        [39m[1m[2m   63.91 kB[22m[1m[22m[2m │ gzip:  19.00 kB[22m
-[2mweb/[22m[36massets/python-B6aJPvgy.js                        [39m[1m[2m   69.95 kB[22m[1m[22m[2m │ gzip:   9.13 kB[22m
-[2mweb/[22m[36massets/c-BIGW1oBm.js                             [39m[1m[2m   72.11 kB[22m[1m[22m[2m │ gzip:  10.51 kB[22m
-[2mweb/[22m[36massets/docx-preview-BdOE9SLY.js                  [39m[1m[2m   77.43 kB[22m[1m[22m[2m │ gzip:  21.31 kB[22m
 [33m
 (!) Some chunks are larger than 1200 kB after minification. Consider:
 - Using dynamic import() to code-split the application
 - Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
 - Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.[39m
+[2mweb/[22m[36massets/markdown-Cvjx9yec.js                      [39m[1m[2m   59.34 kB[22m[1m[22m[2m │ gzip:   5.64 kB[22m
+[2mweb/[22m[36massets/client-BnHzzPwM.js                        [39m[1m[2m   63.91 kB[22m[1m[22m[2m │ gzip:  19.00 kB[22m
+[2mweb/[22m[36massets/python-B6aJPvgy.js                        [39m[1m[2m   69.95 kB[22m[1m[22m[2m │ gzip:   9.13 kB[22m
+[2mweb/[22m[36massets/c-BIGW1oBm.js                             [39m[1m[2m   72.11 kB[22m[1m[22m[2m │ gzip:  10.51 kB[22m
+[2mweb/[22m[36massets/docx-preview-BdOE9SLY.js                  [39m[1m[2m   77.43 kB[22m[1m[22m[2m │ gzip:  21.31 kB[22m
 [2mweb/[22m[36massets/swift-C2oV4EkX.js                         [39m[1m[2m   87.23 kB[22m[1m[22m[2m │ gzip:  14.84 kB[22m
 [2mweb/[22m[36massets/csharp-B_TYUkTI.js                        [39m[1m[2m   91.44 kB[22m[1m[22m[2m │ gzip:  10.84 kB[22m
 [2mweb/[22m[36massets/jszip.min-D0fB3QWq.js                     [39m[1m[2m   97.53 kB[22m[1m[22m[2m │ gzip:  30.28 kB[22m
@@ -192,7 +192,7 @@ computing gzip size...
 [2mweb/[22m[36massets/exceljs.min-BfABixyv.js                   [39m[1m[2m  940.03 kB[22m[1m[22m[2m │ gzip: 271.24 kB[22m
 [2mweb/[22m[36massets/index-ClICiyi6.js                         [39m[1m[33m1,243.87 kB[39m[22m[2m │ gzip: 347.87 kB[22m
 [2mweb/[22m[36massets/pptx-preview.es-3FdL8jD4.js               [39m[1m[33m1,255.26 kB[39m[22m[2m │ gzip: 401.49 kB[22m
-[32m✓ built in 15.04s[39m
+[32m✓ built in 14.96s[39m
 
 > wexora@0.1.0 build:shell
 > tsc -p shell/tsconfig.json && node -e "require('fs').copyFileSync('shell/package.json','shell/dist/package.json')"
@@ -236,24 +236,24 @@ computing gzip size...
 ==> 清理上次构建的 exe 产物
 
 ==> npx electron-builder --win --publish always
-  • electron-builder  version=25.1.8 os=10.0.26100
+  • electron-builder  version=25.1.8 os=10.0.20348
   • loaded configuration  file=package.json ("build" field)
   • executing @electron/rebuild  electronVersion=41.3.0 arch=x64 buildFromSource=false appDir=./
   • installing native dependencies  arch=x64
   • preparing       moduleName=node-pty arch=x64
-  ⨯ Error: Could not find any Visual Studio installation to use
-    at VisualStudioFinder.fail (D:\a\wexora\wexora\node_modules\node-gyp\lib\find-visualstudio.js:122:47)
-    at D:\a\wexora\wexora\node_modules\node-gyp\lib\find-visualstudio.js:75:16
-    at VisualStudioFinder.findVisualStudio2013 (D:\a\wexora\wexora\node_modules\node-gyp\lib\find-visualstudio.js:380:14)
-    at D:\a\wexora\wexora\node_modules\node-gyp\lib\find-visualstudio.js:71:14
-    at VisualStudioFinder.findVisualStudio2015 (D:\a\wexora\wexora\node_modules\node-gyp\lib\find-visualstudio.js:364:14)
-    at D:\a\wexora\wexora\node_modules\node-gyp\lib\find-visualstudio.js:67:12
-    at VisualStudioFinder.parseData (D:\a\wexora\wexora\node_modules\node-gyp\lib\find-visualstudio.js:237:5)
-    at D:\a\wexora\wexora\node_modules\node-gyp\lib\find-visualstudio.js:143:14
-    at ChildProcess.exithandler (node:child_process:414:7)
+  ⨯ Traceback (most recent call last):
+  File "D:\a\wexora\wexora\node_modules\node-gyp\gyp\gyp_main.py", line 42, in <module>
+    import gyp  # noqa: E402
+    ^^^^^^^^^^
+  File "D:\a\wexora\wexora\node_modules\node-gyp\gyp\pylib\gyp\__init__.py", line 9, in <module>
+    import gyp.input
+  File "D:\a\wexora\wexora\node_modules\node-gyp\gyp\pylib\gyp\input.py", line 19, in <module>
+    from distutils.version import StrictVersion
+ModuleNotFoundError: No module named 'distutils'
+Error: `gyp` failed with exit code: 1
+    at ChildProcess.onCpExit (D:\a\wexora\wexora\node_modules\node-gyp\lib\configure.js:325:16)
     at ChildProcess.emit (node:events:524:28)
-    at maybeClose (node:internal/child_process:1104:16)
-    at ChildProcess._handle.onexit (node:internal/child_process:304:5)
+    at ChildProcess._handle.onexit (node:internal/child_process:293:12)
 
 
   ⨯ node-gyp failed to rebuild 'D:\a\wexora\wexora\node_modules\node-pty'  failedTask=build stackTrace=Error: node-gyp failed to rebuild 'D:\a\wexora\wexora\node_modules\node-pty'
