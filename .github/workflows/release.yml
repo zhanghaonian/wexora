@@ -100,13 +100,18 @@ jobs:
       - name: 发布包自检
         run: npm run verify:dist
 
-      - name: 生成发行说明
+      - name: 生成发行说明并正式发布
         shell: pwsh
         run: |
           $tag = '${{ github.ref_name }}'
+          # electron-builder --publish always 创建的是 draft，必须显式转成正式发布，
+          # 否则匿名访问 /releases/latest 是 404，宣传页与客户端都拿不到安装包。
+          $args = @('release', 'edit', $tag, '--draft=false')
           $notes = gh api -X POST repos/zhanghaonian/wexora/releases/generate-notes -f tag_name=$tag --jq .body
-          if ($notes) { gh release edit $tag --notes $notes }
-          if ($tag -match '-(alpha|beta|rc)') { gh release edit $tag --prerelease }
+          if ($notes) { $args += @('--notes', $notes) }
+          if ($tag -match '-(alpha|beta|rc)') { $args += '--prerelease' }
+          gh @args
+          gh release view $tag --json tagName,isDraft,assets
 
       - name: 失败时把日志推到 ci-logs 分支（公开可读）
         if: failure()
