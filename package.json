@@ -1,6 +1,6 @@
-﻿{
+{
   "name": "wexora",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Wexora · 本地智能体工作台（Electron 壳 + React 前端 + cordis 客户端）",
   "main": "shell/dist/main.js",
@@ -238,10 +238,6 @@
       {
         "from": "server/package.json",
         "to": "server/package.json"
-      },
-      {
-        "from": "server/data",
-        "to": "server/data"
       },
       {
         "from": "server/node_modules",
