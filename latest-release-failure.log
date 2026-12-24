@@ -1,0 +1,230 @@
+
+> wexora@0.1.0 dist:publish
+> powershell -ExecutionPolicy Bypass -File scripts/build-exe.ps1 -Publish
+
+==> Wexora 打包（D:\a\wexora\wexora）
+
+==> 前置检查：node / npm
+v20.20.2
+10.8.2
+
+==> 构建前端（vite -> web\）与壳（tsc -> shell\dist\）
+
+> wexora@0.1.0 build
+> npm run build:server && npm run build:web && npm run build:shell
+
+
+> wexora@0.1.0 build:server
+> tsc -p server/tsconfig.json
+
+
+> wexora@0.1.0 build:web
+> vite build
+
+[36mvite v6.4.6 [32mbuilding for production...[36m[39m
+transforming...
+System.Management.Automation.RemoteException
+/static/logo.png referenced in /static/logo.png didn't resolve at build time, it will remain unchanged to be resolved at runtime
+[32m✓[39m 1184 modules transformed.
+rendering chunks...
+[33m[plugin vite:reporter] 
+(!) D:/a/wexora/wexora/src/features/chat/rpc-bridge.ts is dynamically imported by D:/a/wexora/wexora/src/features/chat/chrome-components.tsx but also statically imported by D:/a/wexora/wexora/src/features/chat/ChatDomain.tsx, D:/a/wexora/wexora/src/features/chat/chrome.ts, D:/a/wexora/wexora/src/features/chat/command-palette.tsx, D:/a/wexora/wexora/src/features/chat/session-tabs.tsx, dynamic import will not move module into another chunk.
+[39m
+computing gzip size...
+[2mweb/[22m[32massets/KaTeX_Size3-Regular-CTq5MqoE.woff         [39m[1m[2m    4.42 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Size4-Regular-Dl5lxZxV.woff2        [39m[1m[2m    4.93 kB[22m[1m[22m
+[2mweb/[22m[32mindex.html                                       [39m[1m[2m    4.95 kB[22m[1m[22m[2m │ gzip:   2.30 kB[22m
+[2mweb/[22m[32massets/KaTeX_Size2-Regular-Dy4dx90m.woff2        [39m[1m[2m    5.21 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Size1-Regular-mCD8mA8B.woff2        [39m[1m[2m    5.47 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Size4-Regular-BF-4gkZK.woff         [39m[1m[2m    5.98 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Size2-Regular-oD1tc_U0.woff         [39m[1m[2m    6.19 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Size1-Regular-C195tn64.woff         [39m[1m[2m    6.50 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Caligraphic-Regular-Di6jR-x-.woff2  [39m[1m[2m    6.91 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Caligraphic-Bold-Dq_IR9rO.woff2     [39m[1m[2m    6.91 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Size3-Regular-DgpXs0kz.ttf          [39m[1m[2m    7.59 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Caligraphic-Regular-CTRA-rTL.woff   [39m[1m[2m    7.66 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Caligraphic-Bold-BEiXGLvX.woff      [39m[1m[2m    7.72 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Script-Regular-D3wIWfF6.woff2       [39m[1m[2m    9.64 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_SansSerif-Regular-DDBCnlJ7.woff2    [39m[1m[2m   10.34 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Size4-Regular-DWFBv043.ttf          [39m[1m[2m   10.36 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Script-Regular-D5yQViql.woff        [39m[1m[2m   10.59 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Fraktur-Regular-CTYiF6lA.woff2      [39m[1m[2m   11.32 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Fraktur-Bold-CL6g_b3V.woff2         [39m[1m[2m   11.35 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Size2-Regular-B7gKUWhC.ttf          [39m[1m[2m   11.51 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_SansSerif-Italic-C3H0VqGB.woff2     [39m[1m[2m   12.03 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_SansSerif-Bold-D1sUS0GD.woff2       [39m[1m[2m   12.22 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Size1-Regular-Dbsnue_I.ttf          [39m[1m[2m   12.23 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_SansSerif-Regular-CS6fqUqJ.woff     [39m[1m[2m   12.32 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Caligraphic-Regular-wX97UBjC.ttf    [39m[1m[2m   12.34 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Caligraphic-Bold-ATXxdsX0.ttf       [39m[1m[2m   12.37 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Fraktur-Regular-Dxdc4cR9.woff       [39m[1m[2m   13.21 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Fraktur-Bold-BsDP51OF.woff          [39m[1m[2m   13.30 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Typewriter-Regular-CO6r4hn1.woff2   [39m[1m[2m   13.57 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_SansSerif-Italic-DN2j7dab.woff      [39m[1m[2m   14.11 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_SansSerif-Bold-DbIhKOiC.woff        [39m[1m[2m   14.41 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Typewriter-Regular-C0xS9mPB.woff    [39m[1m[2m   16.03 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Math-BoldItalic-CZnvNsCZ.woff2      [39m[1m[2m   16.40 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Math-Italic-t53AETM-.woff2          [39m[1m[2m   16.44 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Script-Regular-C5JkGWo-.ttf         [39m[1m[2m   16.65 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Main-BoldItalic-DxDJ3AOS.woff2      [39m[1m[2m   16.78 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Main-Italic-NWA7e6Wa.woff2          [39m[1m[2m   16.99 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Math-BoldItalic-iY-2wyZ7.woff       [39m[1m[2m   18.67 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Math-Italic-DA0__PXp.woff           [39m[1m[2m   18.75 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Main-BoldItalic-SpSLRI95.woff       [39m[1m[2m   19.41 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_SansSerif-Regular-BNo7hRIc.ttf      [39m[1m[2m   19.44 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Fraktur-Regular-CB_wures.ttf        [39m[1m[2m   19.57 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Fraktur-Bold-BdnERNNW.ttf           [39m[1m[2m   19.58 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Main-Italic-BMLOBm91.woff           [39m[1m[2m   19.68 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_SansSerif-Italic-YYjJ1zSn.ttf       [39m[1m[2m   22.36 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_SansSerif-Bold-CFMepnvq.ttf         [39m[1m[2m   24.50 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Main-Bold-Cx986IdX.woff2            [39m[1m[2m   25.32 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Main-Regular-B22Nviop.woff2         [39m[1m[2m   26.27 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Typewriter-Regular-D3Ib7_Hf.ttf     [39m[1m[2m   27.56 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_AMS-Regular-BQhdFMY1.woff2          [39m[1m[2m   28.08 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Main-Bold-Jm3AIy58.woff             [39m[1m[2m   29.91 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Main-Regular-Dr94JaBh.woff          [39m[1m[2m   30.77 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Math-BoldItalic-B3XSjfu4.ttf        [39m[1m[2m   31.20 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Math-Italic-flOr_0UB.ttf            [39m[1m[2m   31.31 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Main-BoldItalic-DzxPMmG6.ttf        [39m[1m[2m   32.97 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_AMS-Regular-DMm9YOAa.woff           [39m[1m[2m   33.52 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Main-Italic-3WenGoN9.ttf            [39m[1m[2m   33.58 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Main-Bold-waoOVXN0.ttf              [39m[1m[2m   51.34 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_Main-Regular-ypZvNtVU.ttf           [39m[1m[2m   53.58 kB[22m[1m[22m
+[2mweb/[22m[32massets/KaTeX_AMS-Regular-DRggAlZN.ttf            [39m[1m[2m   63.63 kB[22m[1m[22m
+[2mweb/[22m[35massets/plugin-B3odsnMw.css                       [39m[1m[2m    2.49 kB[22m[1m[22m[2m │ gzip:   0.74 kB[22m
+[2mweb/[22m[35massets/FileCard-CaPoPmwS.css                     [39m[1m[2m    3.29 kB[22m[1m[22m[2m │ gzip:   0.99 kB[22m
+[2mweb/[22m[35massets/template-dock-C026Qyar.css                [39m[1m[2m   15.30 kB[22m[1m[22m[2m │ gzip:   2.68 kB[22m
+[2mweb/[22m[35massets/plugin-BU1sJTvm.css                       [39m[1m[2m   20.26 kB[22m[1m[22m[2m │ gzip:   4.53 kB[22m
+[2mweb/[22m[35massets/index-BJXiPslh.css                        [39m[1m[2m   97.00 kB[22m[1m[22m[2m │ gzip:  21.82 kB[22m
+[2mweb/[22m[36massets/_commonjs-dynamic-modules-TDtrdbi3.js     [39m[1m[2m    0.24 kB[22m[1m[22m[2m │ gzip:   0.19 kB[22m
+[2mweb/[22m[36massets/notify-CX-xdm5u.js                        [39m[1m[2m    0.51 kB[22m[1m[22m[2m │ gzip:   0.32 kB[22m
+[2mweb/[22m[36massets/menu-direction-C7HdSz5s.js                [39m[1m[2m    0.80 kB[22m[1m[22m[2m │ gzip:   0.44 kB[22m
+[2mweb/[22m[36massets/workspace-BiHPoEu8.js                     [39m[1m[2m    1.12 kB[22m[1m[22m[2m │ gzip:   0.56 kB[22m
+[2mweb/[22m[36massets/api-namespaces-Doze_OqL.js                [39m[1m[2m    1.22 kB[22m[1m[22m[2m │ gzip:   0.49 kB[22m
+[2mweb/[22m[36massets/client-BZPIPeYl.js                        [39m[1m[2m    1.29 kB[22m[1m[22m[2m │ gzip:   0.66 kB[22m
+[2mweb/[22m[36massets/attachment-paste-BJ-zgRqD.js              [39m[1m[2m    1.45 kB[22m[1m[22m[2m │ gzip:   0.80 kB[22m
+[2mweb/[22m[36massets/connection-api-CttaLVlN.js                [39m[1m[2m    1.47 kB[22m[1m[22m[2m │ gzip:   0.67 kB[22m
+[2mweb/[22m[36massets/deliverable-card-BY5vcAut.js              [39m[1m[2m    1.48 kB[22m[1m[22m[2m │ gzip:   0.79 kB[22m
+[2mweb/[22m[36massets/ini-BEwlwnbL.js                           [39m[1m[2m    1.53 kB[22m[1m[22m[2m │ gzip:   0.50 kB[22m
+[2mweb/[22m[36massets/client-C92Xv6p0.js                        [39m[1m[2m    1.55 kB[22m[1m[22m[2m │ gzip:   0.78 kB[22m
+[2mweb/[22m[36massets/client-BzH6GEwm.js                        [39m[1m[2m    1.87 kB[22m[1m[22m[2m │ gzip:   1.04 kB[22m
+[2mweb/[22m[36massets/preset-button-CVUuiMY2.js                 [39m[1m[2m    2.31 kB[22m[1m[22m[2m │ gzip:   1.17 kB[22m
+[2mweb/[22m[36massets/client-Bpfoo_1f.js                        [39m[1m[2m    3.17 kB[22m[1m[22m[2m │ gzip:   1.49 kB[22m
+[2mweb/[22m[36massets/access-mode-B2rT9N3s.js                   [39m[1m[2m    3.47 kB[22m[1m[22m[2m │ gzip:   1.71 kB[22m
+[2mweb/[22m[36massets/client-fd-mt7yU.js                        [39m[1m[2m    3.68 kB[22m[1m[22m[2m │ gzip:   1.75 kB[22m
+[2mweb/[22m[36massets/xml-sdJ4AIDG.js                           [39m[1m[2m    5.38 kB[22m[1m[22m[2m │ gzip:   1.21 kB[22m
+[2mweb/[22m[36massets/toml-vGWfd6FD.js                          [39m[1m[2m    6.43 kB[22m[1m[22m[2m │ gzip:   1.28 kB[22m
+[2mweb/[22m[36massets/client-CXXvlLBZ.js                        [39m[1m[2m    6.96 kB[22m[1m[22m[2m │ gzip:   2.58 kB[22m
+[2mweb/[22m[36massets/client-BkTj-i9J.js                        [39m[1m[2m    7.47 kB[22m[1m[22m[2m │ gzip:   3.24 kB[22m
+[2mweb/[22m[36massets/client-BB8df7Yj.js                        [39m[1m[2m    7.58 kB[22m[1m[22m[2m │ gzip:   3.00 kB[22m
+[2mweb/[22m[36massets/kotlin-BdnUsdx6.js                        [39m[1m[2m    8.79 kB[22m[1m[22m[2m │ gzip:   2.13 kB[22m
+[2mweb/[22m[36massets/client-zw66wcwu.js                        [39m[1m[2m    8.82 kB[22m[1m[22m[2m │ gzip:   3.02 kB[22m
+[2mweb/[22m[36massets/client-pgFjCnHc.js                        [39m[1m[2m    9.66 kB[22m[1m[22m[2m │ gzip:   3.59 kB[22m
+[2mweb/[22m[36massets/client-BiYPo-Xf.js                        [39m[1m[2m    9.88 kB[22m[1m[22m[2m │ gzip:   3.89 kB[22m
+[2mweb/[22m[36massets/client-U93OzXtX.js                        [39m[1m[2m    9.90 kB[22m[1m[22m[2m │ gzip:   3.55 kB[22m
+[2mweb/[22m[36massets/plugin-mvhHtpV9.js                        [39m[1m[2m   10.32 kB[22m[1m[22m[2m │ gzip:   3.63 kB[22m
+[2mweb/[22m[36massets/yaml-Buea-lGh.js                          [39m[1m[2m   10.51 kB[22m[1m[22m[2m │ gzip:   2.27 kB[22m
+[2mweb/[22m[36massets/client-BzLQqW07.js                        [39m[1m[2m   10.61 kB[22m[1m[22m[2m │ gzip:   3.42 kB[22m
+[2mweb/[22m[36massets/process-group-CpzDo8oS.js                 [39m[1m[2m   11.18 kB[22m[1m[22m[2m │ gzip:   4.11 kB[22m
+[2mweb/[22m[36massets/client-DcSLUeR1.js                        [39m[1m[2m   11.21 kB[22m[1m[22m[2m │ gzip:   4.31 kB[22m
+[2mweb/[22m[36massets/client-DUwZ0Xa9.js                        [39m[1m[2m   13.45 kB[22m[1m[22m[2m │ gzip:   4.16 kB[22m
+[2mweb/[22m[36massets/client-BCE9hsL3.js                        [39m[1m[2m   13.62 kB[22m[1m[22m[2m │ gzip:   4.81 kB[22m
+[2mweb/[22m[36massets/chrome-BnVDyJBr.js                        [39m[1m[2m   13.67 kB[22m[1m[22m[2m │ gzip:   4.16 kB[22m
+[2mweb/[22m[36massets/client-CItp1dDG.js                        [39m[1m[2m   14.08 kB[22m[1m[22m[2m │ gzip:   4.64 kB[22m
+[2mweb/[22m[36massets/FileCard-DnXOmd5z.js                      [39m[1m[2m   14.30 kB[22m[1m[22m[2m │ gzip:   5.96 kB[22m
+[2mweb/[22m[36massets/rust-DPvrY3IQ.js                          [39m[1m[2m   15.17 kB[22m[1m[22m[2m │ gzip:   2.73 kB[22m
+[2mweb/[22m[36massets/lua-BaeVxFsk.js                           [39m[1m[2m   15.54 kB[22m[1m[22m[2m │ gzip:   3.16 kB[22m
+[2mweb/[22m[36massets/client-Ca-swogb.js                        [39m[1m[2m   15.82 kB[22m[1m[22m[2m │ gzip:   5.44 kB[22m
+[2mweb/[22m[36massets/client-DyGgBk7l.js                        [39m[1m[2m   16.37 kB[22m[1m[22m[2m │ gzip:   5.94 kB[22m
+[2mweb/[22m[36massets/client-C20SoXh_.js                        [39m[1m[2m   16.74 kB[22m[1m[22m[2m │ gzip:   6.29 kB[22m
+[2mweb/[22m[36massets/client-Btm1IyVz.js                        [39m[1m[2m   18.90 kB[22m[1m[22m[2m │ gzip:   6.50 kB[22m
+[2mweb/[22m[36massets/client-B0DoeMxu.js                        [39m[1m[2m   20.39 kB[22m[1m[22m[2m │ gzip:   6.45 kB[22m
+[2mweb/[22m[36massets/client-DqmjO571.js                        [39m[1m[2m   20.41 kB[22m[1m[22m[2m │ gzip:   6.58 kB[22m
+[2mweb/[22m[36massets/client-Ur6bV3pI.js                        [39m[1m[2m   20.53 kB[22m[1m[22m[2m │ gzip:   7.00 kB[22m
+[2mweb/[22m[36massets/client-CfdQjzjP.js                        [39m[1m[2m   20.75 kB[22m[1m[22m[2m │ gzip:   6.38 kB[22m
+[2mweb/[22m[36massets/template-dock-BGIc0aaX.js                 [39m[1m[2m   22.98 kB[22m[1m[22m[2m │ gzip:   8.46 kB[22m
+[2mweb/[22m[36massets/sql-DkvoVjww.js                           [39m[1m[2m   23.67 kB[22m[1m[22m[2m │ gzip:   7.48 kB[22m
+[2mweb/[22m[36massets/client-AcayVvnu.js                        [39m[1m[2m   24.02 kB[22m[1m[22m[2m │ gzip:   9.09 kB[22m
+[2mweb/[22m[36massets/client-DZ64l4IG.js                        [39m[1m[2m   24.19 kB[22m[1m[22m[2m │ gzip:   7.95 kB[22m
+[2mweb/[22m[36massets/client-Dt0sZYAn.js                        [39m[1m[2m   24.20 kB[22m[1m[22m[2m │ gzip:   8.31 kB[22m
+[2mweb/[22m[36massets/scss-Cw6XMfVs.js                          [39m[1m[2m   27.20 kB[22m[1m[22m[2m │ gzip:   4.20 kB[22m
+[2mweb/[22m[36massets/java-CylS5w8V.js                          [39m[1m[2m   27.22 kB[22m[1m[22m[2m │ gzip:   4.26 kB[22m
+[2mweb/[22m[36massets/client-s-nHW2tP.js                        [39m[1m[2m   27.36 kB[22m[1m[22m[2m │ gzip:   6.83 kB[22m
+[2mweb/[22m[36massets/client-CX9ES5eG.js                        [39m[1m[2m   27.50 kB[22m[1m[22m[2m │ gzip:   8.17 kB[22m
+[2mweb/[22m[36massets/client-JlFHTxTQ.js                        [39m[1m[2m   33.33 kB[22m[1m[22m[2m │ gzip:   9.07 kB[22m
+[2mweb/[22m[36massets/runtime-BXesvgWf.js                       [39m[1m[2m   36.82 kB[22m[1m[22m[2m │ gzip:   5.49 kB[22m
+[2mweb/[22m[36massets/client-BKtQyPOh.js                        [39m[1m[2m   38.47 kB[22m[1m[22m[2m │ gzip:  11.83 kB[22m
+[2mweb/[22m[36massets/shared-C1h_5mao.js                        [39m[1m[2m   43.66 kB[22m[1m[22m[2m │ gzip:  13.40 kB[22m
+[2mweb/[22m[36massets/client-DUkaNZK_.js                        [39m[1m[2m   44.20 kB[22m[1m[22m[2m │ gzip:  11.87 kB[22m
+[2mweb/[22m[36massets/go-C27-OAKa.js                            [39m[1m[2m   46.82 kB[22m[1m[22m[2m │ gzip:   5.18 kB[22m
+[2mweb/[22m[36massets/client-BZhXQNwD.js                        [39m[1m[2m   46.83 kB[22m[1m[22m[2m │ gzip:  14.79 kB[22m
+[2mweb/[22m[36massets/css-Z72CF80r.js                           [39m[1m[2m   53.37 kB[22m[1m[22m[2m │ gzip:  12.44 kB[22m
+[2mweb/[22m[36massets/client-C1zvJGgs.js                        [39m[1m[2m   54.29 kB[22m[1m[22m[2m │ gzip:  13.49 kB[22m
+[2mweb/[22m[36massets/client-8gT_MMC2.js                        [39m[1m[2m   58.58 kB[22m[1m[22m[2m │ gzip:  16.71 kB[22m
+[2mweb/[22m[36massets/markdown-Cvjx9yec.js                      [39m[1m[2m   59.34 kB[22m[1m[22m[2m │ gzip:   5.64 kB[22m
+[2mweb/[22m[36massets/client-BnHzzPwM.js                        [39m[1m[2m   63.91 kB[22m[1m[22m[2m │ gzip:  19.00 kB[22m
+[2mweb/[22m[36massets/python-B6aJPvgy.js                        [39m[1m[2m   69.95 kB[22m[1m[22m[2m │ gzip:   9.13 kB[22m
+[2mweb/[22m[36massets/c-BIGW1oBm.js                             [39m[1m[2m   72.11 kB[22m[1m[22m[2m │ gzip:  10.51 kB[22m
+[33m
+(!) Some chunks are larger than 1200 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.[39m
+[2mweb/[22m[36massets/docx-preview-BdOE9SLY.js                  [39m[1m[2m   77.43 kB[22m[1m[22m[2m │ gzip:  21.31 kB[22m
+[2mweb/[22m[36massets/swift-C2oV4EkX.js                         [39m[1m[2m   87.23 kB[22m[1m[22m[2m │ gzip:  14.84 kB[22m
+[2mweb/[22m[36massets/csharp-B_TYUkTI.js                        [39m[1m[2m   91.44 kB[22m[1m[22m[2m │ gzip:  10.84 kB[22m
+[2mweb/[22m[36massets/jszip.min-D0fB3QWq.js                     [39m[1m[2m   97.53 kB[22m[1m[22m[2m │ gzip:  30.28 kB[22m
+[2mweb/[22m[36massets/less-B1dDrJ26.js                          [39m[1m[2m   97.63 kB[22m[1m[22m[2m │ gzip:  14.70 kB[22m
+[2mweb/[22m[36massets/client-CZ34IZxm.js                        [39m[1m[2m  103.92 kB[22m[1m[22m[2m │ gzip:  23.48 kB[22m
+[2mweb/[22m[36massets/php-3XwJXOzo.js                           [39m[1m[2m  113.11 kB[22m[1m[22m[2m │ gzip:  28.74 kB[22m
+[2mweb/[22m[36massets/mdx-Cmh6b_Ma.js                           [39m[1m[2m  136.11 kB[22m[1m[22m[2m │ gzip:  23.35 kB[22m
+[2mweb/[22m[36massets/client-BdBVB4uu.js                        [39m[1m[2m  170.88 kB[22m[1m[22m[2m │ gzip:  45.63 kB[22m
+[2mweb/[22m[36massets/client-ml5gSmw0.js                        [39m[1m[2m  171.96 kB[22m[1m[22m[2m │ gzip:  49.72 kB[22m
+[2mweb/[22m[36massets/client-xLY0gRxw.js                        [39m[1m[2m  175.59 kB[22m[1m[22m[2m │ gzip:  38.05 kB[22m
+[2mweb/[22m[36massets/client-DvI3x4hh.js                        [39m[1m[2m  176.14 kB[22m[1m[22m[2m │ gzip:  47.77 kB[22m
+[2mweb/[22m[36massets/html-CXr8H5tY.js                          [39m[1m[2m  232.12 kB[22m[1m[22m[2m │ gzip:  28.31 kB[22m
+[2mweb/[22m[36massets/client-aT49KFGS.js                        [39m[1m[2m  239.40 kB[22m[1m[22m[2m │ gzip:  68.21 kB[22m
+[2mweb/[22m[36massets/plugin-DUrKFOW7.js                        [39m[1m[2m  247.12 kB[22m[1m[22m[2m │ gzip:  60.18 kB[22m
+[2mweb/[22m[36massets/mammoth.browser-B_fhca-G.js               [39m[1m[2m  305.03 kB[22m[1m[22m[2m │ gzip:  93.23 kB[22m
+[2mweb/[22m[36massets/plugin-B1mYuhZi.js                        [39m[1m[2m  362.86 kB[22m[1m[22m[2m │ gzip:  93.79 kB[22m
+[2mweb/[22m[36massets/ruby-vc8lxroo.js                          [39m[1m[2m  425.79 kB[22m[1m[22m[2m │ gzip:  41.30 kB[22m
+[2mweb/[22m[36massets/cpp-DddhVWhK.js                           [39m[1m[2m  796.96 kB[22m[1m[22m[2m │ gzip:  55.59 kB[22m
+[2mweb/[22m[36massets/exceljs.min-BfABixyv.js                   [39m[1m[2m  940.03 kB[22m[1m[22m[2m │ gzip: 271.24 kB[22m
+[2mweb/[22m[36massets/index-ClICiyi6.js                         [39m[1m[33m1,243.87 kB[39m[22m[2m │ gzip: 347.87 kB[22m
+[2mweb/[22m[36massets/pptx-preview.es-3FdL8jD4.js               [39m[1m[33m1,255.26 kB[39m[22m[2m │ gzip: 401.49 kB[22m
+[32m✓ built in 14.39s[39m
+
+> wexora@0.1.0 build:shell
+> tsc -p shell/tsconfig.json && node -e "require('fs').copyFileSync('shell/package.json','shell/dist/package.json')"
+
+
+==> 校验壳产物
+    shell\dist\main.js  (68.3 KB)
+    shell\dist\preload.js  (5.6 KB)
+    server\dist\index.js  (207.7 KB)
+
+==> 准备后端依赖与沙箱兼容启动器
+
+> wexora@0.1.0 collect:server
+> node scripts/collect-server-deps.mjs
+
+[collect-server-deps] 已收集 401 个包 -> server/node_modules（增量覆盖）
+
+> wexora@0.1.0 build:launcher
+> rustc -O --edition 2021 shell/launcher/main.rs -o shell/launcher/wexora-launcher.exe
+
+    D:\a\wexora\wexora\server\node_modules\@deepseek-ai\cordis\package.json  (1.2 KB)
+    D:\a\wexora\wexora\shell\launcher\wexora-launcher.exe  (228.5 KB)
+
+==> 生成 Windows 图标（shell\assets\app.ico）
+[icon] 未找到可用的 Pillow，回退 png2icons
+[icon] 未找到 png2icons，且没有可用的 Pillow。请二选一：
+  1) 准备 .venv 并安装 Pillow：python -m venv .venv；.venv\Scripts\python.exe -m pip install Pillow
+  2) 安装 png2icons：npm install -D png2icons
+图标生成失败（缺 Pillow 或 png2icons）（退出码 1）
+At D:\a\wexora\wexora\scripts\build-exe.ps1:67 char:9
++         throw "$FailMessage（退出码 $code）"
++         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : OperationStopped: (图标生成失败（缺 Pillow 或 png2icons）（退出码 1）:String) [], RuntimeException
+    + FullyQualifiedErrorId : 图标生成失败（缺 Pillow 或 png2icons）（退出码 1）
+ 
