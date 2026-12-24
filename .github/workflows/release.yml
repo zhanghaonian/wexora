@@ -76,7 +76,14 @@ jobs:
         run: |
           # 把完整构建日志同时落盘，失败时由后续步骤上传供排查。
           npm run dist:publish 2>&1 | Tee-Object -FilePath build-release.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            # 通过 ::error:: 注解输出末尾日志——check-runs annotations 是公开接口，
+            # 无需登录即可读取，便于快速定位 CI 上的打包/发布失败原因。
+            $tail = ((Get-Content build-release.log -Tail 30) -join ' | ') -replace '%', '%25'
+            Write-Host "::error::RELEASE_BUILD_FAILED: $tail"
+            exit $code
+          }
 
       - name: 发布包自检
         run: npm run verify:dist
