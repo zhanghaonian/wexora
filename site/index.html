@@ -9,6 +9,20 @@
     <meta property="og:description" content="Ship with agents, on your own machine. 数据留在本机 · MIT 开源" />
     <title>Wexora — The local-first agent workspace</title>
     <link rel="icon" type="image/png" href="./logo-mark.png" />
+    <script>
+      /* 首屏前确定主题，避免明暗闪烁 */
+      (function () {
+        try {
+          var mode = localStorage.getItem('wexora-site-theme') || 'dark'
+          var dark = mode === 'dark' || (mode === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
+          document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+          document.documentElement.dataset.themeMode = mode
+        } catch (e) {
+          document.documentElement.dataset.theme = 'dark'
+          document.documentElement.dataset.themeMode = 'dark'
+        }
+      })()
+    </script>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
@@ -19,6 +33,9 @@
       <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
       <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
       <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/></symbol>
+      <symbol id="i-auto" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
     </svg>
 
     <!-- ============================================================== 顶栏 -->
@@ -36,6 +53,11 @@
           <a href="#faq">FAQ</a>
         </nav>
         <div class="header-right">
+          <div class="theme-switch" role="group" aria-label="主题颜色">
+            <button type="button" class="theme-btn" data-theme-set="light" title="浅色主题" aria-label="浅色主题" aria-pressed="false"><svg class="ic"><use href="#i-sun"/></svg></button>
+            <button type="button" class="theme-btn" data-theme-set="dark" title="深色主题" aria-label="深色主题" aria-pressed="true"><svg class="ic"><use href="#i-moon"/></svg></button>
+            <button type="button" class="theme-btn" data-theme-set="system" title="跟随系统" aria-label="跟随系统" aria-pressed="false"><svg class="ic"><use href="#i-auto"/></svg></button>
+          </div>
           <a class="github-pill" href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">
             <svg class="ic"><use href="#i-github"/></svg>
             <span>Star on GitHub</span>
@@ -80,39 +102,40 @@
 
           <div class="stage">
             <div class="stage-caption" id="stage-caption">多智能体编排、子任务与共享记忆，都在同一个窗口。</div>
-            <!-- 真实桌面版 UI（浅色窗口置于纯黑舞台，与 orca.dev 的产品界面展示同构） -->
-            <div class="app-window" data-app-theme="light">
+            <!-- 真实桌面版 UI（可点击体验；默认浅色窗口置于舞台，可在标题栏切换明暗） -->
+            <div class="app-window" id="app-demo" data-app-theme="light">
               <div class="app-titlebar">
                 <div class="app-menu"><span>应用</span><span>编辑</span></div>
                 <span class="app-titlebar-spacer"></span>
+                <button type="button" class="app-theme-btn" data-action="app-theme" title="切换应用预览明暗主题" aria-label="切换应用预览明暗主题"><svg class="ic"><use href="#i-moon"/></svg></button>
                 <div class="app-sysbtn"><i class="sym-min"></i><i class="sym-max"></i><i class="sym-close"></i></div>
               </div>
               <div class="app-body">
                 <aside class="app-sidebar">
                   <div class="app-side-top"><img class="side-logo" src="./logo-mark.png" alt="" width="18" height="18" /><span>Wexora</span></div>
-                  <div class="app-side-new"><svg class="ic"><use href="#i-plus"/></svg> 新会话</div>
+                  <button type="button" class="app-side-new" data-action="new"><svg class="ic"><use href="#i-plus"/></svg> 新会话</button>
                   <div class="app-side-label">工作台</div>
-                  <div class="app-side-item active"><span>✦</span> 智能体</div>
-                  <div class="app-side-item"><span>▣</span> 机器人</div>
-                  <div class="app-side-item"><span>⚗</span> MCP 与技能</div>
+                  <button type="button" class="app-side-item active" data-scene="orchestrate"><span>✦</span> 智能体</button>
+                  <button type="button" class="app-side-item" data-scene="bots"><span>▣</span> 机器人</button>
+                  <button type="button" class="app-side-item" data-scene="tools"><span>⚗</span> MCP 与技能</button>
                   <div class="app-side-label">工作区与会话</div>
-                  <div class="app-side-item"><span>▤</span> 季度分析报告</div>
-                  <div class="app-side-item"><span>▤</span> 数据管道重构</div>
-                  <div class="app-side-item"><span>▤</span> 竞品调研与 PPT</div>
-                  <div class="app-side-foot"><span>⚙</span> 设置</div>
+                  <button type="button" class="app-side-item" data-scene="report"><span>▤</span> 季度分析报告</button>
+                  <button type="button" class="app-side-item" data-scene="pipeline"><span>▤</span> 数据管道重构</button>
+                  <button type="button" class="app-side-item" data-scene="preview"><span>▤</span> 竞品调研与 PPT</button>
+                  <button type="button" class="app-side-foot" data-scene="local"><span>⚙</span> 设置</button>
                 </aside>
 
                 <div class="app-main">
                   <div class="app-main-head">
-                    <span class="app-session-title">Fix ACME-412: EU promo tax</span>
-                    <span class="app-mode-chip">默认助手</span>
+                    <span class="app-session-title" id="app-session-title">Fix ACME-412: EU promo tax</span>
+                    <span class="app-mode-chip" id="app-mode-chip">默认助手</span>
                     <span class="app-titlebar-spacer"></span>
                     <span class="app-layout-btns"><i></i><i></i><i></i></span>
                   </div>
-                  <div class="app-chat">
+                  <div class="app-chat" id="app-chat">
                     <div class="app-msg-user">把 EU 促销税则拆成两个 worker 并行处理，完成后汇总。</div>
                     <div class="app-process">
-                      <div class="app-process-head"><span>✦</span><span>思考</span><em>已完成 · 3 项</em></div>
+                      <div class="app-process-head" data-action="toggle-process"><span>✦</span><span>思考</span><em>已完成 · 3 项</em></div>
                       <div class="app-process-body">
                         <div><span class="app-step-dot done"></span>读取工作区文件 <em>完成</em></div>
                         <div><span class="app-step-dot done"></span>拆分 tax-rules / promo-tests <em>完成</em></div>
@@ -120,28 +143,35 @@
                       </div>
                     </div>
                     <div class="app-answer">两个 worker 已在独立工作区完成，27 个回归测试全部通过：</div>
-                    <div class="app-deliverable"><span>▤</span><div><strong>季度分析报告.xlsx</strong><span>交付物 · 5 张工作表</span></div><em>查看</em></div>
+                    <div class="app-deliverable"><span>▤</span><div><strong>季度分析报告.xlsx</strong><span>交付物 · 5 张工作表</span></div><em data-action="open-deliverables">查看</em></div>
                   </div>
                   <div class="app-composer">
-                    <div class="app-composer-text">给智能体发消息</div>
+                    <input id="app-input" class="app-composer-text" type="text" placeholder="给智能体发消息，或试试下面的快捷提问…" autocomplete="off" />
                     <div class="app-composer-foot">
-                      <span class="app-access"><span>◈</span>工作区内修改 ▾</span>
-                      <span class="app-send">↑</span>
+                      <button type="button" class="app-access" id="app-access" data-action="access" title="点击切换权限模式"><span>◈</span><span>工作区内修改</span><span>▾</span></button>
+                      <button type="button" class="app-send" id="app-send" data-action="send" title="发送" aria-label="发送">↑</button>
                     </div>
                   </div>
                 </div>
 
                 <aside class="app-right">
-                  <div class="app-right-tabs"><span class="on">开始</span><span>工作区文件</span><span>交付物</span><span>终端</span></div>
-                  <div class="app-right-guide">
+                  <div class="app-right-tabs" id="app-right-tabs">
+                    <button type="button" class="on" data-panel="start">开始</button>
+                    <button type="button" data-panel="files">工作区文件</button>
+                    <button type="button" data-panel="deliverables">交付物</button>
+                    <button type="button" data-panel="terminal">终端</button>
+                    <button type="button" data-panel="browser">浏览器</button>
+                  </div>
+                  <div class="app-right-body" id="app-right-body">
                     <div class="app-guide-title">开始</div>
-                    <div class="app-guide-item"><span>▤</span>工作区文件</div>
-                    <div class="app-guide-item"><span>▣</span>交付物</div>
-                    <div class="app-guide-item"><span>&gt;_</span>新建终端</div>
-                    <div class="app-guide-item"><span>◉</span>浏览器</div>
+                    <button type="button" class="app-guide-item" data-panel-go="files"><span>▤</span>工作区文件</button>
+                    <button type="button" class="app-guide-item" data-panel-go="deliverables"><span>▣</span>交付物</button>
+                    <button type="button" class="app-guide-item" data-panel-go="terminal"><span>&gt;_</span>新建终端</button>
+                    <button type="button" class="app-guide-item" data-panel-go="browser"><span>◉</span>浏览器</button>
                   </div>
                 </aside>
               </div>
+              <div class="app-hint">可交互演示 · 点击侧栏、右侧面板、权限或输入消息试试 · 数据仅留在本机</div>
             </div>
           </div>
         </div>
