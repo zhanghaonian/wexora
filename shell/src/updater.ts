@@ -13,6 +13,8 @@
  * 开发模式（`app.isPackaged === false`）没有 `app-update.yml`，直接给出
  * `unsupported`，不调用 electron-updater，避免它抛「找不到更新配置」。
  */
+import { existsSync } from 'node:fs'
+import path from 'node:path'
 import { app, BrowserWindow, ipcMain } from 'electron'
 import { autoUpdater, type UpdateInfo } from 'electron-updater'
 
@@ -62,6 +64,42 @@ function setState(patch: Partial<UpdateState>): void {
 function messageOf(error: unknown): string {
   if (error instanceof Error) return error.message
   return String(error)
+}
+
+/**
+ * 是否存在更新源配置文件。
+ *
+ * `app.isPackaged === true` 只表示从 asar 运行——`electron-builder --dir` 产出的
+ * `win-unpacked/Wexora.exe` 也让 `app.isPackaged` 为真，但那种解包目录里根本没有
+ * `resources/app-update.yml`（只有 NSIS 安装包才写入）。若直接调 electron-updater，
+ * 会抛出难看的 `ENOENT: ... app-update.yml`。这里在调用前先探测，给出友好降级。
+ */
+function hasUpdateConfig(): boolean {
+  const resources = app.getAppPath().includes('app.asar')
+    ? path.join(path.dirname(app.getAppPath()), 'app-update.yml')
+    : path.join(process.resourcesPath, 'app-update.yml')
+  if (existsSync(resources)) return true
+  return existsSync(resources.replace(/\.yml$/, '.yaml'))
+}
+
+/** 把底层报错转成用户可读文案，避免把 ENOENT 长路径直接丢到设置页。 */
+function friendlyError(error: unknown): string {
+  const raw = messageOf(error)
+  if (/ENOENT|app-update\.ya?ml|Could not find|no such file/i.test(raw)) {
+    return '当前为解包或开发环境，不含更新配置；请使用正式安装包以启用自动更新。'
+  }
+  if (/ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|getaddrinfo|network|socket/i.test(raw)) {
+    return '无法连接更新服务器，请检查网络后重试。'
+  }
+  if (/404|Not Found/i.test(raw)) {
+    return '远端暂未找到发行包，请稍后再试或直接访问 GitHub Releases。'
+  }
+  return raw.length > 160 ? `${raw.slice(0, 160)}…` : raw
+}
+
+/** 是否具备自动更新条件（打包 + 存在 app-update.yml）。 */
+function canUpdate(): boolean {
+  return app.isPackaged && hasUpdateConfig()
 }
 
 /** `releaseNotes` 可能是 string / ReleaseNoteInfo[] / null，统一成文本。 */
@@ -132,15 +170,15 @@ export function initUpdater(win: BrowserWindow, logger: UpdaterLogger): void {
     setState({ phase: 'downloaded', percent: 100 })
   })
   autoUpdater.on('error', (error) => {
-    setState({ phase: 'error', error: messageOf(error) })
+    setState({ phase: 'error', error: friendlyError(error) })
   })
 
   ipcMain.handle('wexora:app-version', () => app.getVersion())
   ipcMain.handle('wexora:update-state', () => state)
 
   ipcMain.handle('wexora:update-check', async () => {
-    if (!app.isPackaged) {
-      setState({ phase: 'unsupported', error: '开发模式不支持自动更新（打包后可用）' })
+    if (!canUpdate()) {
+      setState({ phase: 'unsupported', error: '当前为解包或开发环境，不含更新配置；请使用正式安装包以启用自动更新。' })
       return state
     }
     setState({ phase: 'checking', error: undefined })
@@ -150,7 +188,7 @@ export function initUpdater(win: BrowserWindow, logger: UpdaterLogger): void {
       if (notes !== undefined) setState({ notes })
       return state
     } catch (error) {
-      setState({ phase: 'error', error: messageOf(error) })
+      setState({ phase: 'error', error: friendlyError(error) })
       return state
     }
   })
@@ -162,7 +200,7 @@ export function initUpdater(win: BrowserWindow, logger: UpdaterLogger): void {
       await autoUpdater.downloadUpdate()
     } catch (error) {
       // 回到 available，让「下载更新」按钮可重试；错误文本照常展示。
-      setState({ phase: 'available', error: messageOf(error) })
+      setState({ phase: 'available', error: friendlyError(error) })
     }
     return state
   })
@@ -181,8 +219,8 @@ export function getUpdateState(): UpdateState {
 
 /** 主动检查一次（菜单「检查更新」用）。 */
 export async function checkForUpdates(): Promise<UpdateState> {
-  if (!app.isPackaged) {
-    setState({ phase: 'unsupported', error: '开发模式不支持自动更新（打包后可用）' })
+  if (!canUpdate()) {
+    setState({ phase: 'unsupported', error: '当前为解包或开发环境，不含更新配置；请使用正式安装包以启用自动更新。' })
     return state
   }
   setState({ phase: 'checking', error: undefined })
@@ -191,7 +229,7 @@ export async function checkForUpdates(): Promise<UpdateState> {
     const notes = result === null ? undefined : notesOf(result.updateInfo)
     if (notes !== undefined) setState({ notes })
   } catch (error) {
-    setState({ phase: 'error', error: messageOf(error) })
+    setState({ phase: 'error', error: friendlyError(error) })
   }
   return state
 }
