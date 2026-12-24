@@ -33,7 +33,10 @@ concurrency:
 jobs:
   release:
     name: 构建并发布 Windows Release
-    runs-on: windows-latest
+    # windows-2022 预装 Visual Studio 2022 C++ 工具链，node-gyp 才能编译
+    # node-pty 原生模块；windows-latest（windows-2025）默认不含 VS，会报
+    # "Could not find any Visual Studio installation to use"。
+    runs-on: windows-2022
     timeout-minutes: 60
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
