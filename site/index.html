@@ -24,7 +24,7 @@
         }
       })()
     </script>
-    <link rel="stylesheet" href="./styles.css?v=ux2" />
+    <link rel="stylesheet" href="./styles.css?v=ux3" />
   </head>
   <body>
     <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
@@ -107,8 +107,8 @@
           <h1 class="hero-title">抵达未至之境</h1>
           <p class="hero-kicker">SHIP WITH AGENTS, ON YOUR OWN MACHINE.</p>
           <p class="hero-sub">
-            把一整支<strong>智能体团队</strong>装进你自己的电脑。对话、工具、工作区、Bots 与模型自由，
-            全部收进一个原生桌面应用——<strong>数据留在本机，装好就用</strong>。
+            不是又一个聊天网页，而是装进你电脑里的<strong>智能体操作系统</strong>：多智能体编排、80+ 工具、
+            有身份的 Bots 与 7 种模型协议，全部原生运行——<strong>数据不出本机，能力不设天花板</strong>。
           </p>
           <div class="hero-actions">
             <a id="hero-download" class="btn btn-white" href="#download">
@@ -121,6 +121,7 @@
               <svg class="ic"><use href="#i-github"/></svg> 查看源码
             </a>
           </div>
+          <p class="hero-subnote">Windows 10/11 x64 · 免装 Node / Python · 默认当前用户安装（无需管理员权限） · 后端依赖包精简 98%</p>
           <div class="hero-metrics" aria-label="核心指标">
             <div><strong>127.0.0.1</strong><span>仅监听本机，零云端托管</span></div>
             <div><strong>80+</strong><span>内置工具 + MCP / 技能 / 插件</span></div>
@@ -194,7 +195,12 @@
                     <button type="button" class="app-tour__close" data-action="dismiss-tour" aria-label="关闭指引">×</button>
                   </div>
 
-                  <div class="app-chat" id="app-chat" role="log" aria-live="polite"></div>
+                  <div class="app-chat-wrap">
+                    <div class="app-chat" id="app-chat" role="log" aria-live="polite"></div>
+                    <button type="button" class="app-scroll-bottom" id="app-scroll-bottom" data-action="scroll-bottom" hidden>
+                      <svg class="wx-ic wx-ic-xs"><use href="#wx-i-chevron-down"/></svg> 回到底部
+                    </button>
+                  </div>
 
                   <div class="app-promptbar" id="app-promptbar" aria-label="快捷提问"></div>
 
@@ -214,6 +220,14 @@
                           <button type="button" role="menuitemradio" data-mode="workspace-write"><svg class="wx-ic"><use href="#wx-i-edit"/></svg><span>工作区内修改</span><em>✓</em></button>
                           <button type="button" role="menuitemradio" data-mode="danger-full-access"><svg class="wx-ic"><use href="#wx-i-shield"/></svg><span>完全权限</span><em>✓</em></button>
                         </div>
+                      </span>
+                      <span class="wx-model-select" id="wx-model-select">
+                        <button type="button" class="wx-model-select__trigger" data-action="model-menu" aria-haspopup="menu" aria-expanded="false" title="切换模型">
+                          <span class="wx-model-select__dot" aria-hidden="true"></span>
+                          <span class="wx-model-select__label" id="app-model-label">DeepSeek V3.2</span>
+                          <svg class="wx-ic wx-ic-xs"><use href="#wx-i-chevron-down"/></svg>
+                        </button>
+                        <div class="wx-popmenu wx-model-menu" id="model-menu" hidden role="menu"></div>
                       </span>
                       <span class="app-composer-tools">
                         <button type="button" class="app-tool-btn" data-action="templates" title="模板库" aria-label="模板库"><svg class="wx-ic"><use href="#wx-i-spark"/></svg></button>
@@ -242,8 +256,8 @@
                 </aside>
               </div>
               <div class="app-hint">
-                <span id="app-status">可交互演示 · 输入消息 / 切换权限 / 展开思考过程 / 点击交付物预览</span>
-                <span class="app-hint-keys"><kbd>Enter</kbd> 发送 · <kbd>Ctrl</kbd>+<kbd>K</kbd> 命令面板 · <kbd>Esc</kbd> 关闭浮层</span>
+                <span id="app-status">可交互演示 · 输入消息 / 切换模型与权限 / 展开思考过程 / 点击交付物预览</span>
+                <span class="app-hint-keys"><kbd>Enter</kbd> 发送 · <kbd>1</kbd>/<kbd>2</kbd> 审批 · <kbd>Ctrl</kbd>+<kbd>K</kbd> 命令面板 · <kbd>Esc</kbd> 中断</span>
               </div>
             </div>
           </div>
@@ -386,6 +400,8 @@
           <div class="faq-list">
             <details class="faq"><summary>数据会上传到云端吗？<span class="faq-ic"></span></summary><p>不会。后端只监听 <code>127.0.0.1</code>，会话、工作区、凭据、技能与记忆全部落在本机；凭据用 AES + DPAPI 加密存储。只有你主动配置的模型 API 会收到对应的推理请求。</p></details>
             <details class="faq"><summary>需要预先安装 Node 或 Python 吗？<span class="faq-ic"></span></summary><p>不需要。安装包内置自研后端、Rust 启动器与沙箱辅助进程，双击安装、启动即用，升级就是覆盖安装或应用内一键更新。</p></details>
+            <details class="faq"><summary>安装包大、装得慢吗？<span class="faq-ic"></span></summary><p>后端运行实际只依赖 4 个运行时包，我们已将安装包携带的后端依赖从 401 个包（约 161 MB 原始体积）精简到 8 个包（约 16 MB 落盘），并采用快速解压策略；全新安装默认「仅当前用户」，跳过安装范围选择页且不弹 UAC 管理员授权框。</p></details>
+            <details class="faq"><summary>卸载会删掉我的会话和密钥吗？<span class="faq-ic"></span></summary><p>不会。卸载只移除程序文件与快捷方式，会话历史、记忆、凭据与工作区文件都保留在你的用户目录，重装后可继续使用。</p></details>
             <details class="faq"><summary>支持哪些模型与协议？<span class="faq-ic"></span></summary><p>OpenAI Completions / Responses、Anthropic Messages、Ollama、Gemini、Azure OpenAI、AWS Bedrock 共 7 种协议，内置 12 家提供方目录，也支持任意 OpenAI 兼容端点与本地模型。</p></details>
             <details class="faq"><summary>工具调用怎么保证安全？<span class="faq-ic"></span></summary><p>默认「工作区内修改」，写 / 执行 / 联网走参数级审批；配合单次授权账本、危险命令分类、Windows Rust Job Object 沙箱与可导出的哈希链审计日志。</p></details>
             <details class="faq"><summary>Bots 和普通 Agent 预设有什么不同？<span class="faq-ic"></span></summary><p>Agent 预设是一组提示 / 模型 / 技能 / 权限配置；Bot 有独立身份与 home 目录（<code>SOUL.md</code> / <code>MEMORY.md</code>）、跨会话工作项看板、邮件 / Webhook / Telegram / 飞书 / GitHub 连接器，以及定时自动化与 24 小时补跑。</p></details>
@@ -459,6 +475,6 @@
       </div>
     </div>
 
-    <script src="./app.js?v=ux2" defer></script>
+    <script src="./app.js?v=ux3" defer></script>
   </body>
 </html>

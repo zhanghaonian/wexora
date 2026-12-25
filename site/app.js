@@ -99,6 +99,13 @@
     { value: 'danger-full-access', label: '完全权限', icon: 'wx-i-shield' },
   ]
   var PRESETS = ['默认助手', '代码工程师', '研究分析', 'Scout Bot']
+  var MODELS = [
+    { name: 'DeepSeek V3.2', desc: 'DeepSeek · 推理与代码均衡' },
+    { name: 'Claude Sonnet 4.5', desc: 'Anthropic · 长任务与代码工程' },
+    { name: 'GPT-5.1', desc: 'OpenAI · Responses 协议' },
+    { name: 'Qwen3-Max', desc: '阿里云 · 中文办公与工具调用' },
+    { name: 'Ollama · Qwen3-32B', desc: '本地离线推理 · 数据完全不出本机', local: true },
+  ]
   var TEMPLATES = [
     ['分析季度销售数据并导出 Excel', '读取表格 · 生成图表 · 交付物'],
     ['@Scout 分类本周退款邮件', '连接器 · 工作项 · 人工确认'],
@@ -114,7 +121,10 @@
   var state = {
     scene: 'orchestrate',
     preset: '默认助手',
+    model: storageGet('wexora-site-model', 'DeepSeek V3.2'),
     access: 'workspace-write',
+    stickBottom: true,
+    activeAnswer: null,
     panel: 'start',
     timers: [],
     runId: 0,
@@ -206,7 +216,24 @@
     state.timers.push(id)
     return id
   }
-  function scrollChat() { if (chatBox) chatBox.scrollTop = chatBox.scrollHeight }
+  var scrollBottomBtn = byId('app-scroll-bottom')
+  function scrollChat(force) {
+    if (!chatBox) return
+    if (force) state.stickBottom = true
+    if (!state.stickBottom) {
+      if (scrollBottomBtn && state.running) scrollBottomBtn.hidden = false
+      return
+    }
+    chatBox.scrollTop = chatBox.scrollHeight
+    if (scrollBottomBtn) scrollBottomBtn.hidden = true
+  }
+  if (chatBox) {
+    chatBox.addEventListener('scroll', function () {
+      var dist = chatBox.scrollHeight - chatBox.scrollTop - chatBox.clientHeight
+      state.stickBottom = dist < 48
+      if (scrollBottomBtn) scrollBottomBtn.hidden = state.stickBottom || !state.running
+    })
+  }
   function modeLabel(value) {
     for (var i = 0; i < ACCESS_MODES.length; i += 1) if (ACCESS_MODES[i].value === value) return ACCESS_MODES[i].label
     return ACCESS_MODES[1].label
@@ -230,7 +257,7 @@
     sendBtn.appendChild(icon(running ? 'wx-i-stop' : 'wx-i-send'))
   }
   function interruptRunning() {
-    if (!state.running) return
+    if (!state.running && !state.activeAnswer) return
     clearTimers()
     state.stopRequested = true
     state.runId += 1
@@ -238,6 +265,9 @@
     state.activeToolRows.forEach(function (r) {
       if (r.row.dataset.state === 'running') r.setState('denied')
     })
+    if (state.activeAnswer && state.activeAnswer.stop) state.activeAnswer.stop()
+    state.activeAnswer = null
+    if (state.activePlan) state.activePlan.halt()
     setRunning(false)
     setStatus('已中断当前回合 · 子任务与本机进程已停止')
   }
@@ -361,12 +391,84 @@
     }
   }
 
-  function addAnswer(paragraphs) {
+  /* 安全富文本：仅支持 **加粗**、`行内代码` 与 `- 要点列表`，全程 DOM 节点拼接 */
+  function appendInline(parent, text) {
+    var parts = String(text).split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
+    parts.forEach(function (part) {
+      if (!part) return
+      if (part.indexOf('**') === 0 && part.slice(-2) === '**' && part.length > 4) {
+        parent.appendChild(el('strong', '', part.slice(2, -2)))
+      } else if (part.charAt(0) === '`' && part.slice(-1) === '`' && part.length > 2) {
+        parent.appendChild(el('code', '', part.slice(1, -1)))
+      } else {
+        parent.appendChild(document.createTextNode(part))
+      }
+    })
+  }
+  function renderRichText(container, text) {
+    container.textContent = ''
+    var lines = String(text).split('\n')
+    var list = null
+    lines.forEach(function (line) {
+      var trimmed = line.trim()
+      if (!trimmed) { list = null; return }
+      if (trimmed.indexOf('- ') === 0) {
+        if (!list) { list = el('ul'); container.appendChild(list) }
+        var li = el('li')
+        appendInline(li, trimmed.slice(2))
+        list.appendChild(li)
+      } else {
+        list = null
+        var p = el('p')
+        appendInline(p, trimmed)
+        container.appendChild(p)
+      }
+    })
+  }
+
+  function addPlan(proc, steps) {
+    var wrap = el('div', 'wx-plan')
+    wrap.appendChild(el('div', 'wx-plan__title', '任务计划'))
+    var items = steps.map(function (label, idx) {
+      var row = el('div', 'wx-plan-item')
+      row.dataset.state = idx === 0 ? 'running' : 'pending'
+      row.appendChild(icon(row.dataset.state === 'running' ? 'wx-i-spark' : 'wx-i-checklist', 'wx-ic'))
+      row.appendChild(el('span', '', label))
+      wrap.appendChild(row)
+      return row
+    })
+    proc.body.appendChild(wrap)
+    function paint(row, stateName) {
+      row.dataset.state = stateName
+      var svg = row.querySelector('svg')
+      var use = svg && svg.querySelector('use')
+      if (use) use.setAttribute('href', stateName === 'done' ? '#i-check' : stateName === 'running' ? '#wx-i-spark' : '#wx-i-checklist')
+    }
+    var api = {
+      advance: function (idx) {
+        items.forEach(function (row, i) {
+          if (i < idx) paint(row, 'done')
+          else if (i === idx) paint(row, 'running')
+          else paint(row, 'pending')
+        })
+      },
+      completeAll: function () { items.forEach(function (row) { paint(row, 'done') }) },
+      halt: function () {
+        items.forEach(function (row) { if (row.dataset.state === 'running') paint(row, 'pending') })
+      },
+    }
+    return api
+  }
+
+  function addAnswer(paragraphs, opts) {
+    opts = opts || {}
     var box = el('div', 'wx-answer')
-    var list = Array.isArray(paragraphs) ? paragraphs : [paragraphs]
-    list.forEach(function (p) { box.appendChild(el('p', '', p)) })
+    var content = el('div', 'wx-answer-content')
+    box.appendChild(content)
     var meta = el('div', 'wx-answer-meta')
-    meta.appendChild(el('span', '', '本地完成 · 未上传会话数据'))
+    meta.hidden = !opts.stream
+    meta.appendChild(el('span', 'wx-answer-model-tag', state.model))
+    meta.appendChild(el('span', '', opts.note || '本地完成 · 未上传会话数据'))
     var copyBtn = el('button', '', '复制')
     copyBtn.type = 'button'
     copyBtn.dataset.action = 'copy-answer'
@@ -379,7 +481,49 @@
     meta.appendChild(regenBtn)
     box.appendChild(meta)
     chatBox.appendChild(box)
-    scrollChat()
+
+    var fullText = (Array.isArray(paragraphs) ? paragraphs.join('\n') : String(paragraphs || '')).replace(/\s+$/, '')
+    var runId = state.runId
+    var cursor = 0
+    var timerId = null
+    var finished = false
+
+    function complete(text, stopped) {
+      if (finished) return
+      finished = true
+      if (timerId) clearTimeout(timerId)
+      renderRichText(content, text)
+      if (stopped) {
+        var tip = el('p')
+        tip.style.color = 'var(--wx-label-caption)'
+        tip.textContent = '已手动停止生成'
+        content.appendChild(tip)
+      }
+      meta.hidden = false
+      if (state.activeAnswer && state.activeAnswer.box === box) state.activeAnswer = null
+      scrollChat()
+      if (opts.onDone) opts.onDone(stopped)
+    }
+
+    if (!opts.stream) {
+      complete(fullText, false)
+      scrollChat()
+      return box
+    }
+
+    function step() {
+      if (finished) return
+      if (state.runId !== runId || state.stopRequested) { complete(fullText.slice(0, cursor), true); return }
+      cursor = Math.min(fullText.length, cursor + 5)
+      renderRichText(content, fullText.slice(0, cursor))
+      content.appendChild(el('span', 'wx-answer-cursor'))
+      scrollChat()
+      if (cursor < fullText.length) timerId = later(step, 22)
+      else complete(fullText, false)
+    }
+    var handle = { box: box, stop: function () { complete(fullText.slice(0, cursor), true) } }
+    state.activeAnswer = handle
+    step()
     return box
   }
 
@@ -601,9 +745,12 @@
     }
     clearTimers()
     state.pendingApproval = null
+    state.activeAnswer = null
+    state.activePlan = null
     state.activeProc = null
     state.activeToolRows = []
     state.running = false
+    state.stickBottom = true
     setRunning(false)
     renderPanel(scene.panel || 'start')
     renderPromptBar(key)
@@ -627,8 +774,11 @@
     state.running = false
     state.stopRequested = false
     state.pendingApproval = null
+    state.activeAnswer = null
+    state.activePlan = null
     state.activeProc = null
     state.activeToolRows = []
+    state.stickBottom = true
     delete state.sessions[key]
     state.scene = key
     setRunning(false)
@@ -783,15 +933,17 @@
   var FLOWS = {
     orchestrate: {
       reasoning: '根据目标拆分子任务，核对各 worker 的能力交集与预算继承，在独立工作区并行执行后汇总。',
+      plan: ['拆解目标与能力边界', '并行派发两个子智能体', '汇总结果并跑回归测试', '登记编排交付摘要'],
       tools: [['read', '读取工作区上下文'], ['agent', 'dispatch worker A'], ['agent', 'dispatch worker B'], ['bash', '汇总并运行回归测试']],
-      answer: '子任务已在隔离工作区并行完成，结果已汇总并校验。所有中间过程都可以在上面的过程组里展开回看。',
+      answer: '已并行完成 **2 个子任务** 并汇总校验，全部推理与工具记录可在上方过程组展开回看。\n- **worker A**：负责 `tax-rules.json` 税率规则解析，12 项断言通过\n- **worker B**：负责跨境促销叠加逻辑与边界用例\n- **汇总产物** 已登记到右侧「交付物」，可直接预览或回滚检查点',
       file: { name: 'orchestration-summary.md', detail: '2 个 worker · 已汇总', tag: 'MD', kind: 'md' },
       writes: true,
     },
     bots: {
       reasoning: '调用本机 Bot 连接器检索邮件与工作项，先分类并草拟回复，涉及对外发送的操作留给人来拍板。',
+      plan: ['拉取连接器未读邮件', '按意图分类与排优先级', '草拟回复并挂人工闸门'],
       tools: [['read', 'connector: imap'], ['task', 'todo_write · 分类'], ['question', '需要人工确认 #42']],
-      answer: '已分类 18 封邮件；对外回复需要你确认，审批卡已放在对话里，Bot 不会在后台擅自发送。',
+      answer: '已分类 **18 封邮件**，其中 **2 封退款邮件** 需要你拍板：\n- **#42 Dana**：建议全额退款，回复草稿已拟好\n- **#43 Lee**：疑似重复申请，建议合并工单\n- 审批结果会同步写进工作项看板与哈希链审计日志',
       file: { name: '退款回复草稿.md', detail: '1 项待确认', tag: 'MD', kind: 'md' },
       writes: true,
       approval: {
@@ -802,8 +954,9 @@
     },
     office: {
       reasoning: '解析工作区数据源，计算核心指标与异常波动，生成带筛选的 Excel 并把产物登记到交付物面板。',
+      plan: ['读取并清洗数据源', '计算指标与异常波动', '生成 5 工作表 Excel', '回读校验并交付'],
       tools: [['read', 'sales.csv'], ['build', 'build_xlsx · 5 sheets'], ['bash', '回读校验']],
-      answer: '报告已生成并完成回读校验，点下方交付物卡片的「查看」可预览表格内容。',
+      answer: '报告已生成并通过 `回读校验`，点下方交付物卡片的「查看」可直接预览表格。\n- 包含 **5 张工作表**：总览 / 区域 / 渠道 / 异常明细 / 同比\n- 检出 **2 处环比异常** 已在明细表自动标黄\n- 文件只写入当前工作区，未上传任何数据',
       file: { name: '季度分析报告.xlsx', detail: '5 张工作表 · 已核对', tag: 'XLSX', kind: 'xlsx' },
       writes: true,
       approval: {
@@ -814,8 +967,9 @@
     },
     dev: {
       reasoning: '在隔离工作区运行回归测试，收集标准输出与退出码，把结果写入终端面板与交付物。',
+      plan: ['沙箱内执行测试套件', '检查工作区变更范围', '核对退出码与测试报告'],
       tools: [['bash', 'pytest -q'], ['read', 'git status --short'], ['bash', 'verify exit code']],
-      answer: '27 个测试全部通过，改动仅落在当前工作区；右侧「终端」面板同步记录了命令输出。',
+      answer: '**27 个测试全部通过**（耗时 `1.8s`），改动严格限定在当前隔离工作区。\n- 右侧「终端」面板已同步完整命令输出\n- 由 **Rust Job Object 沙箱** 承载执行，工作区外写入默认拦截\n- 退出码 `0` 已核对，测试报告已生成',
       file: { name: 'test-results.txt', detail: '27 passed · 1.8s', tag: 'TXT', kind: 'txt' },
       writes: false,
       approval: {
@@ -826,15 +980,17 @@
     },
     security: {
       reasoning: '读取会话访问模式与授权账本，逐条校验审计哈希链，并核对监听地址与凭据加密状态。',
+      plan: ['读取访问模式与授权账本', '校验审计哈希链完整性', '核对监听地址与凭据加密'],
       tools: [['read', 'session.accessMode.get'], ['bash', 'audit.verify --chain'], ['task', 'credential: AES + DPAPI']],
-      answer: function () { return '巡检通过：当前为「' + modeLabel(state.access) + '」，后端仅监听 127.0.0.1，审计链无断裂，凭据本机加密。' },
+      answer: function () { return '安全巡检全部通过，当前处于「**' + modeLabel(state.access) + '**」模式。\n- 后端仅监听 `127.0.0.1`，RPC 令牌鉴权开启\n- **哈希链审计** 校验连续无断裂，凭据 AES + DPAPI 加密\n- 工作区外写入与未授权命令均会被策略拦截'; },
       file: { name: 'audit-2026-12.jsonl', detail: '哈希链校验通过', tag: 'LOG', kind: 'log' },
       writes: false,
     },
     general: {
       reasoning: '先检索工作区上下文与三作用域记忆，匹配可用工具，按当前权限模式生成结果并交付。',
+      plan: ['检索上下文与本地记忆', '匹配工具与权限策略', '执行并生成交付摘要'],
       tools: [['read', '工作区上下文'], ['search', '匹配工具与权限'], ['build', '汇总并生成产物']],
-      answer: function () { return '已按「' + modeLabel(state.access) + '」完成处理；全部工具调用、记忆与产物都留在本机。' },
+      answer: function () { return '已按「**' + modeLabel(state.access) + '**」完成本轮处理。\n- 当前模型：`' + state.model + '`（演示环境为模拟推理）\n- 全部工具参数、返回结果与产物仅保存在本机\n- 可在底部切换 **模型 / 访问模式 / Agent 预设** 再试一轮' },
       file: { name: '工作区变更摘要.md', detail: '仅保存在本机', tag: 'MD', kind: 'md' },
       writes: true,
     },
@@ -856,26 +1012,35 @@
     var runId = state.runId + 1
     state.runId = runId
     state.stopRequested = false
+    state.stopRequested = false
     state.pendingApproval = null
     chatBox.querySelectorAll('.app-quick').forEach(function (n) { n.remove() })
     dismissTour()
     state.lastQuestion = question
     userBubble(question)
     if (input) input.value = ''
+    state.stickBottom = true
+    scrollChat(true)
     setRunning(true)
-    setStatus('思考中… 过程组实时展示推理与工具调用，可随时点击停止')
+    var turnStart = Date.now()
+    setStatus('思考中… 过程组实时展示推理与工具调用，可随时点击停止或按 Esc')
 
     var flow = FLOWS[kind === 'approval-allow' || kind === 'approval-deny' ? 'general' : kind] || FLOWS.general
     var proc = createProcessGroup('思考中…', true)
     var reasoning = addReasoning(proc, '', true)
+    var plan = addPlan(proc, flow.plan)
+    state.activePlan = plan
     var toolRows = []
     state.activeProc = proc
     state.activeToolRows = toolRows
 
+    function elapsedText() { return ((Date.now() - turnStart) / 1000).toFixed(1) + 's' }
     function stopped() { return state.stopRequested || runId !== state.runId }
     function finish(title) {
-      setGroupTitle(proc, title || '已完成 · ' + toolRows.length + ' 个工具', false)
+      plan.completeAll()
+      setGroupTitle(proc, (title || '已完成 · ' + toolRows.length + ' 个工具') + ' · ' + elapsedText(), false)
       setRunning(false)
+      state.activePlan = null
     }
 
     // 1) 流式推理
@@ -895,10 +1060,12 @@
         if (stopped()) return
         var row = addToolRow(proc, tool[0], tool[1], 'running')
         toolRows.push(row)
-        setGroupTitle(proc, '正在处理 · ' + toolRows.length + ' 个工具', true)
+        plan.advance(Math.min(flow.plan.length - 1, i))
+        setGroupTitle(proc, '正在处理 · ' + toolRows.length + ' 个工具 · ' + elapsedText(), true)
         later(function () {
           if (stopped()) { row.setState('denied'); return }
           row.setState('done')
+          plan.advance(Math.min(flow.plan.length, i + 1))
           if (tool[0] === 'bash' || tool[0] === 'write' || tool[0] === 'build') {
             state.terminalLines.push(['$ ' + tool[1], 'ok · 本机执行完成'])
             if (state.terminalLines.length > 8) state.terminalLines.shift()
@@ -946,23 +1113,42 @@
 
     function renderAnswer() {
       if (stopped()) return
-      var prefix = state.preset === 'Scout Bot' ? '[Scout] ' : state.preset === '研究分析' ? '[研究分析] ' : ''
+      var prefix = state.preset === 'Scout Bot' ? '【Scout】' : state.preset === '研究分析' ? '【研究分析】' : ''
       finish('已完成 · ' + toolRows.length + ' 个工具')
       var answerText = typeof flow.answer === 'function' ? flow.answer() : flow.answer
-      addAnswer([prefix + answerText + (state.access === 'danger-full-access' ? '（本次为完全权限，已跳过审批。）' : '')])
-      addDeliverables([flow.file])
-      setStatus('回合完成 · 点击过程组展开推理与工具行，点击交付物「查看」预览')
+      var tail = state.access === 'danger-full-access' ? '\n- 本次为**完全权限**，已按设置跳过工具审批' : ''
+      var isLocal = MODELS.some(function (m) { return m.name === state.model && m.local })
+      addAnswer(prefix + answerText + tail, {
+        stream: true,
+        note: isLocal ? '本地模型推理 · 数据完全未出本机' : '本地完成 · 会话数据未上传',
+        onDone: function (wasStopped) {
+          if (wasStopped) return
+          addDeliverables([flow.file])
+          setStatus('回合完成 · 过程组可折叠回看，点击交付物「查看」预览，「重新生成」可换模型重跑')
+        },
+      })
     }
   }
 
   /* ============================================================ 浮层控制 */
   function openModal(id) { var m = byId(id); if (m) m.hidden = false }
   function closeModal(id) { var m = byId(id); if (m) m.hidden = true }
-  function closeAllModals() {
-    ;['wx-preview', 'wx-risk', 'wx-cmdpal'].forEach(closeModal)
+  function closeMenus() {
     if (accessMenu) accessMenu.hidden = true
+    var modelMenu = byId('model-menu')
+    if (modelMenu) modelMenu.hidden = true
+    var modelBtn = appDemo && appDemo.querySelector('[data-action="model-menu"]')
+    if (modelBtn) modelBtn.setAttribute('aria-expanded', 'false')
     var presetMenu = byId('preset-menu')
     if (presetMenu) presetMenu.remove()
+    var chip = byId('app-preset-chip')
+    if (chip) chip.setAttribute('aria-expanded', 'false')
+    var trigger = accessRoot && accessRoot.querySelector('.wx-access-mode__trigger')
+    if (trigger) trigger.setAttribute('aria-expanded', 'false')
+  }
+  function closeAllModals() {
+    ;['wx-preview', 'wx-risk', 'wx-cmdpal'].forEach(closeModal)
+    closeMenus()
     var chip = byId('app-preset-chip')
     if (chip) chip.setAttribute('aria-expanded', 'false')
     var trigger = accessRoot && accessRoot.querySelector('.wx-access-mode__trigger')
@@ -1066,12 +1252,15 @@
     { label: '切换访问模式：仅可查看', hint: 'Read-only', run: function () { applyAccessMode('read-only') } },
     { label: '切换访问模式：工作区内修改', hint: 'Workspace-write', run: function () { applyAccessMode('workspace-write') } },
     { label: '切换访问模式：完全权限', hint: 'Risk confirm', run: openRiskModal },
+  ].concat(MODELS.map(function (m) {
+    return { label: '切换模型：' + m.name, hint: m.local ? 'Ollama · 本地离线' : 'Model', run: function () { applyModel(m.name) } }
+  })).concat([
     { label: '切换应用预览明暗主题', hint: 'Theme', run: function () { toggleAppTheme() } },
     { label: '切换专注模式', hint: 'Focus', run: function () { toggleFocus() } },
     { label: '打开模板库', hint: 'Templates', run: function () { if (templateDock) templateDock.hidden = !templateDock.hidden } },
     { label: '打开交付物面板', hint: 'Right panel', run: function () { renderPanel('deliverables') } },
     { label: '打开终端面板', hint: 'Terminal', run: function () { renderPanel('terminal') } },
-  ]
+  ])
   function renderCommands(filter) {
     var list = byId('cmdpal-list')
     if (!list) return
@@ -1138,6 +1327,35 @@
     setStatus(on ? '专注模式：隐藏左右两栏，对话列占满窗口' : '已退出专注模式')
   }
 
+  /* ------------------------------------------------------------ 模型选择 */
+  function renderModelMenu() {
+    var menu = byId('model-menu')
+    if (!menu) return
+    menu.textContent = ''
+    MODELS.forEach(function (m) {
+      var b = el('button')
+      b.type = 'button'
+      b.dataset.model = m.name
+      b.setAttribute('role', 'menuitemradio')
+      b.setAttribute('aria-checked', m.name === state.model ? 'true' : 'false')
+      b.appendChild(el('strong', '', m.name))
+      b.appendChild(el('small', '', m.desc))
+      b.appendChild(el('em', '', m.name === state.model ? '✓' : ''))
+      menu.appendChild(b)
+    })
+  }
+  function applyModel(name, silent) {
+    var found = null
+    MODELS.forEach(function (m) { if (m.name === name) found = m })
+    if (!found) { found = MODELS[0] }
+    state.model = found.name
+    if (!silent) storageSet('wexora-site-model', state.model)
+    var label = byId('app-model-label')
+    if (label) label.textContent = state.model
+    renderModelMenu()
+    if (!silent) setStatus('已切换模型为「' + state.model + '」' + (found.local ? ' · 本地 Ollama 推理，零云端请求' : ' · 后续回答与「重新生成」立即生效'))
+  }
+
   /* ------------------------------------------------------------ 演示委托 */
   function renderTemplates() {
     var list = byId('wx-template-list')
@@ -1187,11 +1405,23 @@
 
   if (appDemo) {
     renderTemplates()
+    renderModelMenu()
+    applyModel(state.model, true)
     appDemo.addEventListener('click', function (e) {
-      var target = e.target.closest('button, [data-action], [data-panel], [data-panel-go], [data-scene], [data-mode], [data-close-modal]')
+      var target = e.target.closest('button, [data-action], [data-panel], [data-panel-go], [data-scene], [data-mode], [data-model], [data-close-modal]')
       if (!target) return
       var action = target.dataset.action
 
+      if (action === 'scroll-bottom') { state.stickBottom = true; scrollChat(true); return }
+      if (action === 'model-menu') {
+        var mMenu = byId('model-menu')
+        var wasOpen = mMenu && !mMenu.hidden
+        closeAllModals()
+        if (mMenu && !wasOpen) { renderModelMenu(); mMenu.hidden = false }
+        target.setAttribute('aria-expanded', wasOpen ? 'false' : 'true')
+        return
+      }
+      if (target.dataset.model) { closeAllModals(); applyModel(target.dataset.model); return }
       if (action === 'app-theme') { toggleAppTheme(); return }
       if (action === 'dismiss-tour') { dismissTour(); return }
       if (action === 'toggle-tool') {
@@ -1288,8 +1518,12 @@
       }
       if (action === 'copy-answer') {
         var ans = target.closest('.wx-answer')
-        if (ans && navigator.clipboard) {
-          navigator.clipboard.writeText(ans.textContent.replace(/本地完成 · 未上传会话数据复制$/, '').trim()).then(function () {
+        var bodyEl = ans && ans.querySelector('.wx-answer-content')
+        if (bodyEl && navigator.clipboard) {
+          var rawText = Array.prototype.map.call(bodyEl.children, function (node) {
+            return node.tagName === 'UL' ? Array.prototype.map.call(node.children, function (li) { return '- ' + li.textContent }).join('\n') : node.textContent
+          }).join('\n')
+          navigator.clipboard.writeText(rawText.trim()).then(function () {
             target.textContent = '已复制'
             later(function () { target.textContent = '复制' }, 1200)
           }).catch(function () { /* 权限受限忽略 */ })
@@ -1333,14 +1567,8 @@
   document.addEventListener('click', function (e) {
     var closer = e.target.closest('[data-close-modal]')
     if (closer) { closeModal(closer.dataset.closeModal); return }
-    if (!e.target.closest('#wx-access-mode, #app-preset-chip, #preset-menu')) {
-      if (accessMenu) accessMenu.hidden = true
-      var p = byId('preset-menu')
-      if (p) p.remove()
-      var chip = byId('app-preset-chip')
-      if (chip) chip.setAttribute('aria-expanded', 'false')
-      var trigger = accessRoot && accessRoot.querySelector('.wx-access-mode__trigger')
-      if (trigger) trigger.setAttribute('aria-expanded', 'false')
+    if (!e.target.closest('#wx-access-mode, #app-preset-chip, #preset-menu, #wx-model-select')) {
+      closeMenus()
     }
   })
   var ack = byId('risk-ack'), riskConfirm = byId('risk-confirm')

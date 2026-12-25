@@ -656,3 +656,57 @@ kbd { font: 10px/1.4 var(--wx-font-mono); padding: 1px 4px; border: 1px solid va
   .wx-process-group__title[data-running], .live-dot { animation: none; }
   html { scroll-behavior: auto; }
 }
+
+/* ==================== ux3：模型选择 / 流式回答 / 计划清单 / 吸底控制 ==================== */
+.hero-subnote { margin: 14px 0 0; font-size: 12.5px; line-height: 1.6; color: var(--muted, #8a93a3); opacity: .9; }
+
+.app-chat-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.app-chat-wrap .app-chat { flex: 1; min-height: 0; }
+.app-scroll-bottom {
+  position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 6;
+  display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 12px;
+  border: 1px solid var(--wx-border-l2); border-radius: 999px; cursor: pointer;
+  background: var(--wx-bg-base); color: var(--wx-label-primary); font-size: 12px;
+  box-shadow: var(--wx-shadow-lv3); white-space: nowrap;
+}
+.app-scroll-bottom:hover { border-color: var(--wx-state-business-primary); color: var(--wx-state-business-primary); }
+
+.app-composer-foot { flex-wrap: wrap; }
+.wx-model-select { position: relative; display: inline-flex; flex: none; align-items: center; min-width: 0; }
+.wx-model-select__trigger {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; max-width: 186px; padding: 0 9px;
+  border: 0; border-radius: 14px; background: var(--wx-bg-module-platform); color: var(--wx-label-primary);
+  cursor: pointer; font-size: 12px; line-height: 22px;
+}
+.wx-model-select__trigger:hover { background: var(--wx-interactive-bg-hover); }
+.wx-model-select__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--wx-state-business-primary); flex: none; }
+.wx-model-select__label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wx-model-select__trigger[aria-expanded="true"] > svg { transform: rotate(180deg); }
+.wx-model-menu { left: auto; right: 0; min-width: 236px; }
+.wx-model-menu button { height: auto; min-height: 36px; padding: 5px 8px; flex-direction: column; align-items: flex-start; gap: 1px; position: relative; white-space: normal; }
+.wx-model-menu button strong { font-size: 12.5px; font-weight: 500; color: var(--wx-label-primary); padding-right: 18px; }
+.wx-model-menu button small { font-size: 11px; color: var(--wx-label-caption); }
+.wx-model-menu button em { position: absolute; right: 9px; top: 9px; }
+
+.wx-answer-content { display: flex; flex-direction: column; gap: 5px; }
+.wx-answer-content p { margin: 0; }
+.wx-answer-content ul { margin: 2px 0 4px; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; }
+.wx-answer-content li { margin: 0; line-height: 1.6; color: var(--wx-label-primary); }
+.wx-answer-content strong { font-weight: 600; color: var(--wx-label-primary); }
+.wx-answer-cursor { display: inline-block; width: 7px; height: 14px; margin-left: 2px; vertical-align: -2px; border-radius: 1px; background: var(--wx-state-business-primary); animation: wx-cursor-blink 0.85s steps(2, start) infinite; }
+@keyframes wx-cursor-blink { 50% { opacity: 0; } }
+.wx-answer-model-tag { font-size: 10.5px; padding: 1px 6px; border-radius: 4px; background: var(--wx-interactive-bg-hover); color: var(--wx-label-tertiary); }
+
+.wx-plan { margin: 4px 0 6px; padding: 7px 10px; border: 1px solid var(--wx-border-l1); border-radius: 8px; background: var(--wx-bg-module-platform); display: flex; flex-direction: column; gap: 4px; max-width: 420px; }
+.wx-plan__title { font-size: 11px; font-weight: 600; color: var(--wx-label-caption); letter-spacing: .02em; }
+.wx-plan-item { display: flex; align-items: center; gap: 7px; font-size: 12px; line-height: 18px; color: var(--wx-label-tertiary); }
+.wx-plan-item .wx-ic { width: 13px; height: 13px; }
+.wx-plan-item[data-state="running"] { color: var(--wx-label-primary); font-weight: 500; }
+.wx-plan-item[data-state="running"] .wx-ic { color: var(--wx-state-business-primary); }
+.wx-plan-item[data-state="done"] { color: var(--wx-label-secondary); }
+.wx-plan-item[data-state="done"] .wx-ic { color: var(--wx-state-business-primary); }
+
+@media (max-width: 620px) {
+  .wx-model-select__trigger { max-width: 142px; }
+}
+
