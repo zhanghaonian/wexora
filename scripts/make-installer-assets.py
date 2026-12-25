@@ -20,7 +20,7 @@ APP_ICO = os.path.join(ROOT, "shell", "assets", "app.ico")
 INK = "#0f1115"
 WHITE = "#ffffff"
 BLUE = "#4176e6"
-MUTED = "#a1a7b3"
+MUTED = "#c3c9d4"
 LINE = "#e1e5ee"
 
 
