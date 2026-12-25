@@ -5825,33 +5825,28 @@
     var hero = byId('hero-download'), primary = byId('dl-primary'), status = byId('dl-status')
     if (installer) {
       var url = safeUrl(installer.browser_download_url)
-      if (hero) { hero.href = url; setButton(hero, '下载 Windows 安装包', true) }
-      if (primary) { primary.href = url; setButton(primary, '下载 ' + installer.name, true) }
-      if (status) status.textContent = '直接下载安装包（' + formatSize(installer.size) + '），双击安装即用；首次若出现 SmartScreen，选「更多信息 → 仍要运行」。'
+      if (typeof window.__wexoraSetDownloadRelease === 'function') {
+        window.__wexoraSetDownloadRelease({
+          tag: tag || 'v0.1.2',
+          file: installer.name,
+          url: url,
+          releaseUrl: data.html_url || RELEASES,
+          sizeText: formatSize(installer.size)
+        })
+      } else {
+        if (hero) { hero.href = url; setButton(hero, '下载 Windows 安装包', true) }
+        if (primary) { primary.href = url; setButton(primary, '下载 ' + installer.name, true) }
+        if (status) status.textContent = '直接下载安装包（' + formatSize(installer.size) + '），双击安装即用；首次若出现 SmartScreen，选「更多信息 → 仍要运行」。'
+      }
       renderAssets(assets)
-    } else {
+    } else if (typeof window.__wexoraSetDownloadRelease !== 'function') {
       if (hero) { hero.href = '#download'; setButton(hero, '下载 Windows 安装包', true) }
       if (primary) { primary.href = RELEASES; primary.target = '_blank'; primary.rel = 'noopener noreferrer'; setButton(primary, '前往 Releases 查看', false) }
       if (status) status.textContent = '该版本暂未附带安装包，请前往 Releases 确认。'
     }
   }
   function applyNoRelease() {
-    var dlVersion = byId('dl-version')
-    if (dlVersion) dlVersion.textContent = '尚无正式发布版本 · 可先在 GitHub Actions 查看打包进度'
-    var primary = byId('dl-primary')
-    if (primary) { primary.href = RELEASES; primary.target = '_blank'; primary.rel = 'noopener noreferrer'; setButton(primary, '前往 Releases 查看', false) }
-    var status = byId('dl-status')
-    if (status) status.textContent = '首个正式版发布后，这里会自动出现安装包直链。'
-    var box = byId('dl-files')
-    if (box) {
-      box.textContent = ''
-      ;[['Releases', RELEASES], ['Actions', ACTIONS]].forEach(function (pair) {
-        var a = document.createElement('a')
-        a.href = pair[1]; a.target = '_blank'; a.rel = 'noopener noreferrer'
-        a.appendChild(document.createTextNode(pair[0]))
-        box.appendChild(a)
-      })
-    }
+    /* 内联下载脚本已保底安装包直链与加速镜像；API 失败时不再把按钮改成跳 GitHub 网页，避免网页打不开导致无法下载 */
   }
 
   var controller = typeof AbortController !== 'undefined' ? new AbortController() : null

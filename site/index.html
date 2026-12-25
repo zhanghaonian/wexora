@@ -112,7 +112,7 @@
             Plan 逐行批注审批与 Goal 自动循环、有身份的 Bots 与 7 种模型协议，全部原生运行——<strong>数据不出本机，能力不设天花板</strong>。
           </p>
           <div class="hero-actions">
-            <a id="hero-download" class="btn btn-white" href="#download">
+            <a id="hero-download" class="btn btn-white" href="https://github.com/zhanghaonian/wexora/releases/download/v0.1.2/Wexora-Setup-0.1.2.exe">
               <svg class="ic"><use href="#i-download"/></svg> 下载 Windows 安装包
             </a>
             <a class="btn btn-border" href="#demo">
@@ -469,10 +469,10 @@
         <div class="wrap cta-inner">
           <p class="eyebrow">GET WEXORA · FREE &amp; MIT</p>
           <h2 class="cta-title">智能体该在你的机器上，<br />不是别人的服务器上。</h2>
-          <p class="cta-sub" id="dl-version">正在获取最新版本…</p>
+          <p class="cta-sub" id="dl-version">最新正式版 v0.1.2 · Windows 10 22H2+ x64</p>
           <div class="hero-actions">
-            <a id="dl-primary" class="btn btn-white" href="#download">
-              <svg class="ic"><use href="#i-download"/></svg> 检查安装包
+            <a id="dl-primary" class="btn btn-white" href="https://github.com/zhanghaonian/wexora/releases/download/v0.1.2/Wexora-Setup-0.1.2.exe">
+              <svg class="ic"><use href="#i-download"/></svg> 下载 Wexora-Setup-0.1.2.exe
             </a>
             <a class="btn btn-border" href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">
               <svg class="ic"><use href="#i-github"/></svg> Star on GitHub
@@ -483,6 +483,7 @@
           </div>
           <p class="cta-note" id="dl-status"></p>
           <div class="release-assets" id="dl-files"></div>
+          <div class="release-assets" id="dl-mirrors"></div>
         </div>
       </section>
     </main>
@@ -500,6 +501,112 @@
       <div class="wrap footer-bottom"><span>© 2026 Wexora · MIT License</span><span>本地优先 · 为使用智能体的人而造</span></div>
     </footer>
 
-    <script src="./app.js?v=cap3" defer></script>
+    <script>
+      /* 下载链接独立引导：不依赖 app.js 是否加载完整；网络异常时也始终保留可用的安装包直链与加速镜像 */
+      (function () {
+        var DEFAULT_TAG = 'v0.1.2'
+        var DEFAULT_FILE = 'Wexora-Setup-0.1.2.exe'
+        var RELEASES = 'https://github.com/zhanghaonian/wexora/releases'
+        var API = 'https://api.github.com/repos/zhanghaonian/wexora/releases/latest'
+        var current = { tag: DEFAULT_TAG, file: DEFAULT_FILE, url: '', releaseUrl: '', mirrorUrl: '', sizeText: '' }
+
+        function mirrorFor(u) { return 'https://gh-proxy.com/' + u }
+        function computeUrls(tag, file) {
+          current.tag = tag
+          current.file = file
+          current.url = RELEASES + '/download/' + encodeURIComponent(tag) + '/' + encodeURIComponent(file)
+          current.mirrorUrl = mirrorFor(current.url)
+          current.releaseUrl = RELEASES + '/tag/' + encodeURIComponent(tag)
+        }
+        function setLabel(a, text) {
+          if (!a) return
+          a.textContent = ''
+          var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+          svg.setAttribute('class', 'ic')
+          var use = document.createElementNS('http://www.w3.org/2000/svg', 'use')
+          use.setAttribute('href', '#i-download')
+          svg.appendChild(use)
+          a.appendChild(svg)
+          a.appendChild(document.createTextNode(text))
+        }
+        function applyLinks() {
+          var hero = document.getElementById('hero-download')
+          var primary = document.getElementById('dl-primary')
+          if (hero) hero.href = current.url
+          if (primary) { primary.href = current.url; setLabel(primary, '下载 ' + current.file) }
+          var box = document.getElementById('dl-mirrors')
+          if (box) {
+            box.textContent = ''
+            var items = [
+              { label: '加速镜像下载（官方链慢时点这里）', href: current.mirrorUrl, meta: 'GitHub 代理', blank: true },
+              { label: 'Release 发布页', href: current.releaseUrl, meta: current.tag, blank: true },
+              { label: 'SHA-512 校验清单', href: RELEASES + '/download/' + encodeURIComponent(current.tag) + '/latest.yml', meta: 'latest.yml', blank: true }
+            ]
+            items.forEach(function (it) {
+              var a = document.createElement('a')
+              a.href = it.href
+              if (it.blank) { a.target = '_blank'; a.rel = 'noopener noreferrer' }
+              a.appendChild(document.createTextNode(it.label))
+              var em = document.createElement('em')
+              em.textContent = it.meta
+              a.appendChild(em)
+              box.appendChild(a)
+            })
+          }
+          var status = document.getElementById('dl-status')
+          if (status) {
+            status.textContent = (current.sizeText ? '安装包大小约 ' + current.sizeText + '。' : '') +
+              '若官方 GitHub 下载缓慢或中断，请点下方「加速镜像下载」；浏览器卡住未完成的旧下载请先在下载列表里取消。SmartScreen 提示时选「更多信息 → 仍要运行」。'
+          }
+        }
+        window.__wexoraSetDownloadRelease = function (info) {
+          if (!info || !info.tag) return
+          computeUrls(info.tag, info.file || (current.file || DEFAULT_FILE))
+          if (info.url) current.url = info.url
+          if (info.releaseUrl) current.releaseUrl = info.releaseUrl
+          current.mirrorUrl = mirrorFor(current.url)
+          current.sizeText = info.sizeText || ''
+          applyLinks()
+        }
+
+        computeUrls(DEFAULT_TAG, DEFAULT_FILE)
+        applyLinks()
+
+        function loadFromApi() {
+          var controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+          var timer = controller ? setTimeout(function () { controller.abort() }, 8000) : null
+          fetch(API, { headers: { 'Accept': 'application/vnd.github+json' }, signal: controller ? controller.signal : undefined })
+            .then(function (res) {
+              if (!res.ok) throw new Error('HTTP ' + res.status)
+              return res.json()
+            })
+            .then(function (data) {
+              if (timer) clearTimeout(timer)
+              if (!data || !data.tag_name) throw new Error('invalid release')
+              var assets = Array.isArray(data.assets) ? data.assets : []
+              var inst = assets.find(function (a) { return /\.exe$/i.test(a.name || '') && !/blockmap/i.test(a.name || '') && /setup/i.test(a.name || '') })
+                || assets.find(function (a) { return /\.exe$/i.test(a.name || '') && !/blockmap/i.test(a.name || '') })
+              var sizeText = inst && inst.size ? (inst.size / 1048576).toFixed(1) + ' MB' : ''
+              window.__wexoraSetDownloadRelease({
+                tag: data.tag_name,
+                file: inst ? inst.name : ('Wexora-Setup-' + String(data.tag_name).replace(/^v/, '') + '.exe'),
+                url: inst && inst.browser_download_url ? inst.browser_download_url : '',
+                releaseUrl: data.html_url || '',
+                sizeText: sizeText
+              })
+              var ver = document.getElementById('dl-version')
+              if (ver) ver.textContent = '版本 ' + data.tag_name + ' · Windows 10 22H2+ x64'
+              var pill = document.getElementById('hero-pill-text')
+              if (pill) pill.textContent = '最新正式版 ' + data.tag_name + ' · MIT 开源 · 无需账号'
+            })
+            .catch(function () {
+              if (timer) clearTimeout(timer)
+              /* API 超时或被限流时保持已生效的直链和镜像，不跳转到打不开的 GitHub 网页 */
+            })
+        }
+        loadFromApi()
+      })()
+    </script>
+    <script src="./app.js?v=cap4" defer></script>
   </body>
 </html>
