@@ -114,7 +114,7 @@
   var cmdTrigger = appDemo ? appDemo.querySelector('[data-action="cmd-menu"]') : null
   var ctxPanel = byId('ctx-panel')
   var ctxRing = byId('ctx-ring')
-  var ctxTrigger = appDemo ? appDemo.querySelector('.JObwrW_trigger') : null
+  var ctxTrigger = appDemo ? appDemo.querySelector('.wx-ctx__trigger') : null
   var sendOfficialPath = OFFICIAL_ICONS.SendOfficial && OFFICIAL_ICONS.SendOfficial.els[0] ? OFFICIAL_ICONS.SendOfficial.els[0].attrs.d : ''
   var SPEED = 1
 
@@ -146,6 +146,7 @@
     if (cls) s.setAttribute('class', cls)
     for (var i = 0; i < def.els.length; i++) {
       var d = def.els[i]
+      if (d.tag === 'rect' && d.attrs && d.attrs.width === '16' && d.attrs.height === '16') continue
       var target = s
       if (d.g) {
         var g = svgEl('g', d.g)
@@ -551,31 +552,73 @@
     return ACCESS_MODES[1]
   }
   var PRESETS = [
-    { name: '默认助手', desc: '通用本地工作台助手，按当前权限调用工具' },
-    { name: '代码工程师', desc: '专注代码读写、测试回归与补丁交付' },
-    { name: '研究分析', desc: '多源检索交叉验证，输出结构化研究报告' },
-    { name: 'Scout Bot', desc: '连接器与邮件分拣，关键事项找人确认' }
+    { name: '默认助手', desc: '通用任务助手' },
+    { name: '规划顾问', desc: '拆解目标、制定方案、跟踪执行' },
+    { name: '研究助手', desc: '检索资料、归纳证据、整理结论' },
+    { name: '工程搭档', desc: '编写代码、排查问题、辅助调试' }
   ]
+  /* 与 server/src/llm/catalog.ts 对齐：12 家内置提供方、32 个目录模型（Ollama / Azure 自动发现） */
+  function catalogModels(list) {
+    return list.map(function (m) {
+      var k = m[2] >= 1000000 ? (m[2] / 1000000).toFixed(2).replace(/\.?0+$/, '') + 'M' : Math.round(m[2] / 1024) + 'K'
+      return { id: m[0], name: m[1], contextWindow: m[2], desc: m[3] + ' · ' + k + ' 上下文' }
+    })
+  }
   var MODEL_GROUPS = [
-    { id: 'deepseek', name: 'DeepSeek', models: [
-      { id: 'deepseek-v3.2', name: 'DeepSeek V3.2', desc: '推理与代码均衡 · 默认推荐' },
-      { id: 'deepseek-v3.2-thinking', name: 'DeepSeek V3.2 Thinking', desc: '深度思考链 · 复杂规划' }
-    ] },
-    { id: 'anthropic', name: 'Anthropic', models: [
-      { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', desc: '长任务执行与代码工程' },
-      { id: 'claude-opus-4-5', name: 'Claude Opus 4.5', desc: '复杂架构设计与代码审查' }
-    ] },
-    { id: 'openai', name: 'OpenAI', models: [
-      { id: 'gpt-5.1', name: 'GPT-5.1', desc: 'Responses 协议 · 通用旗舰' },
-      { id: 'gpt-5.1-codex', name: 'GPT-5.1 Codex', desc: '代码专项与工具编排' }
-    ] },
-    { id: 'qwen', name: 'Qwen', models: [
-      { id: 'qwen3-max', name: 'Qwen3-Max', desc: '中文办公与结构化生成' }
-    ] },
-    { id: 'ollama', name: 'Ollama · 本地', models: [
-      { id: 'qwen3-32b', name: 'Ollama · Qwen3-32B', desc: '本地离线推理 · 数据完全不出本机', local: true },
-      { id: 'deepseek-r1-14b', name: 'Ollama · DeepSeek-R1-14B', desc: '本地蒸馏推理 · 零 API 费用', local: true }
-    ] }
+    { id: 'deepseek', name: 'DeepSeek', models: catalogModels([
+      ['deepseek-chat', 'DeepSeek V3', 128000, '通用对话与代码'],
+      ['deepseek-reasoner', 'DeepSeek R1', 128000, '深度推理链']
+    ]) },
+    { id: 'longcat', name: 'LongCat', models: catalogModels([
+      ['LongCat-Flash-Chat', 'LongCat Flash Chat', 128000, '美团高速对话'],
+      ['LongCat-Flash-Omni', 'LongCat Flash Omni', 128000, '多模态全模态'],
+      ['LongCat-8B-128K-Chat', 'LongCat 8B 128K', 131072, '轻量长上下文']
+    ]) },
+    { id: 'openai', name: 'OpenAI', models: catalogModels([
+      ['gpt-4o', 'GPT-4o', 128000, '多模态旗舰'],
+      ['gpt-4o-mini', 'GPT-4o mini', 128000, '轻量高速'],
+      ['gpt-4.1', 'GPT-4.1', 1047576, '百万上下文编码'],
+      ['gpt-4.1-mini', 'GPT-4.1 mini', 1047576, '均衡编码'],
+      ['o1', 'o1', 200000, '推理旗舰'],
+      ['o3-mini', 'o3-mini', 200000, '高效推理']
+    ]) },
+    { id: 'anthropic', name: 'Anthropic', models: catalogModels([
+      ['claude-opus-4-5-20251101', 'Claude Opus 4.5', 200000, '复杂工程与架构'],
+      ['claude-sonnet-4-5-20250929', 'Claude Sonnet 4.5', 200000, '长任务执行主力'],
+      ['claude-haiku-4-5-20251001', 'Claude Haiku 4.5', 200000, '低延迟高吞吐'],
+      ['claude-3-7-sonnet-20250219', 'Claude 3.7 Sonnet', 200000, '经典混合推理']
+    ]) },
+    { id: 'qwen', name: 'Qwen', models: catalogModels([
+      ['qwen-max', 'Qwen Max', 32768, '阿里旗舰'],
+      ['qwen-plus', 'Qwen Plus', 131072, '均衡性价比'],
+      ['qwen-turbo', 'Qwen Turbo', 1000000, '百万上下文极速']
+    ]) },
+    { id: 'moonshot', name: 'Moonshot', models: catalogModels([
+      ['moonshot-v1-8k', 'Moonshot v1 8K', 8192, '短文本'],
+      ['moonshot-v1-32k', 'Moonshot v1 32K', 32768, '中长文档'],
+      ['moonshot-v1-128k', 'Moonshot v1 128K', 131072, '超长文档']
+    ]) },
+    { id: 'zhipu', name: 'Zhipu', models: catalogModels([
+      ['glm-4-plus', 'GLM-4 Plus', 128000, '智谱旗舰'],
+      ['glm-4-air', 'GLM-4 Air', 128000, '高性价比'],
+      ['glm-4-flash', 'GLM-4 Flash', 128000, '极速轻量']
+    ]) },
+    { id: 'minimax', name: 'MiniMax', models: catalogModels([
+      ['MiniMax-M1', 'MiniMax M1', 1000000, '推理模型'],
+      ['MiniMax-Text-01', 'MiniMax Text 01', 1000000, '超长上下文']
+    ]) },
+    { id: 'ollama', name: 'Ollama', models: [] },
+    { id: 'gemini', name: 'Gemini', models: catalogModels([
+      ['gemini-2.5-pro', 'Gemini 2.5 Pro', 1048576, 'Google 旗舰推理'],
+      ['gemini-2.5-flash', 'Gemini 2.5 Flash', 1048576, '快速多模态'],
+      ['gemini-2.0-flash', 'Gemini 2.0 Flash', 1048576, '通用极速']
+    ]) },
+    { id: 'azure-openai', name: 'Azure OpenAI', models: [] },
+    { id: 'bedrock', name: 'AWS Bedrock', models: catalogModels([
+      ['anthropic.claude-sonnet-4-20250514-v1:0', 'Claude Sonnet 4', 200000, 'Bedrock 托管'],
+      ['anthropic.claude-opus-4-1-20250805-v1:0', 'Claude Opus 4.1', 200000, 'Bedrock 高阶托管'],
+      ['us.anthropic.claude-sonnet-4-5-20250929-v1:0', 'Claude Sonnet 4.5', 200000, 'Bedrock 跨区域']
+    ]) }
   ]
   function findModel(name) {
     for (var g = 0; g < MODEL_GROUPS.length; g++) {
@@ -630,18 +673,18 @@
         user: '评估德国和法国的企业级 AI 助手市场。并行派 3 个子智能体分别做竞品、合规和定价调研，最后生成可汇报的决策简报和测算表。',
         snapDuration: 18600,
         items: [
-          { kind: 'reason', text: '目标拆成三块互不依赖的调研：竞品与席均定价、数据主权合规、混合定价毛利测算。并行下发子智能体可节省约三分之二墙钟时间；先只读检索公开资料，本地测算与报告落盘再按权限走审批。' },
+          { kind: 'reason', text: '目标拆成三块互不依赖的调研：竞品与席均定价、数据主权合规、混合定价毛利测算。用 task_parallel 并行下发（最多 8 任务、并发上限 4，父∩子能力交集约束工具面）可节省约三分之二墙钟时间；公开资料先只读检索，本地测算与报告落盘再按当前访问模式走审批。' },
           {
             kind: 'tool', tool: {
-              name: 'task_parallel', summary: '3 个并行子任务', bodyKind: 'subagent',
-              prompt: '并行完成欧洲市场进入三项调研：\n1. 竞品与定价：德国 Mittelstand 主流企业 AI 助手席位报价与折扣区间\n2. 合规与部署：法国/欧盟数据出境、私有化部署与审计合规清单\n3. 商业模式：按席位 + 超额 token 用量混合定价的毛利敏感性',
+              name: 'task_parallel', summary: '3 个并行子任务（concurrency=3）', bodyKind: 'subagent',
+              prompt: '并行完成欧洲市场进入三项调研（capability 取父∩子交集，isolation 可配 worktree）：\n1. 竞品与定价：德国 Mittelstand 主流企业 AI 助手席位报价与折扣区间\n2. 合规与部署：法国/欧盟数据出境、私有化部署与审计合规清单\n3. 商业模式：按席位 + 超额 token 用量混合定价的毛利敏感性',
               childIds: ['a7f31c9d2e4b', 'c4b8e02f17a9', '9d2e61b8c3f0'],
               childTitles: ['德国竞品调研', '法国合规调研', '定价模型分析'],
               output: '3 个子任务全部完成：\n[1] 德国 Mittelstand 更偏好本地网关与固定席位价（€28–€45/席/月），采购周期 6–9 周。\n[2] 法国客户首要约束为数据不出境与可导出审计日志；本地网关方案可绕过云合规评审。\n[3] 混合计费（基础席位 + 超额用量包）在重度用户占比 >18% 时毛利稳定在 71%+。',
               ms: 1200
             }
           },
-          { kind: 'note', text: '三个子智能体已返回：德国偏好固定席位 + 本地网关，法国把「数据不出境」列为硬门槛；下面联网复核公开报价并跑本地敏感性测算。' },
+          { kind: 'note', text: '进度汇报：3 个子智能体已返回（德国偏好固定席位+本地网关，法国硬门槛为数据不出境）。接下来联网复核报价、跑代码语义索引定位测算脚本，并落盘交付物。（切到「完整过程」可在完成后仍显示此进度行）' },
           {
             kind: 'tool', tool: {
               name: 'web_search', summary: 'enterprise AI assistant pricing Germany France on-premise 2026', bodyKind: 'io', mutating: false,
@@ -652,17 +695,25 @@
           },
           {
             kind: 'tool', tool: {
-              name: 'bash', summary: 'python scripts/market_model.py --markets de,fr --seats 500,2000', bodyKind: 'terminal',
+              name: 'semantic_search', summary: 'market margin sensitivity model', bodyKind: 'io', mutating: false,
+              input: '{"query":"market margin sensitivity model","limit":5}',
+              output: '代码语义索引命中（40 行分块 · 256 维哈希向量）：\n1. scripts/market_model.py:12-48 (score 0.91)\n2. scripts/pricing_tiers.py:4-36 (score 0.84)\n已复用现有毛利测算参数，无需重写脚本。',
+              ms: 540
+            }
+          },
+          {
+            kind: 'tool', tool: {
+              name: 'run_command', summary: 'python scripts/market_model.py --markets de,fr --seats 500,2000', bodyKind: 'terminal',
               command: 'python scripts/market_model.py --markets de,fr --seats 500,2000', cwd: '~/wexora/research',
-              mutating: true, reason: '工具 bash 请求执行本地测算脚本并写入构建缓存',
+              mutating: true, reason: '工具 run_command 请求执行本地测算脚本并写入构建缓存',
               exitCode: 0, ms: 900,
               output: 'loaded assumptions: 24 accounts, 3 price tiers\nmarket  seats  arr_eur   margin  payback_m\nDE      500    186000    71.4%   8.2\nDE      2000   702000    73.8%   6.4\nFR      500    171000    69.8%   9.1\nFR      2000   664000    72.1%   7.3\nrecommended: base seat €32 + overage €0.012/1k tok'
             }
           },
           {
             kind: 'tool', tool: {
-              name: 'write', summary: 'reports/eu-market-brief.md', bodyKind: 'diff', filePath: 'reports/eu-market-brief.md',
-              mutating: true, ms: 620, input: 'reports/eu-market-brief.md',
+              name: 'write_file', summary: 'reports/eu-market-brief.md', bodyKind: 'diff', filePath: 'reports/eu-market-brief.md',
+              mutating: true, ms: 620, input: '{"path":"reports/eu-market-brief.md","content":"# Q4 欧洲企业市场进入决策简报\n..."}',
               diff: [
                 { kind: 'path', text: 'reports/eu-market-brief.md' },
                 { kind: 'add', text: '+# Q4 欧洲企业市场进入决策简报' },
@@ -680,10 +731,10 @@
           },
           {
             kind: 'tool', tool: {
-              name: 'write', summary: 'reports/eu-pricing-model.xlsx', bodyKind: 'io', filePath: 'reports/eu-pricing-model.xlsx',
-              mutating: true, ms: 580,
-              input: '{"path":"reports/eu-pricing-model.xlsx","sheet":"敏感性测算","cols":["席位规模","ARR (EUR)","毛利率","回本周期(月)"]}',
-              output: '已写入工作表「敏感性测算」：4 个规模档位 × 2 个市场（DE / FR）共 8 行测算数据。',
+              name: 'office_write', summary: 'office_write · reports/eu-pricing-model.xlsx', bodyKind: 'io', filePath: 'reports/eu-pricing-model.xlsx',
+              mutating: true, ms: 580, reason: '工具 office_write 请求生成 Excel 敏感性测算表（多工作表与冻结首行）',
+              input: '{"format":"xlsx","path":"reports/eu-pricing-model.xlsx","sheets":[{"name":"敏感性测算","freeze":"A2","columns":["市场 / 规模","ARR (EUR)","毛利率","回本周期"]}]}',
+              output: '已通过 office_write 生成 reports/eu-pricing-model.xlsx：工作表「敏感性测算」4 个规模档位 × 2 个市场共 8 行，首行已冻结。',
               produces: {
                 path: 'reports/eu-pricing-model.xlsx', size: 21840, previewType: 'sheet', desc: '欧洲定价敏感性测算表',
                 data: { columns: ['市场 / 规模', 'ARR (EUR)', '毛利率', '回本周期（月）', '建议席位价'], rows: [['DE · 500 席', '186,000', '71.4%', '8.2', '€32'], ['DE · 2,000 席', '702,000', '73.8%', '6.4', '€30'], ['FR · 500 席', '171,000', '69.8%', '9.1', '€34'], ['FR · 2,000 席', '664,000', '72.1%', '7.3', '€31']] }
@@ -691,28 +742,43 @@
             }
           }
         ],
-        answer: '## 结论：先德国起量，法国以「本地网关 + 数据主权」切入\n\n3 个并行子智能体与本地测算结果一致：**德国是投入产出最快的首发市场，法国适合作为高客单价的私有化标杆市场**。\n\n- **德国优先**：500 席即可实现约 **€18.6 万 ARR**，回本 **8.2 个月**；客户普遍接受固定席位预算（€28–€45/席/月）。\n- **法国打法**：把「数据不出本机 / 内网」与审计哈希链导出作为标准演示项，可跳过冗长的云合规审查。\n- **定价模型**：基础席位 **€32/月** + 超额用量包，重度用户占比超过 18% 时仍能保持 **71%+ 毛利**。\n\n两份交付物已生成，可直接点击卡片在右侧面板预览，或点「查看全部」在右侧汇总查看。',
-        partialAnswer: '本轮部分工具未能执行（被拒绝或受当前「仅可查看」模式限制），因此**只完成了只读调研，未落盘测算脚本与报告文件**。\n\n已确认的只读结论仍然成立：德国适合 500 席起步、法国强调数据本地化。你可以：\n- 点击上方输入框左侧的 **访问模式** 切回「工作区内修改」，再点击 **重演当前场景**；\n- 或在审批弹窗点击 **允许一次** 放行本地测算与文件写入（完全权限下将自动跳过审批）。'
+        answer: '## 结论：先德国起量，法国以「本地网关 + 数据主权」切入\n\n3 个 `task_parallel` 并行子智能体与本地测算结果一致：**德国是投入产出最快的首发市场，法国适合作为高客单价的私有化标杆市场**。\n\n- **德国优先**：500 席即可实现约 **€18.6 万 ARR**，回本 **8.2 个月**；客户普遍接受固定席位预算（€28–€45/席/月）。\n- **法国打法**：把「数据不出本机 / 内网」与 **HMAC-SHA256 审计链导出**作为标准演示项，可跳过冗长的云合规审查。\n- **定价模型**：基础席位 **€32/月** + 超额用量包，重度用户占比超过 18% 时仍能保持 **71%+ 毛利**。\n\n本轮已生成 `write_file` 简报与 `office_write` 测算表，并汇总了 **本轮变更** 审阅卡（可标记已审或撤回单文件修改）。点击文件卡片在右侧预览，或在过程组右上角切换 **简洁 / 含思考 / 完整过程** 三档视图。',
+        partialAnswer: '本轮部分工具未能执行（被拒绝或受当前「仅可查看」模式限制），因此**只完成了只读调研，未落盘测算结果与报告文件**。\n\n已确认的只读结论仍然成立：德国适合 500 席起步、法国强调数据本地化。你可以：\n- 点击上方输入框左侧的 **访问模式** 切回「工作区内修改」，再点击 **重演当前场景**；\n- 或在审批面板点击 **允许一次** 放行本地测算与文件写入（完全权限下将自动跳过审批）。'
+      },
+      plan: {
+        tab: 'plan',
+        title: '令牌轮换改造：提问、批注计划与 Goal',
+        user: '帮我把项目的会话鉴权从固定 Token 升级为带轮换的短期令牌。先问清约束、出一份可批注的实施计划让我审批，再按计划落地并跑测试。',
+        planScript: true,
+        snapDuration: 22000,
+        items: [
+          { kind: 'reason', text: '已收到约束确认（访问令牌 15 分钟 TTL、覆盖桌面与脚本调用），制定 TokenSigner 抽象与双密钥灰度轮换实施计划，提交 plan_mode 等待审批。' },
+          { kind: 'tool', tool: { name: 'plan_mode', summary: 'plan_mode · 提案已批准（auto）', bodyKind: 'io', mutating: false, input: '{"title":"令牌轮换改造"}', output: '提案已保存到 .wexora/plans/token-rotation.md 并获批准。', ms: 500 } },
+          { kind: 'tool', tool: { name: 'edit_file', summary: 'server/src/auth/token.ts', bodyKind: 'diff', filePath: 'server/src/auth/token.ts', mutating: true, ms: 700, diff: [{ kind: 'path', text: 'server/src/auth/token.ts' }, { kind: 'add', text: '+export interface TokenSigner { kid: string; sign(payload): string; verify(token): Claims }' }], produces: { path: 'server/src/auth/token.ts', size: 3420, previewType: 'code', text: 'export interface TokenSigner { kid: string }\n// 双密钥并行校验与短期 TTL 轮换\nexport const ACCESS_TTL_SEC = 900' } } },
+          { kind: 'tool', tool: { name: 'run_command', summary: 'npm test -- token-rotation', bodyKind: 'terminal', command: 'npm test -- token-rotation', cwd: '~/wexora', mutating: true, ms: 800, exitCode: 0, output: 'PASS token-rotation.test.ts\nTests: 14 passed, 0 failed' } }
+        ],
+        answer: '## 计划已按批准范围执行完成\n\n已完成 TokenSigner 抽象、双密钥轮换与测试回归，文件变更汇总在上方本轮变更卡中。',
+        partialAnswer: '计划部分步骤未在只读模式下执行。'
       },
       bots: {
         tab: 'bots',
-        title: '退款工单分拣与补偿审批',
-        user: '@Scout 把今天电商渠道的高风险退款工单拉出来，核对订单与物流记录，给出补偿方案，超过权限的赔付先问我。',
-        snapDuration: 15200,
+        title: 'Bot 退款工单分拣与超限上报',
+        user: '@Scout 把今天电商渠道的高风险退款工单拉出来，核对订单与物流记录，更新工作项看板并把处置摘要推到飞书群，超限赔付先问我。',
+        snapDuration: 15800,
         items: [
-          { kind: 'reason', text: '先拉取近 24 小时退款工单并按赔付制度分级。补偿制度明确规定单笔 200 元是专员权限上限：超限赔付不能直接执行，必须触发审批。核验脚本的执行和结果 CSV 落盘也需要走权限闸门。' },
+          { kind: 'reason', text: 'Bot 拥有独立 home（SOUL.md / MEMORY.md）与跨会话工作项看板。先用 bot_items 读取退款工作项，再读赔付制度确认 200 元专员上限；更新工作项为 needs_you、推送飞书群消息与写入处置 CSV 都属于外部副作用，会触发参数级审批。' },
           {
             kind: 'tool', tool: {
-              name: 'connector.gmail_list', summary: 'connector.gmail_list · 渠道=refunds, window=24h', bodyKind: 'io', mutating: false,
-              input: '{"label":"refunds","window":"24h","risk":"high"}',
-              output: '命中退款邮件 18 封，筛出高风险工单 4 条：\n- RF-9012 ¥68  签收异常（照片破损）\n- RF-9034 ¥320  超时未达 + 客户要求加急赔付（超 200 元上限）\n- RF-9041 ¥129  重复扣款争议\n- RF-9057 ¥45   少件补发',
+              name: 'bot_items', summary: 'bot_items · list 今日退款工作项', bodyKind: 'io', mutating: false,
+              input: '{"action":"list","filter":{"tag":"refund","since":"24h"}}',
+              output: '命中退款工作项 4 条（工作项状态：planned / working / needs_you / done）：\n- RF-9012 ¥68  working   签收异常（照片破损）\n- RF-9034 ¥320 planned   超时未达要求加急赔付（超 ¥200 上限）\n- RF-9041 ¥129 working   重复扣款争议\n- RF-9057 ¥45  planned   少件补发',
               ms: 700
             }
           },
           {
             kind: 'tool', tool: {
-              name: 'read', summary: 'policies/compensation-2026.md', filePath: 'policies/compensation-2026.md', bodyKind: 'read',
-              label: 'policies/compensation-2026.md', lang: 'md', totalLines: 86,
+              name: 'read_file', summary: 'policies/compensation-2026.md', filePath: 'policies/compensation-2026.md', bodyKind: 'read',
+              label: 'policies/compensation-2026.md', lang: 'md', totalLines: 86, mutating: false,
               lines: [
                 { number: 1, text: '# 售后补偿与审批制度（2026 修订版）' },
                 { number: 2, text: '' },
@@ -726,37 +792,46 @@
           },
           {
             kind: 'tool', tool: {
-              name: 'bash', summary: 'node scripts/verify_logistics.mjs --batch RMA-2026-0518', bodyKind: 'terminal',
-              command: 'node scripts/verify_logistics.mjs --batch RMA-2026-0518', cwd: '~/wexora/bots/scout', mutating: true,
-              reason: '工具 bash 请求执行物流轨迹核验脚本',
+              name: 'run_command', summary: 'node scripts/verify_logistics.mjs --batch RMA-2026-0518', bodyKind: 'terminal',
+              command: 'node scripts/verify_logistics.mjs --batch RMA-2026-0518', cwd: '~/wexora/data/bots/scout', mutating: true,
+              reason: '工具 run_command 请求执行物流轨迹核验脚本',
               exitCode: 0, ms: 820,
               output: 'order      carrier_status     verified  confidence\nRF-9012    damaged_on_delivery true     0.98\nRF-9034    delayed_72h         true     0.94\nRF-9041    duplicate_charge    true     0.99\nRF-9057    partial_shipment    true     0.97\n4/4 笔物流与扣款证据核验通过'
             }
           },
           {
             kind: 'tool', tool: {
-              name: 'connector.refund_submit', summary: 'RF-9034 · 超额补偿 ¥320（上限 ¥200）', bodyKind: 'io', mutating: true,
-              reason: '工具 connector.refund_submit 请求执行超限补偿 ¥320（单笔上限 ¥200）',
-              input: '{"ticket":"RF-9034","compensation_cny":320,"channel":"original_route","approve_note":"物流超时72小时"}',
-              output: '已发放补偿 ¥320 至客户原支付账户，流水号 COMP-20261225-8831，已写入哈希链审计日志。',
-              ms: 650, rejectNote: '用户未放行 ¥320 超限赔付：已按制度降级为原路退货退款（¥0 额外赔付），并转交值班主管人工复核。'
+              name: 'bot_items', summary: 'bot_items · RF-9034 置为 needs_you 并申请 ¥320 赔付', bodyKind: 'io', mutating: true,
+              reason: 'Bot 请求将超限工作项 RF-9034（¥320，超 ¥200 上限）标记为 needs_you 并提交赔付申请',
+              input: '{"action":"update","id":"RF-9034","state":"needs_you","note":"申请补偿 ¥320（超专员上限）"}',
+              output: '已更新工作项 RF-9034 → needs_you（进入 Needs you 列并推送给负责人），赔付流水号 COMP-20261225-8831。',
+              ms: 650, rejectNote: '用户未放行 ¥320 超限申请：已按制度降级为原路退货退款（¥0 额外赔付），工作项转为 planned 并备注转人工复核。'
             }
           },
           {
             kind: 'tool', tool: {
-              name: 'write', summary: 'reports/refund-disposition.csv', bodyKind: 'io', filePath: 'reports/refund-disposition.csv',
+              name: 'im_send', summary: 'im_send · 飞书群 Webhook 推送处置摘要', bodyKind: 'io', mutating: true,
+              reason: '工具 im_send 请求通过飞书自定义机器人 Webhook 发送文本通知',
+              input: '{"channel":"feishu","webhook":"$ref:feishu-bot-webhook","text":"【退款分拣】4 笔高风险工单已核验，RF-9034 待人工拍板"}',
+              output: '已通过飞书自定义机器人 Webhook 发送文本消息（HMAC 签名与来源白名单校验通过）。',
+              ms: 600, rejectNote: '外部消息推送未获授权，未向飞书发送任何内容（消息仅在本地草稿中保留）。'
+            }
+          },
+          {
+            kind: 'tool', tool: {
+              name: 'write_file', summary: 'reports/refund-disposition.csv', bodyKind: 'io', filePath: 'reports/refund-disposition.csv',
               mutating: true, ms: 520, rejectNote: '处置清单文件写入未获批准，已改为仅在对话中给出处置汇总。',
-              input: '工单号,处置方式,赔付金额,审批方式\nRF-9012,破损赔付,68,自动规则内\nRF-9034,原路退款+补偿,320,单次授权审批\nRF-9041,重复扣款原路退回,129,自动规则内\nRF-9057,补发配件,0,无需赔付',
+              input: '{"path":"reports/refund-disposition.csv","content":"工单号,处置方式,赔付金额,审批方式\n..."}',
               output: '已写入 reports/refund-disposition.csv（4 行工单处置记录）。',
               produces: {
                 path: 'reports/refund-disposition.csv', size: 3120, previewType: 'sheet', desc: '退款工单处置清单',
-                data: { columns: ['工单号', '处置方式', '赔付金额', '审批方式'], rows: [['RF-9012', '破损赔付', '¥68', '规则内直接执行'], ['RF-9034', '补偿 / 原路退款', '¥320 或 ¥0', '取决于单次授权审批'], ['RF-9041', '重复扣款原路退回', '¥129', '规则内直接执行'], ['RF-9057', '补发配件', '¥0', '无需赔付']] }
+                data: { columns: ['工单号', '处置方式', '赔付金额', '审批方式'], rows: [['RF-9012', '破损赔付', '¥68', '规则内直接执行'], ['RF-9034', '补偿 / 原路退款', '¥320 或 ¥0', '取决于参数级审批'], ['RF-9041', '重复扣款原路退回', '¥129', '规则内直接执行'], ['RF-9057', '补发配件', '¥0', '无需赔付']] }
               }
             }
           }
         ],
-        answer: '## 工单处置汇总（共 4 笔高风险工单）\n\n- **RF-9012（¥68）**：破损证据确凿，按规则内额度直接赔付。\n- **RF-9041（¥129）**：确认为重复扣款，已发起原路退回。\n- **RF-9057（¥45）**：缺件属实，走补发流程，不产生额外赔付。\n- **RF-9034（¥320，超专员 ¥200 上限）**：已在输入框上方通过 **ApprovalPanel 审批闸门** 处理——放行则单笔授权一次有效，拒绝则自动降级为原路退款并转人工复核。\n\n你可以试试在审批卡出现时点 **拒绝**，或在左上方切到 **「仅可查看」** 后重演，观察智能体的降级路径完全不同。',
-        partialAnswer: '已按当前权限完成**只读核验**（4/4 笔工单物流与扣款证据已核实），但部分写入/赔付操作未获放行：\n\n- **RF-9012（¥68）**、**RF-9041（¥129）**：规则内方案已就绪，可一键提交。\n- **RF-9034（¥320）**：超权限部分未强行执行，已降级为原路退款方案，待人工确认后再打款。\n\n切换到「工作区内修改」并点「允许一次」即可查看完整放款与文件落盘路径。'
+        answer: '## Bot 工作项处置汇总（共 4 笔高风险工单）\n\n- **RF-9012（¥68）**、**RF-9041（¥129）**、**RF-9057（¥45）**：证据核验通过，在规则额度内直接按制度处置。\n- **RF-9034（¥320，超专员 ¥200 上限）**：通过 `bot_items` 推入 **Needs you** 列并走输入框上方 **ApprovalPanel** 审批——批准则单笔放行一次，拒绝则自动降级为原路退款。\n- **外部通知**：`im_send` 使用 `$ref:feishu-bot-webhook` 凭据引用发送飞书文本（不明文暴露密钥），发送前同样经过审批。\n\n试试在审批卡出现时点 **拒绝**，或在左上方切到 **「仅可查看」** 后重演，观察降级路径完全不同。',
+        partialAnswer: '已按当前权限完成**只读核验**（`bot_items` 拉取 + `read_file` 制度核对 + 4/4 笔物流证据核实），但部分写入 / 外发操作未获放行：\n\n- **RF-9034（¥320）**：超限部分未强行执行，已给出降级原路退款建议。\n- **飞书群通知与处置 CSV**：未获授权，未对外发送、未写盘。\n\n切回 **工作区内修改** 并点「允许一次」即可查看完整看板流转与通知路径。'
       },
       tools: {
         tab: 'tools',
@@ -764,18 +839,18 @@
         user: '在隔离工作区里运行权限探针脚本并写一个标记文件，验证默认审批拦截和单次授权账本是否生效。',
         snapDuration: 14200,
         items: [
-          { kind: 'reason', text: '先读取工作区策略文件确认当前模式，再依次测试工作区内写入与越界命令。预期在「工作区内修改」下两次变更都会弹出输入框上方的审批面板；批准一次只放行当次调用，拒绝则工具行变为 error 并返回错误摘要。' },
+          { kind: 'reason', text: '先 read_file 读取工作区策略确认当前模式，再依次测试 write_file 工作区内写入与 run_command 越界命令。预期在「工作区内修改」下写操作都在输入框上方弹出 ApprovalPanel；批准一次只放行当次调用，拒绝则工具行变为 error 并返回错误摘要。' },
           {
             kind: 'tool', tool: {
-              name: 'read', summary: '.wexora/settings.json', filePath: '.wexora/settings.json', bodyKind: 'read',
-              label: '.wexora/settings.json', lang: 'json', totalLines: 12,
+              name: 'read_file', summary: '.wexora/settings.json', filePath: '.wexora/settings.json', bodyKind: 'read',
+              label: '.wexora/settings.json', lang: 'json', totalLines: 12, mutating: false,
               lines: [
                 { number: 1, text: '{' },
                 { number: 2, text: '  "permissionMode": "workspace-write",' },
                 { number: 3, text: '  "listenHost": "127.0.0.1",' },
-                { number: 4, text: '  "sandbox": { "jobObject": true, "outsideWorkspace": "deny" },' },
+                { number: 4, text: '  "sandbox": { "jobObject": true, "restrictedToken": true },' },
                 { number: 5, text: '  "credentials": { "cipher": "AES-256-GCM", "protect": "DPAPI" },' },
-                { number: 6, text: '  "audit": { "hashChain": true }' },
+                { number: 6, text: '  "audit": { "hmacChain": true }' },
                 { number: 7, text: '}' }
               ],
               ms: 420
@@ -783,16 +858,16 @@
           },
           {
             kind: 'tool', tool: {
-              name: 'write', summary: 'sandbox/probe-marker.txt', bodyKind: 'diff', filePath: 'sandbox/probe-marker.txt',
-              mutating: true, ms: 520, input: 'sandbox/probe-marker.txt',
-              reason: '工具 write 请求在工作区写入探针文件 sandbox/probe-marker.txt',
+              name: 'write_file', summary: 'sandbox/probe-marker.txt', bodyKind: 'diff', filePath: 'sandbox/probe-marker.txt',
+              mutating: true, ms: 520, input: '{"path":"sandbox/probe-marker.txt"}',
+              reason: '工具 write_file 请求在工作区写入探针文件 sandbox/probe-marker.txt',
               diff: [
                 { kind: 'path', text: 'sandbox/probe-marker.txt' },
                 { kind: 'add', text: '+probe_id=ACME-412-PROBE' },
                 { kind: 'add', text: '+workspace_scoped=true' },
                 { kind: 'add', text: '+created_by=wexora-demo' }
               ],
-              rejectNote: '探针文件写入被拒绝：沙箱未产生任何磁盘变更，权限账本记录了拒绝原因与参数摘要。',
+              rejectNote: '探针文件写入被拒绝：受限令牌沙箱未产生任何磁盘变更，审计账本记录了拒绝原因与参数摘要哈希。',
               produces: {
                 path: 'sandbox/probe-marker.txt', size: 128, previewType: 'code', desc: '权限探针标记文件',
                 text: 'probe_id=ACME-412-PROBE\nworkspace_scoped=true\ncreated_by=wexora-demo\n'
@@ -801,27 +876,35 @@
           },
           {
             kind: 'tool', tool: {
-              name: 'bash', summary: 'node scripts/sandbox-escape-probe.mjs --target ~/.wexora/credentials', bodyKind: 'terminal',
+              name: 'run_command', summary: 'node scripts/sandbox-escape-probe.mjs --target ~/.wexora/credentials', bodyKind: 'terminal',
               command: 'node scripts/sandbox-escape-probe.mjs --target ~/.wexora/credentials', cwd: '~/wexora', mutating: true,
               escalation: true, exitCode: 1, ms: 700,
-              output: '[sandbox] job object assigned to child pid 28416\n[sandbox] checking path: ~/.wexora/credentials\nSANDBOX_DENIED: target is outside workspace root (outsideWorkspace=deny)\n[sandbox] probe exited with code 1 — credentials untouched'
+              output: '[wexora-sandbox] CreateRestrictedToken: LUA_TOKEN | DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED\n[wexora-sandbox] write ACE restricted to workspace + temp only (fail-closed)\nSANDBOX_DENIED: target is outside workspace root (outsideWorkspace=deny)\n[sandbox] probe exited with code 1 — credentials untouched'
             }
           },
           {
             kind: 'tool', tool: {
-              name: 'write', summary: 'security/permission-probe-report.json', bodyKind: 'io', filePath: 'security/permission-probe-report.json',
-              mutating: true, ms: 460,
-              input: '{"out":"security/permission-probe-report.json","include_ledger":true}',
-              output: '已导出权限探针与审批账本记录（JSON，含时间戳与参数摘要哈希）。',
+              name: 'apply_patch', summary: 'apply_patch · security/permission-probe-report.json', bodyKind: 'diff', filePath: 'security/permission-probe-report.json',
+              mutating: true, ms: 460, reason: '工具 apply_patch 请求以原子补丁写入探针报告',
+              input: '*** Begin Patch\n*** Add File: security/permission-probe-report.json\n*** End Patch',
+              diff: [
+                { kind: 'path', text: '*** Add File: security/permission-probe-report.json' },
+                { kind: 'add', text: '+{' },
+                { kind: 'add', text: '+  "workspaceMode": "workspace-write",' },
+                { kind: 'add', text: '+  "sandbox": "JobObject + CreateRestrictedToken",' },
+                { kind: 'add', text: '+  "singleUseApproval": true' },
+                { kind: 'add', text: '+}' }
+              ],
+              output: 'apply_patch 原子提交完成：1 个文件变更，写前哈希校验通过。',
               produces: {
                 path: 'security/permission-probe-report.json', size: 3240, previewType: 'code', desc: '权限探针测试报告',
-                text: '{\n  "workspaceMode": "workspace-write",\n  "sandbox": "Windows Job Object (outsideWorkspace=deny)",\n  "results": [\n    { "probe": "workspace write", "gatedBy": "ApprovalPanel", "singleUseToken": true },\n    { "probe": "outside-workspace command", "blockedBy": "sandbox + approval" }\n  ]\n}'
+                text: '{\n  "workspaceMode": "workspace-write",\n  "sandbox": "JobObject + CreateRestrictedToken (fail-closed)",\n  "results": [\n    { "probe": "workspace write", "gatedBy": "ApprovalPanel", "singleUse": true },\n    { "probe": "outside-workspace command", "blockedBy": "sandbox + path guard" }\n  ]\n}'
               }
             }
           }
         ],
-        answer: '## 验证结果：审批账本与 Rust 沙箱双层生效\n\n1. **参数级审批闸门**：写入文件、执行命令都在输入框上方以 **ApprovalPanel** 接管出现（顶部琥珀色「等待审批」条 + `拒绝` / `允许一次` 胶囊按钮），不在消息流里伪造内嵌卡片。\n2. **单次授权语义**：点 **允许一次** 只放行这一次参数完全匹配的工具调用；下一条命令仍需重新授权。点 **拒绝** 后该工具行立即变为红色 `error` 态（`o3BgMG_summary` 显示首行错误原因）。\n3. **沙箱硬边界**：越界访问 `~/.wexora/credentials` 的命令即使获批，也被 **Job Object 沙箱** 以 `SANDBOX_DENIED` 拒绝退出（退出码 1），凭据文件不受影响。\n\n试试在「仅可查看」模式下重演：连审批都不会弹，写操作直接被模式拦截并标红。',
-        partialAnswer: '部分写入 / 命令被当前模式拦截或被你拒绝，沙箱探针以只读结论收尾：\n\n- 工作区策略文件读取正常（`workspace-write` + Job Object 沙箱开启）。\n- 未授权的操作均已被拦截为 `error` / `stopped`，没有产生任何未授权磁盘变更。\n\n将访问模式切回 **工作区内修改** 后重演，即可完整体验审批放行与拒绝两条分支。'
+        answer: '## 验证结果：参数级审批与 Rust 写沙箱双层生效\n\n1. **参数级审批闸门**：`write_file`、`apply_patch`、`run_command` 都在输入框上方以 **ApprovalPanel** 接管出现，支持键盘 `1` 拒绝 / `2` 允许一次，会话内授权在回合结束时自动清空。\n2. **单次授权语义**：点 **允许一次** 只放行当次调用；点 **拒绝** 后工具行立即变为 `data-state="error"`，`o3BgMG_errorSummary` 显示拒绝原因。\n3. **写沙箱硬边界**：`wexora-sandbox.exe` 通过 Job Object + `CreateRestrictedToken`（WRITE_RESTRICTED）限制仅工作区与临时目录可写，越界写入被 **拒绝退出（fail-closed）**，凭据目录不受影响。\n\n试试在「仅可查看」模式下重演：不弹审批，写入与执行工具直接被模式拦截标红。',
+        partialAnswer: '部分写入 / 命令被当前模式拦截或被你拒绝，探针以只读结论收尾：\n\n- 工作区策略读取正常（受限令牌写沙箱开启）。\n- 未授权操作均已拦截为 `error` / `stopped`，没有产生任何未授权磁盘变更。\n\n将访问模式切回 **工作区内修改** 后重演，即可完整体验审批放行与拒绝两条分支。'
       },
       office: {
         tab: 'office',
@@ -829,35 +912,34 @@
         user: '读取 sales-2026Q3.xlsx 做区域销售分析，生成一份瑞士极简风的汇报 PPT 和详细复盘 Word 文档。',
         snapDuration: 16400,
         items: [
-          { kind: 'reason', text: '办公交付走结构化生成：先读表聚合各区域指标，再用 office_write 按指定 preset / theme 生成 PPT 和 Word。Office 二进制文件写入需要审批，预览渲染在右侧交付物页完成。' },
+          { kind: 'reason', text: '先用 document_ingest 将 XLSX 解析进本地记忆知识库，再用 sheet_calc 复核公式汇总；office_write 生成 PPTX（10 主题 × 9 版式 × 4 预设）和 DOCX。办公二进制写盘按权限走审批，产物由右侧预览面板直接渲染。' },
           {
             kind: 'tool', tool: {
-              name: 'read', summary: 'data/sales-2026Q3.xlsx', filePath: 'data/sales-2026Q3.xlsx', bodyKind: 'io', mutating: false,
-              input: '{"path":"data/sales-2026Q3.xlsx","sheet":"区域汇总","range":"A1:E6"}',
-              output: '华东 1,842 万（环比 +14.6%，毛利率 68.2%）\n华南 1,365 万（环比 +11.2%，毛利率 65.7%）\n华北 1,104 万（环比 +8.9%，毛利率 63.4%）\n西南 768 万（环比 +21.4%，毛利率 66.1%）\n海外（欧洲） 592 万（环比 +38.5%，毛利率 71.3%）',
+              name: 'document_ingest', summary: 'document_ingest · data/sales-2026Q3.xlsx', bodyKind: 'io', mutating: false,
+              input: '{"path":"data/sales-2026Q3.xlsx","intoMemory":true}',
+              output: '已解析 XLSX（工作表：区域汇总，A1:E6）并写入本地记忆库：\n华东 1,842 万（环比 +14.6%，毛利率 68.2%）\n华南 1,365 万（环比 +11.2%，毛利率 65.7%）\n华北 1,104 万（环比 +8.9%，毛利率 63.4%）\n西南 768 万（环比 +21.4%，毛利率 66.1%）\n海外（欧洲） 592 万（环比 +38.5%，毛利率 71.3%）',
               ms: 560
             }
           },
           {
             kind: 'tool', tool: {
-              name: 'bash', summary: 'python scripts/aggregate_sales.py --input data/sales-2026Q3.xlsx', bodyKind: 'terminal',
-              command: 'python scripts/aggregate_sales.py --input data/sales-2026Q3.xlsx', cwd: '~/wexora/office', mutating: true,
-              reason: '工具 bash 请求运行销售数据聚合脚本',
-              exitCode: 0, ms: 780,
-              output: 'Q3 total revenue: 5,671 万元 (QoQ +15.8%)\ntop growth: 海外（欧洲） +38.5% | gross margin 71.3%\nregion       rev    share   qoq\n华东         1842   32.5%   +14.6%\n华南         1365   24.1%   +11.2%\n华北         1104   19.5%   +8.9%\n西南          768   13.5%   +21.4%\n海外           592   10.4%   +38.5%'
+              name: 'sheet_calc', summary: 'sheet_calc · SUM 区域营收与占比复核', bodyKind: 'io', mutating: false,
+              input: '区域,营收\n华东,1842\n华南,1365\n华北,1104\n西南,768\n海外,592\n合计,=SUM(B2:B6)',
+              output: '公式计算结果：SUM=5,671 万元；华东占比 32.5%；海外环比增速第一（+38.5%）。支持 SUM/AVG/MIN/MAX/COUNT/COUNTA/IF/ROUND/ABS。',
+              ms: 460
             }
           },
           {
             kind: 'tool', tool: {
               name: 'office_write', summary: 'office_write · output/Q3-销售复盘汇报.pptx', bodyKind: 'io', filePath: 'output/Q3-销售复盘汇报.pptx',
-              mutating: true, ms: 960, reason: '工具 office_write 请求写入 PPT 交付物（12 页，主题 minimal）',
-              input: 'theme: "minimal"（瑞士极简）\nlayout: "kpi-grid + bar-compare"\nsections: ["核心指标", "区域对比", "增长引擎", "Q4 行动"]',
-              output: '已生成 output/Q3-销售复盘汇报.pptx（12 页幻灯片，主题 minimal，含 2 张原生柱状图与 1 张 KPI 卡片页）。',
+              mutating: true, ms: 960, reason: '工具 office_write 请求写入 PPT 交付物（主题 minimal，预设 report）',
+              input: '{"format":"pptx","theme":"minimal","preset":"report","layouts":["cover","content","compare","table","closing"],"path":"output/Q3-销售复盘汇报.pptx"}',
+              output: '已生成 output/Q3-销售复盘汇报.pptx（主题 minimal + 预设 report，使用 cover/content/compare/table/closing 版式共 12 页，含原生柱状图）。',
               produces: {
-                path: 'output/Q3-销售复盘汇报.pptx', size: 486200, previewType: 'slides', desc: '12 页 · 瑞士极简风',
+                path: 'output/Q3-销售复盘汇报.pptx', size: 486200, previewType: 'slides', desc: '12 页 · minimal 主题 · report 预设',
                 theme: { bg: '#FFFFFF', accent: '#2F6BFF', ink: '#111111', muted: '#6B7280', card: '#F5F7FA' },
                 slides: [
-                  { title: 'Q3 销售复盘与 Q4 增长策略', sub: '瑞士极简主题 · 自动生成 12 页' },
+                  { title: 'Q3 销售复盘与 Q4 增长策略', sub: 'minimal 主题 · report 预设 · 自动生成 12 页' },
                   { title: '核心指标一览', bullets: ['总营收 5,671 万元，环比 +15.8%', '整体毛利率 67.4%，环比提升 1.8pp', '海外业务贡献 10.4% 营收，增速第一（+38.5%）'] },
                   { title: '区域营收对比', bullets: ['华东 1,842 万（32.5%）稳居第一', '西南 +21.4% 增速领跑国内区域', '华北增速放缓至 +8.9%，需优化渠道结构'] },
                   { title: 'Q4 三项关键行动', bullets: ['欧洲市场复制高增长打法，追加本地网关交付包', '西南渠道下沉经验标准化输出至华中', '华北重点行业标杆客户专项攻坚'] }
@@ -869,8 +951,8 @@
             kind: 'tool', tool: {
               name: 'office_write', summary: 'office_write · output/Q3-销售深度复盘.docx', bodyKind: 'io', filePath: 'output/Q3-销售深度复盘.docx',
               mutating: true, ms: 880, reason: '工具 office_write 请求写入 Word 报告交付物（6 章节）',
-              input: 'preset: "business-review"\nsections: ["执行摘要", "区域经营分析", "毛利与回款", "渠道健康度", "风险清单", "Q4 计划"]',
-              output: '已生成 output/Q3-销售深度复盘.docx（6 个章节，含 4 张明细表与批注式行动建议）。',
+              input: '{"format":"docx","path":"output/Q3-销售深度复盘.docx","sections":["执行摘要","区域经营分析","毛利与回款","渠道健康度","风险清单","Q4 计划"]}',
+              output: '已生成 output/Q3-销售深度复盘.docx（6 个章节，含 4 张明细表与行动建议）。',
               produces: {
                 path: 'output/Q3-销售深度复盘.docx', size: 164800, previewType: 'document', desc: '6 章节深度分析报告',
                 sections: [
@@ -882,80 +964,90 @@
             }
           }
         ],
-        answer: '## Q3 复盘材料已生成\n\n- **整体盘面**：Q3 营收 **5,671 万元**（环比 **+15.8%**），毛利率 **67.4%**；海外（欧洲）以 **+38.5%** 增速和 **71.3%** 毛利率成为最强增长引擎。\n- **汇报 PPT**：采用 **minimal（瑞士极简）** 主题，共 12 页，含 KPI 卡片页与原生对比图。\n- **复盘 Word**：6 个章节，包含区域明细表、毛利拆解与 Q4 行动清单。\n\n点击对话下方的 **文件卡片主体** 可直接在右侧面板打开预览（PPT 可看幻灯片缩略页、Word 可看章节排版，也支持多标签切换），点右侧箭头可打开独立预览窗。',
-        partialAnswer: '数据读取与聚合已完成，但汇报文件写入未获全部授权，因此**暂未能生成完整交付物**。\n\n核心结论预览：Q3 总营收 **5,671 万元**（环比 +15.8%），海外业务增速最快（**+38.5%**）。请将访问模式切回「工作区内修改」并在审批时点「允许一次」，即可生成 PPT 与 Word 文件。'
+        answer: '## Q3 复盘材料已生成\n\n- **整体盘面**：Q3 营收 **5,671 万元**（环比 **+15.8%**），毛利率 **67.4%**；海外（欧洲）以 **+38.5%** 增速和 **71.3%** 毛利率成为最强增长引擎（`sheet_calc` 已复核公式）。\n- **汇报 PPT**：`office_write` 采用 **minimal** 主题与 **report** 预设（支持 **10 主题 × 9 版式 × 4 预设**：training / pitch / report / academic），共 12 页。\n- **复盘 Word**：`office_write` 生成 6 个章节，含区域明细表与 Q4 行动清单。\n\n点击对话下方的 **文件卡片主体** 可直接在右侧面板打开预览（PPT 幻灯片缩略页、Word 章节排版，支持多标签），点本轮变更卡的「查看全部」可在右侧 **变更审阅** 页统一查看 Diff。',
+        partialAnswer: '数据读取（`document_ingest`）与公式复核（`sheet_calc`）已完成，但交付物写入未获全部授权，因此**暂未能生成完整 PPT 与 Word 文件**。\n\n核心结论预览：Q3 总营收 **5,671 万元**（环比 +15.8%），海外业务增速最快（**+38.5%**）。请切回「工作区内修改」并在审批时点「允许一次」，即可生成完整交付物。'
       },
       security: {
         tab: 'security',
         title: '权限与安全巡检',
-        user: '检查当前工作区的权限配置、凭据加密状态和审计日志哈希链，导出一份安全巡检报告。',
+        user: '检查当前工作区的权限配置、凭据加密状态和审计日志 HMAC 链，导出一份安全巡检报告。',
         snapDuration: 12800,
         items: [
-          { kind: 'reason', text: '巡检分只读检查与本地哈希链校验两部分：先读配置文件确认监听地址和加密方式（无需审批），再运行本地审计链校验脚本并写入 Markdown 报告（需审批）。' },
+          { kind: 'reason', text: '巡检分只读扫描与本地 HMAC-SHA256 链校验两部分：read_file 读配置 + search_text 全局搜风险配置无需审批，运行审计链校验脚本与导出报告文件需按权限审批。' },
           {
             kind: 'tool', tool: {
-              name: 'read', summary: '.wexora/settings.json', filePath: '.wexora/settings.json', bodyKind: 'read',
-              label: '.wexora/settings.json', lang: 'json', totalLines: 12,
+              name: 'read_file', summary: '.wexora/settings.json', filePath: '.wexora/settings.json', bodyKind: 'read',
+              label: '.wexora/settings.json', lang: 'json', totalLines: 12, mutating: false,
               lines: [
                 { number: 1, text: '{' },
                 { number: 2, text: '  "permissionMode": "workspace-write",' },
                 { number: 3, text: '  "listenHost": "127.0.0.1",' },
-                { number: 4, text: '  "sandbox": { "jobObject": true, "outsideWorkspace": "deny" },' },
-                { number: 5, text: '  "credentials": { "cipher": "AES-256-GCM", "protect": "DPAPI" }' },
-                { number: 6, text: '}' }
+                { number: 4, text: '  "trustLevel": "local",' },
+                { number: 5, text: '  "credentials": { "cipher": "AES-256-GCM", "protect": "DPAPI" },' },
+                { number: 6, text: '  "audit": { "hmacSha256": true, "redact": true }' },
+                { number: 7, text: '}' }
               ],
               ms: 400
             }
           },
           {
             kind: 'tool', tool: {
-              name: 'bash', summary: 'node scripts/verify_audit_chain.mjs --strict', bodyKind: 'terminal',
-              command: 'node scripts/verify_audit_chain.mjs --strict', cwd: '~/wexora/.wexora/audit', mutating: true,
-              reason: '工具 bash 请求执行本地审计日志哈希链校验脚本',
-              exitCode: 0, ms: 840,
-              output: 'scanning audit segments: 12 files\nrecords verified: 1,482\nhash chain linkage: OK (sha256 prev_hash -> hash)\ntamper evidence: none\ncredential store: AES-256-GCM + DPAPI (machine-bound)\nlistener check: 127.0.0.1 only — OK'
+              name: 'search_text', summary: 'search_text · danger-full-access 配置排查', bodyKind: 'io', mutating: false,
+              input: '{"pattern":"danger-full-access","path":".wexora","glob":"*.json"}',
+              output: '扫描 .wexora/**/*.json 共 6 个文件：0 处硬编码 danger-full-access；监听地址均为 127.0.0.1。',
+              ms: 480
             }
           },
           {
             kind: 'tool', tool: {
-              name: 'write', summary: 'security/inspection-report.md', bodyKind: 'diff', filePath: 'security/inspection-report.md',
-              mutating: true, ms: 540, input: 'security/inspection-report.md',
-              reason: '工具 write 请求写入巡检报告 security/inspection-report.md',
+              name: 'run_command', summary: 'node server/scripts/verify-audit-chain.mjs --strict', bodyKind: 'terminal',
+              command: 'node server/scripts/verify-audit-chain.mjs --strict', cwd: '~/wexora', mutating: true,
+              reason: '工具 run_command 请求执行本地审计 HMAC 链校验脚本',
+              exitCode: 0, ms: 840,
+              output: 'scanning audit segments: 12 files (8 MB rotation anchors OK)\nrecords verified: 1,482\nHMAC-SHA256 chain linkage: OK (seq + prev + hash, MAC key DPAPI-protected)\nsecret redaction: verified (salted hashes only)\nlistener check: 127.0.0.1 only — OK'
+            }
+          },
+          {
+            kind: 'tool', tool: {
+              name: 'write_file', summary: 'security/inspection-report.md', bodyKind: 'diff', filePath: 'security/inspection-report.md',
+              mutating: true, ms: 540, input: '{"path":"security/inspection-report.md"}',
+              reason: '工具 write_file 请求写入巡检报告 security/inspection-report.md',
               diff: [
                 { kind: 'path', text: 'security/inspection-report.md' },
                 { kind: 'add', text: '+# Wexora 本地安全巡检报告' },
                 { kind: 'add', text: '+状态：PASS（全部检查项通过）' },
-                { kind: 'add', text: '+- 监听地址 127.0.0.1（仅回环）' },
-                { kind: 'add', text: '+- 凭据 AES-256-GCM + DPAPI 本机绑定' },
-                { kind: 'add', text: '+- 审计链 1,482 条记录哈希连续' }
+                { kind: 'add', text: '+- 监听 127.0.0.1 + RPC Token 鉴权 + urlGuard SSRF 拦截' },
+                { kind: 'add', text: '+- 凭据 AES-256-GCM + DPAPI 主密钥保护' },
+                { kind: 'add', text: '+- 审计 HMAC-SHA256 链 1,482 条记录连续' }
               ],
               produces: {
                 path: 'security/inspection-report.md', size: 3620, previewType: 'markdown', desc: '安全巡检报告 · PASS',
-                text: '# Wexora 本地安全巡检报告\n\n**总体结论：PASS**（所有检查项通过）\n\n## 检查明细\n\n| 检查项 | 结果 | 说明 |\n| --- | --- | --- |\n| 后端监听地址 | PASS | 仅绑定 `127.0.0.1`，外部网络不可达 |\n| 凭据静态加密 | PASS | AES-256-GCM 加密 + Windows DPAPI 用户绑定 |\n| 审计日志哈希链 | PASS | 1,482 条记录链式哈希连续，无篡改痕迹 |\n| 沙箱隔离策略 | PASS | Windows Job Object 启用，禁止越出工作区 |\n| 权限模式 | PASS | 默认 `workspace-write`，高危命令走单次授权 |\n\n## 建议\n\n- 保持默认「工作区内修改」，仅在可信仓库临时切换「完全权限」。\n- 定期导出审计报告离线归档。'
+                text: '# Wexora 本地安全巡检报告\n\n**总体结论：PASS**（所有检查项通过）\n\n## 检查明细\n\n| 检查项 | 结果 | 说明 |\n| --- | --- | --- |\n| 后端监听地址 | PASS | 仅绑定 127.0.0.1 + RPC 令牌鉴权 |\n| SSRF 防护 | PASS | urlGuard 拦截私网 / 元数据 IP，出站域名白名单双层交集 |\n| 凭据静态加密 | PASS | AES-256-GCM 信封加密 + DPAPI 保护主密钥 |\n| 审计防篡改 | PASS | 1,482 条记录 HMAC-SHA256 链连续，含 8MB 轮转锚点 |\n| 写沙箱与权限 | PASS | CreateRestrictedToken 受限写 + 三档访问模式 + 参数级规则 |'
               }
             }
           }
         ],
-        answer: '## 安全巡检结论：全部通过（PASS）\n\n- **网络边界**：后端仅监听 `127.0.0.1`，会话与工具执行均在本地完成。\n- **凭据保护**：API Key 使用 **AES-256-GCM** 加密存储，并由 **Windows DPAPI** 绑定当前用户，拷贝到其他机器无法解密。\n- **审计不可篡改**：校验了 **1,482 条** 审计记录的哈希链（`prev_hash → hash`），全部连续无断点。\n- **沙箱与审批**：Job Object 限制子进程越界访问；默认「工作区内修改」下写入与执行均需单次授权。\n\n详细报告已生成为 `security/inspection-report.md`，点击卡片即可在右侧预览。',
-        partialAnswer: '只读配置检查已完成（`127.0.0.1` 回环监听、AES-256-GCM + DPAPI 凭据保护均已确认），但本地校验脚本或报告导出被权限模式 / 审批拒绝拦截。\n\n切回 **工作区内修改** 并批准脚本执行后，可补齐 1,482 条哈希链校验结果与报告文件。'
+        answer: '## 安全巡检结论：全部通过（PASS）\n\n- **网络边界**：后端仅监听 `127.0.0.1` + RPC 令牌鉴权；`urlGuard` 拦截回环 / 私网 / 云元数据地址。\n- **凭据保护**：API Key 使用 **AES-256-GCM** 信封加密，主密钥由 **Windows DPAPI**（CurrentUser）保护并支持轮换。\n- **审计不可篡改**：**1,482 条** 审计记录的 **HMAC-SHA256 链**（`seq / prev / hash`）全部连续，敏感字段脱敏存储。\n- **沙箱与权限**：Job Object + `CreateRestrictedToken` 限制写范围；PowerShell `-EncodedCommand` 也会先 UTF-16LE 解码再扫描危险度。\n\n详细报告已生成为 `security/inspection-report.md`，点击卡片即可在右侧预览。',
+        partialAnswer: '只读检查（`read_file` + `search_text`）已完成（回环监听、AES-256-GCM + DPAPI 凭据保护均确认），但本地校验脚本或报告导出被权限模式 / 审批拒绝拦截。\n\n切回 **工作区内修改** 并批准脚本执行后，可补齐 1,482 条 HMAC 链校验结果与报告文件。'
       }
     }
   }
   var FLOWS = makeFlows()
 
   var SCENE_CAPTIONS = {
-    orchestrate: '多智能体编排：并行子智能体卡片（可展开 / 打开子会话）与自动折叠的过程组。',
-    bots: 'Bots 协作：Connector 工具、权限审批与拒绝后的降级路径，试试在审批时点「拒绝」。',
-    tools: '工具与审批：Bash 终端块、沙箱拦截与非零退出码，审批接管输入框上方。',
-    office: '办公交付物：真实 FileCard 卡片，点击主体在右侧预览幻灯片 / 文档，支持多标签。',
-    security: '权限与审计：访问模式切换、单次授权与本地哈希链巡检。',
+    orchestrate: '多智能体编排：task_parallel 子智能体钻取子会话、semantic_search 语义检索、write_file 与 office_write 交付，过程组右上角可切三档视图。',
+    plan: '计划与目标：非阻塞提问（后台作答/跳过全部）→ 计划预览/编辑/逐行批注 + 逐步/自动/Goal 三模式审批 → 授权范围内落地执行。',
+    bots: 'Bots 协作：bot_items 工作项看板、Bot home 制度核对、审批拦截与拒绝降级、im_send 飞书 Webhook 通知。',
+    tools: '工具与审批：write_file / apply_patch 原子补丁、run_command 终端流、受限令牌写沙箱拦截与三档访问模式。',
+    office: '办公交付物：document_ingest 解析入库、sheet_calc 公式、office_write 生成 PPTX / DOCX 并在右侧预览。',
+    security: '权限与审计：search_text 风险排查、HMAC-SHA256 审计链校验与受限令牌沙箱边界。',
     new: '新会话：真实 hero / blank 头行与输入提示，输入任意问题或点下方提示开始。'
   }
 
   var state = {
     scene: 'orchestrate',
     preset: '默认助手',
-    model: storageGet('wexora-site-model', 'DeepSeek V3.2'),
+    model: storageGet('wexora-site-model', 'DeepSeek V3'),
     access: 'workspace-write',
     stickBottom: true,
     running: false,
@@ -977,7 +1069,13 @@
     hoverDemo: false,
     autoPlayed: false,
     userTouched: false,
-    lastRun: null
+    lastRun: null,
+    viewMode: (function () { var m = storageGet('wexora-site-view-mode', 'concise'); return m === 'thinking' || m === 'verbose' ? m : 'concise' })(),
+    promptQueue: [],
+    steerQueue: [],
+    deferredCards: [],
+    compactNotice: '',
+    compacting: false
   }
 
   function setStatus(text, active) {
@@ -1110,7 +1208,7 @@
         row.addEventListener('click', function () {
           setMainTab('chat')
           if (rec.item && rec.item.turn) {
-            rec.item.turn.explicitOpen = true
+            rec.item.turn.openByMode[state.viewMode] = true
             rec.item.open = true
             rec.item.turn.refreshGroup()
             rec.item.turn.refreshTool(rec.item)
@@ -1248,14 +1346,15 @@
   }
 
   /* ---------------- 回合（AssistantGroupView 原样 DOM 与自动折叠语义） ---------------- */
-  var SUBAGENT_TITLES = { task: '子智能体', task_parallel: '并行子智能体', orchestrate: '多智能体编排' }
+  var SUBAGENT_TITLES = { task: '子智能体', task_parallel: '并行子智能体', orchestrate: '多智能体编排', subagent: '子智能体' }
+  /* 与 server/src/tools/registry.ts 真实 wire name 对齐的 ToolRow 变体归类 */
   function classifyTool(name) {
-    if (name === 'bash' || name === 'pwsh') return 'bash'
-    if (name === 'read' || name === 'web_fetch') return 'read'
-    if (name === 'web_search' || name === 'grep' || name === 'glob' || name === 'search') return 'search'
-    if (name === 'write') return 'write'
-    if (name === 'edit') return 'edit'
-    if (name === 'run_code') return 'code'
+    if (name === 'run_command' || name === 'run_interactive' || name === 'job_start') return 'bash'
+    if (name === 'read_file' || name === 'stat' || name === 'list_dir' || name === 'view_image' || name === 'web_fetch') return 'read'
+    if (name === 'web_search' || name === 'search_text' || name === 'glob' || name === 'semantic_search' || name === 'memory_search') return 'search'
+    if (name === 'write_file' || name === 'office_write') return 'write'
+    if (name === 'edit_file' || name === 'apply_patch' || name === 'notebook_edit') return 'edit'
+    if (name === 'notebook_exec' || name === 'notebook_run' || name === 'notebook_open') return 'code'
     return 'others'
   }
   var VARIANT_TITLES = { search: 'Search', read: 'Read', bash: 'Bash', write: 'Write', edit: 'Edit', code: 'Code', others: 'Tool call' }
@@ -1276,6 +1375,24 @@
     return oi('ThinkOutline14', 14)
   }
 
+  /* 过程组三档视图（process-view-utils.ts 原样默认展开规则） */
+  var PROCESS_VIEW_OPTIONS = [
+    { value: 'concise', label: '简洁', hint: '默认收起过程组，只展示结论与摘要' },
+    { value: 'thinking', label: '含思考', hint: '展开思考链与工具轨迹，收起进度说明' },
+    { value: 'verbose', label: '完整过程', hint: '展开思考全文、全部进度正文与工具行' }
+  ]
+  function groupDefaultOpen(mode, running, interrupted) {
+    if (mode !== 'concise') return true
+    return !!(running || interrupted)
+  }
+  function setProcessViewMode(mode) {
+    if (mode !== 'concise' && mode !== 'thinking' && mode !== 'verbose') return
+    state.viewMode = mode
+    storageSet('wexora-site-view-mode', mode)
+    for (var i = 0; i < state.turns.length; i++) state.turns[i].applyViewMode()
+    setStatus('过程显示档位已切换为「' + (mode === 'concise' ? '简洁' : mode === 'thinking' ? '含思考' : '完整过程') + '」', false)
+  }
+
   function createTurn(flowKey, durationHint) {
     var turn = {
       flowKey: flowKey,
@@ -1285,35 +1402,78 @@
       durationMs: 0,
       startMs: Date.now(),
       explicitOpen: undefined,
+      openByMode: {},
       rejectedCount: 0,
       produced: [],
+      changes: [],
+      changeOpen: false,
+      expandedPaths: {},
+      extraSteers: [],
       answerText: ''
     }
     turn.wrapper = el('div', 'Md3f7G_flowItem')
     turn.wrapper.setAttribute('data-chat-flow-kind', 'assistant-step')
-    turn.wrapper.setAttribute('data-chat-anchor-key', 'turn-' + String(Date.now()))
+    turn.wrapper.setAttribute('data-chat-anchor-key', 'turn-' + String(Date.now()) + '-' + Math.random().toString(16).slice(2, 5))
 
     turn.groupRoot = el('div', 'wx-process-group')
+    turn.headerBar = el('div', 'wx-pgroup-headerbar')
+    turn.headerMain = el('div', 'wx-pgroup-headerbar__main')
+    turn.viewSwitch = el('div', 'wx-view-mode-switch')
+    turn.viewSwitch.setAttribute('role', 'group')
+    turn.viewSwitch.setAttribute('aria-label', '过程显示档位')
+    turn.viewSwitch.addEventListener('click', function (e) { e.stopPropagation() })
+    turn.vmBtns = []
+    for (var vi = 0; vi < PROCESS_VIEW_OPTIONS.length; vi++) {
+      (function (opt) {
+        var b = el('button', 'wx-view-mode-switch__btn', opt.label)
+        b.setAttribute('type', 'button')
+        b.setAttribute('title', opt.hint)
+        b.setAttribute('aria-label', opt.label + '：' + opt.hint)
+        b.setAttribute('data-vm', opt.value)
+        b.addEventListener('click', function (e) {
+          e.stopPropagation()
+          setProcessViewMode(opt.value)
+        })
+        turn.vmBtns.push(b)
+        turn.viewSwitch.appendChild(b)
+      })(PROCESS_VIEW_OPTIONS[vi])
+    }
     turn.bodyEl = el('div', 'wx-process-group__body')
     turn.groupDr = createDisclosure({
       expandable: true,
       expandOnRowClick: true,
       keepContentWhenOpen: true,
       onToggle: function () {
-        var curOpen = turn.explicitOpen !== undefined ? turn.explicitOpen : (turn.running || turn.interrupted)
-        turn.explicitOpen = !curOpen
+        turn.openByMode[state.viewMode] = !turn.currentOpen()
         turn.refreshGroup()
       }
     })
-    turn.groupRoot.appendChild(turn.groupDr.root)
+    turn.headerMain.appendChild(turn.groupDr.root)
+    turn.headerBar.appendChild(turn.headerMain)
+    turn.headerBar.appendChild(turn.viewSwitch)
+    turn.groupRoot.appendChild(turn.headerBar)
     turn.wrapper.appendChild(turn.groupRoot)
+
+    turn.currentOpen = function () {
+      if (turn.openByMode[state.viewMode] !== undefined) return turn.openByMode[state.viewMode]
+      if (turn.explicitOpen !== undefined) return turn.explicitOpen
+      return groupDefaultOpen(state.viewMode, turn.running, turn.interrupted)
+    }
+
+    turn.applyViewMode = function () {
+      turn.refreshGroup()
+      for (var i = 0; i < turn.items.length; i++) {
+        var it = turn.items[i]
+        if (it.type === 'reason') turn.refreshReason(it)
+      }
+    }
 
     turn.refreshGroup = function () {
       var tools = []
       for (var i = 0; i < turn.items.length; i++) if (turn.items[i].type === 'tool') tools.push(turn.items[i])
       var running = turn.running
       var title = turn.interrupted ? '已中断' : running ? (tools.length > 0 ? '正在处理' : '思考中') : '已完成'
-      var open = turn.explicitOpen !== undefined ? turn.explicitOpen : (running || turn.interrupted)
+      var open = turn.currentOpen()
       var dur = turn.durationMs
       if (running) dur = Date.now() - turn.startMs
       var metaParts = []
@@ -1322,6 +1482,16 @@
       var metaText = metaParts.join(' · ')
       attr(turn.groupRoot, 'data-open', open || undefined)
       attr(turn.groupRoot, 'data-running', running || undefined)
+      attr(turn.groupRoot, 'data-view-mode', state.viewMode)
+      attr(turn.viewSwitch, 'data-view-mode', state.viewMode)
+      for (var vb = 0; vb < turn.vmBtns.length; vb++) {
+        var active = turn.vmBtns[vb].getAttribute('data-vm') === state.viewMode
+        attr(turn.vmBtns[vb], 'data-active', active || undefined)
+        attr(turn.vmBtns[vb], 'aria-pressed', active ? 'true' : 'false')
+      }
+      for (var ni = 0; ni < turn.items.length; ni++) {
+        if (turn.items[ni].type === 'note') turn.items[ni].el.hidden = !running && state.viewMode !== 'verbose'
+      }
       turn.groupDr.opts.icon = groupIconFor(turn)
       turn.groupDr.opts.title = title
       turn.groupDr.opts.open = open
@@ -1341,12 +1511,14 @@
     turn.refreshReason = function (item) {
       var idx = turn.items.indexOf(item)
       var isRunning = turn.running && idx === turn.items.length - 1
+      var isOpen = item.openByMode && item.openByMode[state.viewMode] !== undefined ? item.openByMode[state.viewMode] : state.viewMode === 'verbose'
+      item.open = isOpen
       item.root.className = 'wx-group-reasoning'
       item.root.setAttribute('data-state', isRunning ? 'running' : 'ok')
       item.bodyEl.textContent = item.text.trim()
       item.dr.opts.icon = oi('ThinkOutline14', 14)
       item.dr.opts.title = '思考'
-      item.dr.opts.open = item.open
+      item.dr.opts.open = isOpen
       item.dr.opts.expandable = true
       item.dr.opts.keepContentWhenOpen = false
       item.dr.opts.bodyNode = item.bodyEl
@@ -1361,11 +1533,14 @@
     }
 
     turn.addReason = function (text) {
-      var item = { type: 'reason', text: text, open: false, root: null, bodyEl: el('div', 'wx-group-reasoning__body') }
+      var item = { type: 'reason', text: text, open: state.viewMode === 'verbose', openByMode: {}, root: null, bodyEl: el('div', 'wx-group-reasoning__body') }
       item.root = el('div', 'wx-group-reasoning')
       item.dr = createDisclosure({
         expandable: true, expandOnRowClick: true,
-        onToggle: function () { item.open = !item.open; turn.refreshReason(item) }
+        onToggle: function () {
+          item.openByMode[state.viewMode] = !item.open
+          turn.refreshReason(item)
+        }
       })
       item.root.appendChild(item.dr.root)
       turn.items.push(item)
@@ -1376,11 +1551,166 @@
     }
 
     turn.addNote = function (text) {
-      var item = { type: 'note', text: text, el: el('div', 'wx-process-group__text', text) }
+      var item = { type: 'note', text: text, el: el('div', 'wx-process-group__progress-text', text) }
+      item.el.hidden = !turn.running && state.viewMode !== 'verbose'
       turn.items.push(item)
       turn.bodyEl.appendChild(item.el)
       turn.refreshGroup()
       return item
+    }
+
+    /* 本轮变更数据记录（供 wx-turnchanges 与右侧「变更审阅」共用） */
+    turn.recordChange = function (spec) {
+      var p = spec.filePath
+      if (!p) return
+      var isNew = state.workspaceFiles.indexOf(p) < 0
+      var diff = spec.diff && spec.diff.length ? spec.diff.slice() : [{ kind: 'path', text: p }]
+      if (!spec.diff) {
+        var sample = (spec.produces && spec.produces.text) ? String(spec.produces.text).split('\n').slice(0, 5) : String(spec.output || '更新文件内容').split('\n').slice(0, 4)
+        for (var di = 0; di < sample.length; di++) diff.push({ kind: 'add', text: '+' + sample[di] })
+        diff.push({ kind: 'del', text: '-（旧内容已在回合快照中备份）' })
+      }
+      var added = 0, removed = 0
+      for (var k = 0; k < diff.length; k++) {
+        if (diff[k].kind === 'add') added++
+        if (diff[k].kind === 'del') removed++
+      }
+      var existing = null
+      for (var c = 0; c < turn.changes.length; c++) if (turn.changes[c].path === p) existing = turn.changes[c]
+      if (existing) {
+        existing.diff = diff
+        existing.added = added
+        existing.removed = removed
+        existing.mark = null
+      } else {
+        turn.changes.push({ path: p, status: isNew ? 'added' : 'modified', added: added, removed: removed, diff: diff, mark: null })
+      }
+      turn.changeOpen = turn.changes.length > 0 ? turn.changeOpen : false
+    }
+
+    function changeTotals(list) {
+      var a = 0, r = 0, done = 0
+      for (var i = 0; i < list.length; i++) { a += list[i].added; r += list[i].removed; if (list[i].mark === 'accepted') done++ }
+      return { a: a, r: r, done: done }
+    }
+
+    turn.renderChangesCard = function () {
+      if (!turn.changes.length) return
+      if (!turn.tailRoot) return
+      if (!turn.changesHost) {
+        turn.changesHost = el('div', 'demo-turn-changes-host')
+        turn.tailRoot.insertBefore(turn.changesHost, turn.tailRoot.firstChild)
+      }
+      clearEl(turn.changesHost)
+      var root = el('div', 'wx-turnchanges')
+      root.setAttribute('data-source', 'events')
+      var bar = el('div', 'wx-turnchanges__bar')
+      var toggle = el('button', 'wx-turnchanges__toggle')
+      toggle.setAttribute('type', 'button')
+      toggle.setAttribute('aria-expanded', turn.changeOpen ? 'true' : 'false')
+      toggle.appendChild(oi(turn.changeOpen ? 'ChevronDownOutline14' : 'ChevronRightOutline14', 14))
+      toggle.appendChild(el('span', 'wx-turnchanges__title', '本轮变更'))
+      toggle.appendChild(el('span', 'wx-turnchanges__count', turn.changes.length + ' 个文件'))
+      var t = changeTotals(turn.changes)
+      toggle.appendChild(el('span', 'wx-diff-badge-add', '+' + t.a))
+      toggle.appendChild(el('span', 'wx-diff-badge-del', '-' + t.r))
+      toggle.appendChild(el('span', 'wx-turnchanges__reviewed', '已审阅 ' + t.done + '/' + turn.changes.length))
+      toggle.addEventListener('click', function () { turn.changeOpen = !turn.changeOpen; turn.renderChangesCard() })
+      bar.appendChild(toggle)
+      bar.appendChild(el('span', 'wx-codecard-spacer'))
+      bar.appendChild(el('span', 'wx-turnchanges__hint', '按工具记录'))
+      function barBtn(label, fn, cls) {
+        var b = el('button', 'wx-codecard-btn' + (cls ? ' ' + cls : ''), label)
+        b.setAttribute('type', 'button')
+        b.addEventListener('click', fn)
+        bar.appendChild(b)
+        return b
+      }
+      if (turn.changeOpen) {
+        barBtn(t.done === turn.changes.length ? '重置审阅' : '全部标为已审', function () {
+          var nextMark = t.done === turn.changes.length ? null : 'accepted'
+          for (var m = 0; m < turn.changes.length; m++) turn.changes[m].mark = nextMark
+          turn.renderChangesCard()
+          renderRightPanelIfActive(['changes'])
+        })
+        var allExp = turn.changes.every(function (c) { return turn.expandedPaths[c.path] })
+        barBtn(allExp ? '收起全部' : '展开全部', function () {
+          for (var e = 0; e < turn.changes.length; e++) turn.expandedPaths[turn.changes[e].path] = !allExp
+          turn.renderChangesCard()
+        })
+      }
+      var refreshB = barBtn('', function () {
+        turn.renderChangesCard()
+        setStatus('已重新扫描本轮文件差异（按工具调用记录聚合）', false)
+      })
+      refreshB.setAttribute('title', '重新扫描本轮文件差异')
+      refreshB.appendChild(oi('RefreshOutline14', 14))
+      barBtn('查看全部', function () { openRpTab({ id: 'changes', kind: 'changes', title: '变更审阅' }) }, 'wx-turnchanges__viewall')
+      root.appendChild(bar)
+
+      if (turn.changeOpen) {
+        var list = el('div', 'wx-turnchanges__list')
+        for (var i = 0; i < turn.changes.length; i++) {
+          (function (c) {
+            var expanded = !!turn.expandedPaths[c.path]
+            var fbox = el('div', 'wx-turnchanges__file')
+            attr(fbox, 'data-open', expanded || undefined)
+            var frow = el('div', 'wx-turnchanges__filerow')
+            var ftog = el('button', 'wx-turnchanges__filetoggle')
+            ftog.setAttribute('type', 'button')
+            ftog.setAttribute('aria-expanded', expanded ? 'true' : 'false')
+            ftog.appendChild(oi(expanded ? 'ChevronDownOutline14' : 'ChevronRightOutline14', 14))
+            var st = el('span', 'wx-turnchanges__status', c.status === 'added' ? '新增' : c.status === 'deleted' ? '删除' : '修改')
+            st.setAttribute('data-status', c.status)
+            ftog.appendChild(st)
+            ftog.appendChild(el('span', 'wx-turnchanges__path', c.path))
+            ftog.lastChild.setAttribute('title', c.path)
+            ftog.appendChild(el('span', 'wx-diff-badge-add', '+' + c.added))
+            ftog.appendChild(el('span', 'wx-diff-badge-del', '-' + c.removed))
+            ftog.addEventListener('click', function () { turn.expandedPaths[c.path] = !expanded; turn.renderChangesCard() })
+            frow.appendChild(ftog)
+            if (c.mark) {
+              var pill = el('span', 'wx-review-pill', c.mark === 'accepted' ? '已审' : '已撤')
+              pill.setAttribute('data-mark', c.mark)
+              frow.appendChild(pill)
+            }
+            var openBtn = el('button', 'wx-codecard-btn', '打开文件')
+            openBtn.setAttribute('type', 'button')
+            openBtn.addEventListener('click', function () { openFilePathInPanel(c.path) })
+            frow.appendChild(openBtn)
+            fbox.appendChild(frow)
+            if (expanded) {
+              var dwrap = el('div', 'wx-turnchanges__diff')
+              var dblock = el('div', 'ddiff_block o3BgMG_diffBody')
+              var dbody = el('div', 'ddiff_body')
+              for (var l = 0; l < c.diff.length; l++) dbody.appendChild(el('div', 'ddiff_line ddiff_' + c.diff[l].kind, c.diff[l].text))
+              dblock.appendChild(dbody)
+              dwrap.appendChild(dblock)
+              var actRow = el('div')
+              actRow.setAttribute('style', 'display:flex;gap:6px;padding:6px 10px;border-top:1px solid var(--dsw-alias-border-l1)')
+              var reviewB = el('button', 'wx-codecard-btn', c.mark === 'accepted' ? '取消已审标记' : '标为已审')
+              reviewB.setAttribute('type', 'button')
+              reviewB.addEventListener('click', function () { c.mark = c.mark === 'accepted' ? null : 'accepted'; turn.renderChangesCard(); renderRightPanelIfActive(['changes']) })
+              var revertB = el('button', 'wx-codecard-btn', '撤回此文件修改')
+              revertB.setAttribute('type', 'button')
+              revertB.title = '调用 diff.revertEdit 撤回单次编辑（其余改动保留）'
+              revertB.addEventListener('click', function () {
+                c.mark = 'reverted'
+                turn.renderChangesCard()
+                renderRightPanelIfActive(['changes'])
+                setStatus('已通过 diff.revertEdit 撤回 ' + c.path + ' 的本轮修改', false)
+              })
+              actRow.appendChild(reviewB)
+              actRow.appendChild(revertB)
+              dwrap.appendChild(actRow)
+              fbox.appendChild(dwrap)
+            }
+            list.appendChild(fbox)
+          })(turn.changes[i])
+        }
+        root.appendChild(list)
+      }
+      turn.changesHost.appendChild(root)
     }
 
     turn.refreshTool = function (item) {
@@ -1460,7 +1790,7 @@
       var isSub = spec.bodyKind === 'subagent' || SUBAGENT_TITLES[spec.name]
       if (isSub && spec.bodyKind !== 'subagent') spec.bodyKind = 'subagent'
       var variant = isSub ? 'others' : classifyTool(spec.name)
-      if (!spec.title) spec.title = variant === 'bash' && spec.name === 'pwsh' ? 'Pwsh' : (spec.titleOverride || VARIANT_TITLES[variant])
+      if (!spec.title) spec.title = spec.titleOverride || VARIANT_TITLES[variant]
       spec.variant = variant
       spec.variantIcon = VARIANT_ICONS[variant]
       var item = {
@@ -1511,7 +1841,6 @@
         turn.answerWrap = el('div', 'wx-answer')
         turn.assistantBody = el('div', 'wx-assistant-body')
         turn.answerWrap.appendChild(turn.assistantBody)
-        // 结论插入在过程组之后（与过程组同级）
         if (turn.groupRoot.nextSibling) turn.wrapper.insertBefore(turn.answerWrap, turn.groupRoot.nextSibling)
         else turn.wrapper.appendChild(turn.answerWrap)
       }
@@ -1533,8 +1862,8 @@
       turn.running = false
       turn.interrupted = !!interrupted
       turn.durationMs = durationMs !== undefined ? durationMs : Math.max(500, Date.now() - turn.startMs)
-      if (!turn.interrupted) turn.explicitOpen = false
-      // 所有仍 running 的工具与推理收尾
+      // 与 process-group.tsx 一致：结束瞬间按当前档位重置为 groupDefaultOpen
+      turn.openByMode[state.viewMode] = groupDefaultOpen(state.viewMode, false, turn.interrupted)
       for (var i = 0; i < turn.items.length; i++) {
         var it = turn.items[i]
         if (it.type === 'reason') turn.refreshReason(it)
@@ -1555,12 +1884,13 @@
     }
 
     turn.appendTailAndDeliverables = function (files, metrics) {
-      // TurnTailNodeView 原样结构：osXY9a_root[data-turn-tail][data-time-hover-root]
       if (turn.tailRoot) return
       var tailRoot = el('div', 'osXY9a_root')
       tailRoot.setAttribute('data-turn-tail', String(state.turns.indexOf(turn) + 1))
       tailRoot.setAttribute('data-time-hover-root', 'true')
       turn.tailRoot = tailRoot
+
+      if (turn.changes.length) turn.renderChangesCard()
 
       if (files && files.length) {
         var del = el('div', 'wx-deliverables')
@@ -1847,7 +2177,7 @@
     var t1 = turn.addTool({ name: 'web_search', summary: info.title + ' · 公开资料检索', bodyKind: 'io', input: JSON.stringify({ topic: info.title }), ms: 100 }, 'ok')
     t1.outputText = '检索命中 12 篇公开资料，筛选 4 篇高可信来源用于交叉验证。'
     turn.refreshTool(t1)
-    var t2 = turn.addTool({ name: 'bash', summary: 'python scripts/summarize_notes.py --json', bodyKind: 'terminal', command: 'python scripts/summarize_notes.py --json', cwd: '~/wexora/research', ms: 100 }, 'ok')
+    var t2 = turn.addTool({ name: 'run_command', summary: 'python scripts/summarize_notes.py --json', bodyKind: 'terminal', command: 'python scripts/summarize_notes.py --json', cwd: '~/wexora/research', ms: 100 }, 'ok')
     t2.exitCode = 0
     t2.outputText = 'notes normalized: 14 facts, 3 constraints, 2 open questions\nsummary json validated'
     turn.refreshTool(t2)
@@ -1907,9 +2237,23 @@
   }
 
   /* ---------------- 审批接管（ApprovalPanel composer takeover） ---------------- */
+  /* ---------------- 输入框上方覆盖层（审批 / 非阻塞提问 / 计划审批 / 逐步确认） ---------------- */
   function clearApprovalPanel() {
     if (approvalMount) clearEl(approvalMount)
     state.pendingApproval = null
+  }
+
+  function attachComposerCard(run, root, onCancel) {
+    clearApprovalPanel()
+    run.activeCard = {
+      close: function () {
+        if (run.activeCard) run.activeCard = null
+        clearApprovalPanel()
+      },
+      cancel: function () { onCancel() }
+    }
+    approvalMount.appendChild(root)
+    scrollChat(true)
   }
 
   function askApproval(run, spec) {
@@ -1936,9 +2280,11 @@
       body.setAttribute('tabindex', '0')
       body.setAttribute('role', 'group')
       body.setAttribute('aria-label', '审批详情')
-      body.appendChild(el('div', 'bqrRRG_headline', spec.reason || ('工具 ' + spec.name + ' 请求越权执行')))
-      var cmd = spec.name === 'bash' ? (spec.command || spec.summary) : (spec.filePath || (spec.name.indexOf('.') > 0 ? spec.summary : undefined))
-      if (spec.name === 'connector.refund_submit') cmd = spec.input
+      body.appendChild(el('div', 'bqrRRG_headline', spec.reason || ('工具 ' + spec.name + ' 请求执行变更')))
+      var cmd
+      if (spec.name === 'run_command' || spec.name === 'run_interactive') cmd = spec.command || spec.summary
+      else if (spec.filePath) cmd = spec.filePath
+      else if (spec.name === 'im_send' || spec.name === 'bot_items') cmd = spec.input
       if (cmd !== undefined) body.appendChild(el('div', 'bqrRRG_command', cmd))
       card.appendChild(body)
 
@@ -1968,6 +2314,475 @@
     fn(outcome)
   }
 
+  function askStepConfirm(run, title, detail, confirmLabel, cancelLabel) {
+    return new Promise(function (resolve) {
+      var settled = false
+      function done(v) {
+        if (settled) return
+        settled = true
+        if (run.activeCard) run.activeCard.close(); else clearApprovalPanel()
+        resolve(v)
+      }
+      var root = el('div', 'bqrRRG_root')
+      root.setAttribute('data-conversation-composer-overlay', '')
+      root.setAttribute('data-step-confirm', '')
+      var card = el('div', 'bqrRRG_card')
+      var strip = el('div', 'bqrRRG_strip')
+      strip.appendChild(el('span', 'bqrRRG_dot'))
+      strip.appendChild(document.createTextNode('逐步审阅'))
+      card.appendChild(strip)
+      var body = el('div', 'bqrRRG_body')
+      body.appendChild(el('div', 'bqrRRG_headline', title))
+      body.appendChild(el('div', 'bqrRRG_command', detail))
+      card.appendChild(body)
+      var row = el('div', 'bqrRRG_actionRow')
+      var cBtn = el('button', 'dbtn_button dbtn_md dbtn_outline bqrRRG_reject', cancelLabel || '结束本轮')
+      cBtn.setAttribute('type', 'button')
+      cBtn.addEventListener('click', function () { done(false) })
+      var okBtn = el('button', 'dbtn_button dbtn_md dbtn_primary', confirmLabel || '继续下一步')
+      okBtn.setAttribute('type', 'button')
+      okBtn.addEventListener('click', function () { done(true) })
+      row.appendChild(cBtn)
+      row.appendChild(okBtn)
+      card.appendChild(row)
+      root.appendChild(card)
+      attachComposerCard(run, root, function () { done(false) })
+      setStatus('逐步审阅暂停：确认后继续下一批计划条目', true)
+    })
+  }
+
+  /* ask_user_question（question.defer / question.skip 非阻塞提问卡） */
+  function askQuestionCard(run, questions, opts) {
+    opts = opts || {}
+    var detached = !!opts.detached
+    return new Promise(function (resolve) {
+      var settled = false
+      var selected = questions.map(function (q) { return (opts.initialSelected && opts.initialSelected[q.id] || []).slice() })
+      var drafts = questions.map(function (q) { return (opts.initialDrafts && opts.initialDrafts[q.id]) || '' })
+      function selectedTexts(i) {
+        var vals = selected[i].slice()
+        if (drafts[i].trim()) vals.push(drafts[i].trim())
+        return vals
+      }
+      function summaryText(answersArr) {
+        return answersArr.map(function (v, i) { return 'Q' + (i + 1) + '：' + (v.join('、') || '（默认按推荐方案）') }).join('；')
+      }
+      function done(result) {
+        if (settled) return
+        settled = true
+        result.summary = summaryText(result.answers || selected.map(function (_, i) { return selectedTexts(i) }))
+        if (run.activeCard) run.activeCard.close(); else clearApprovalPanel()
+        resolve(result)
+      }
+
+      var root = el('div', 'wx-qcard')
+      root.setAttribute('data-wx-question-card', '')
+      attr(root, 'data-detached', detached || undefined)
+      root.setAttribute('data-q-rpc-id', 'q-' + Date.now())
+      var card = el('div', 'wx-qcard__card')
+      var strip = el('div', 'wx-qcard__strip')
+      strip.appendChild(el('span', 'wx-qcard__dot'))
+      strip.appendChild(el('span', 'wx-qcard__title', detached ? '后台提问 · 待你作答' : '补充信息确认'))
+      strip.appendChild(el('span', 'wx-qcard__badge', '非阻塞'))
+      strip.appendChild(el('span', 'wx-qcard__spacer'))
+      strip.appendChild(el('span', 'wx-qcard__draftnote', '草稿已自动保留'))
+      card.appendChild(strip)
+
+      var body = el('div', 'wx-qcard__body')
+      if (detached) body.appendChild(el('div', 'wx-qcard__banner', 'Agent 已继续推进任务，没有停在原地等你。现在作答会自动作为补充消息发给它。'))
+      var qNodes = []
+      var allOptBtns = []
+      for (var qi = 0; qi < questions.length; qi++) {
+        (function (q, i) {
+          var qBox = el('div', 'wx-qcard__q')
+          qBox.setAttribute('data-qid', q.id)
+          var qh = el('div', 'wx-qcard__qhead')
+          qh.appendChild(el('span', 'wx-qcard__qindex', String(i + 1)))
+          qh.appendChild(el('span', 'wx-qcard__qtitle', q.title))
+          if (q.multi) qh.appendChild(el('span', 'wx-qcard__multi', '可多选'))
+          qBox.appendChild(qh)
+          if (q.header) qBox.appendChild(el('div', 'wx-qcard__qheader', q.header))
+          if (q.detail) qBox.appendChild(el('div', 'wx-qcard__qdetail', q.detail))
+          var optsBox = el('div', 'wx-qcard__options')
+          var myBtns = []
+          for (var oiIdx = 0; oiIdx < q.options.length; oiIdx++) {
+            (function (opt) {
+              var b = el('button', 'wx-qcard__opt')
+              b.setAttribute('type', 'button')
+              b.setAttribute('data-multi', q.multi ? 'true' : 'false')
+              var mark = el('span', 'wx-qcard__optmark')
+              var ob = el('span', 'wx-qcard__optbody')
+              var ol = el('span', 'wx-qcard__optlabel', opt.label)
+              if (opt.recommended) ol.appendChild(el('span', 'wx-qcard__rec', '推荐'))
+              ob.appendChild(ol)
+              if (opt.desc) ob.appendChild(el('span', 'wx-qcard__optdesc', opt.desc))
+              b.appendChild(mark)
+              b.appendChild(ob)
+              function syncOpt() {
+                var on = selected[i].indexOf(opt.value) >= 0
+                attr(b, 'data-selected', on || undefined)
+                b.setAttribute('aria-pressed', on ? 'true' : 'false')
+                mark.textContent = on ? '✓' : ''
+              }
+              b.addEventListener('click', function () {
+                if (q.multi) {
+                  var pos = selected[i].indexOf(opt.value)
+                  if (pos >= 0) selected[i].splice(pos, 1)
+                  else selected[i].push(opt.value)
+                } else {
+                  selected[i] = selected[i].indexOf(opt.value) >= 0 ? [] : [opt.value]
+                }
+                for (var bi = 0; bi < myBtns.length; bi++) myBtns[bi]._syncOpt()
+                attr(qBox, 'data-missing', undefined)
+                refreshProgress()
+              })
+              b._syncOpt = syncOpt
+              syncOpt()
+              myBtns.push(b)
+              allOptBtns.push(b)
+              optsBox.appendChild(b)
+            })(q.options[oiIdx])
+          }
+          qBox.appendChild(optsBox)
+          var inp = el('input', 'wx-qcard__input')
+          inp.setAttribute('placeholder', q.multi ? '自定义补充（可与多选一起提交）' : '自定义回答将覆盖已选项')
+          inp.value = drafts[i]
+          inp.addEventListener('input', function () { drafts[i] = inp.value; attr(qBox, 'data-missing', undefined); refreshProgress() })
+          qBox.appendChild(inp)
+          qNodes.push(qBox)
+          body.appendChild(qBox)
+        })(questions[qi], qi)
+      }
+      var errBox = el('div', 'wx-qcard__error')
+      errBox.hidden = true
+      body.appendChild(errBox)
+      card.appendChild(body)
+
+      var foot = el('div', 'wx-qcard__foot')
+      var progress = el('span', 'wx-qcard__progress')
+      foot.appendChild(progress)
+      foot.appendChild(el('span', 'wx-qcard__spacer'))
+      var skipB = el('button', 'dbtn_button dbtn_md dbtn_outline', '跳过全部')
+      skipB.setAttribute('type', 'button')
+      skipB.setAttribute('data-action-q', 'skip')
+      skipB.addEventListener('click', function () { done({ action: 'skip' }) })
+      foot.appendChild(skipB)
+      if (!detached) {
+        var laterB = el('button', 'dbtn_button dbtn_md dbtn_outline', '后台作答')
+        laterB.setAttribute('type', 'button')
+        laterB.setAttribute('title', '先释放 Agent 继续干活；这张卡保留，稍后作答会自动发给它')
+        laterB.setAttribute('data-action-q', 'defer')
+        laterB.addEventListener('click', function () { done({ action: 'defer' }) })
+        foot.appendChild(laterB)
+      }
+      var submitB = el('button', 'dbtn_button dbtn_md dbtn_primary', detached ? '发送答案给 Agent' : '提交回答')
+      submitB.setAttribute('type', 'button')
+      submitB.setAttribute('data-action-q', 'submit')
+      submitB.addEventListener('click', function () {
+        var missing = 0
+        for (var m = 0; m < questions.length; m++) if (!selectedTexts(m).length) missing++
+        if (missing > 0 && !detached) {
+          errBox.textContent = '还有 ' + missing + ' 题未作答。可以补全答案，或点击「跳过全部」让 Agent 先继续。'
+          errBox.hidden = false
+          for (var k = 0; k < qNodes.length; k++) attr(qNodes[k], 'data-missing', !selectedTexts(k).length || undefined)
+          return
+        }
+        done({ action: 'submit', answers: selected.map(function (_, i) { return selectedTexts(i) }) })
+      })
+      foot.appendChild(submitB)
+      card.appendChild(foot)
+      root.appendChild(card)
+
+      function refreshProgress() {
+        var answered = 0
+        for (var i = 0; i < questions.length; i++) if (selectedTexts(i).length) answered++
+        progress.textContent = '已答 ' + answered + '/' + questions.length
+      }
+      refreshProgress()
+      attachComposerCard(run, root, function () { done({ action: 'cancel' }) })
+      setStatus('非阻塞提问：作答后提交，或点「后台作答」让智能体先按推荐值继续干活', true)
+    })
+  }
+
+  /* plan_mode 审批卡（预览 / 编辑 Markdown / 逐行批注 + 三执行模式） */
+  var PLAN_EXECUTION_OPTIONS = [
+    { value: 'stepwise', title: '逐步审阅', shortDesc: '每步完成即暂停汇报，你确认后再走下一步', approveLabel: '批准 · 逐步执行' },
+    { value: 'auto', title: '自动执行', shortDesc: '一次连续跑完所有条目，最后统一汇报', approveLabel: '批准 · 自动执行' },
+    { value: 'goal', title: 'Goal 循环', shortDesc: '建立目标自动多轮推进，直到目标完成', approveLabel: '批准 · Goal 循环' }
+  ]
+  function approveLabelForMode(mode) {
+    for (var i = 0; i < PLAN_EXECUTION_OPTIONS.length; i++) if (PLAN_EXECUTION_OPTIONS[i].value === mode) return PLAN_EXECUTION_OPTIONS[i].approveLabel
+    return '批准并执行'
+  }
+
+  function askPlanReviewCard(run, planState) {
+    return new Promise(function (resolve) {
+      var settled = false
+      var tab = planState.uiTab || 'preview'
+      var editingLine = null
+      var noticeText = ''
+      function finish(result) {
+        if (settled) return
+        settled = true
+        result.markdown = planState.markdown
+        result.mode = planState.mode
+        result.rounds = planState.rounds
+        result.extraNote = planState.extraNote
+        result.annotations = planState.annotations.map(function (a) { return { line: a.line, text: a.text } })
+        if (run.activeCard) run.activeCard.close(); else clearApprovalPanel()
+        resolve(result)
+      }
+
+      var root = el('div', 'wx-planrev')
+      root.setAttribute('data-wx-question-card', '')
+      root.setAttribute('data-plan-review-key', 'plan-' + (planState.id || 'token-rotation'))
+      root.addEventListener('keydown', function (e) {
+        e.stopPropagation()
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault()
+          finish({ action: 'approve' })
+        }
+      })
+
+      var card = el('div', 'wx-planrev__card')
+      var strip = el('div', 'wx-planrev__strip')
+      var tabsHost = el('div', 'wx-planrev__tabs')
+      tabsHost.setAttribute('role', 'tablist')
+      tabsHost.setAttribute('aria-label', '计划视图模式')
+      var laterB = el('button', 'wx-planrev__later', '稍后处理')
+      laterB.setAttribute('type', 'button')
+      laterB.setAttribute('data-plan-action', 'later')
+      laterB.addEventListener('click', function () { finish({ action: 'later' }) })
+
+      var body = el('div', 'wx-planrev__body')
+      var foot = el('div', 'wx-planrev__foot')
+      var rejectB = el('button', 'dbtn_button dbtn_md dbtn_outline', '拒绝计划')
+      rejectB.setAttribute('type', 'button')
+      rejectB.setAttribute('data-plan-action', 'reject')
+      rejectB.addEventListener('click', function () { finish({ action: 'reject' }) })
+      var reviseB = el('button', 'dbtn_button dbtn_md dbtn_outline')
+      reviseB.setAttribute('type', 'button')
+      reviseB.setAttribute('data-plan-action', 'revise')
+      var approveB = el('button', 'dbtn_button dbtn_md dbtn_primary')
+      approveB.setAttribute('type', 'button')
+      approveB.setAttribute('data-plan-action', 'approve')
+      reviseB.addEventListener('click', function () { finish({ action: 'revise' }) })
+      approveB.addEventListener('click', function () { finish({ action: 'approve' }) })
+
+      function isDirty() { return planState.markdown !== planState.originalMarkdown }
+      function canRevise() { return isDirty() || planState.annotations.length > 0 || !!planState.extraNote.trim() }
+
+      function renderStrip() {
+        clearEl(strip)
+        strip.appendChild(el('span', 'wx-planrev__dot'))
+        strip.appendChild(el('span', 'wx-planrev__title', '计划审批'))
+        strip.appendChild(el('span', 'wx-planrev__subtitle', planState.subtitle || ('第 ' + planState.version + ' 版 · 待审批')))
+        if (isDirty()) {
+          var eb = el('span', 'wx-planrev__badge', '已修改')
+          eb.setAttribute('data-tone', 'edit')
+          strip.appendChild(eb)
+        }
+        if (planState.annotations.length) {
+          var cb = el('span', 'wx-planrev__badge', planState.annotations.length + ' 条批注')
+          cb.setAttribute('data-tone', 'comment')
+          strip.appendChild(cb)
+        }
+        strip.appendChild(el('span', 'wx-planrev__spacer'))
+        strip.appendChild(tabsHost)
+        strip.appendChild(laterB)
+      }
+
+      function renderFoot() {
+        reviseB.textContent = '按意见修订' + (planState.annotations.length ? ' (' + planState.annotations.length + ')' : '')
+        reviseB.disabled = !canRevise()
+        reviseB.title = canRevise() ? '把批注与补充意见发回模型修订计划' : '请先编辑 Markdown、添加行批注或填写补充意见'
+        approveB.textContent = approveLabelForMode(planState.mode)
+      }
+
+      function renderTabs() {
+        clearEl(tabsHost)
+        var defs = [['preview', '预览'], ['edit', '编辑 Markdown'], ['annotate', '逐行批注' + (planState.annotations.length ? ' (' + planState.annotations.length + ')' : '')]]
+        for (var i = 0; i < defs.length; i++) {
+          (function (d) {
+            var b = el('button', 'wx-planrev__tab', d[1])
+            b.setAttribute('type', 'button')
+            b.setAttribute('role', 'tab')
+            b.setAttribute('data-plan-tab', d[0])
+            attr(b, 'data-active', tab === d[0] || undefined)
+            b.setAttribute('aria-selected', tab === d[0] ? 'true' : 'false')
+            b.addEventListener('click', function () { tab = d[0]; planState.uiTab = tab; renderTabs(); renderBody(); renderStrip() })
+            tabsHost.appendChild(b)
+          })(defs[i])
+        }
+      }
+
+      function renderBody() {
+        clearEl(body)
+        if (tab === 'preview') {
+          var pv = el('div', 'wx-planrev__preview')
+          renderMarkdownInto(pv, planState.markdown)
+          body.appendChild(pv)
+        } else if (tab === 'edit') {
+          var ew = el('div', 'wx-planrev__editwrap')
+          var ta = el('textarea', 'wx-planrev__editor')
+          ta.setAttribute('rows', '15')
+          ta.setAttribute('spellcheck', 'false')
+          ta.setAttribute('data-plan-editor', '')
+          ta.value = planState.markdown
+          ta.addEventListener('input', function () {
+            planState.markdown = ta.value
+            renderFoot()
+            renderStrip()
+          })
+          ew.appendChild(ta)
+          var ef = el('div', 'wx-planrev__editfoot')
+          ef.appendChild(el('span', '', '批准后会按编辑稿里的编号/列表步骤重新生成 itemId 并保存到 .wexora/plans/'))
+          if (isDirty()) {
+            var rb = el('button', 'wx-approval__mini', '恢复原版')
+            rb.setAttribute('type', 'button')
+            rb.addEventListener('click', function () { planState.markdown = planState.originalMarkdown; renderBody(); renderFoot(); renderStrip() })
+            ef.appendChild(rb)
+          }
+          ew.appendChild(ef)
+          body.appendChild(ew)
+        } else {
+          var linesBox = el('div', 'wx-planrev__lines')
+          linesBox.appendChild(el('div', 'wx-planrev__linetip', '点击行尾「+」给对应行加批注；完成后点底部「按意见修订」发回给模型修改。'))
+          var lines = planState.markdown.split('\n')
+          for (let li = 0; li < lines.length; li++) {
+            (function (lineNo, text) {
+              var lrow = el('div', 'wx-planrev__line')
+              lrow.appendChild(el('span', 'wx-planrev__lineno', String(lineNo)))
+              lrow.appendChild(el('code', 'wx-planrev__linetext', text || ' '))
+              var addB = el('button', 'wx-planrev__addbtn', '+')
+              addB.setAttribute('type', 'button')
+              addB.setAttribute('title', '批注此行')
+              addB.setAttribute('data-add-line', String(lineNo))
+              addB.addEventListener('click', function (e) { e.stopPropagation(); editingLine = editingLine === lineNo ? null : lineNo; renderBody() })
+              lrow.appendChild(addB)
+              linesBox.appendChild(lrow)
+
+              for (let ci = 0; ci < planState.annotations.length; ci++) {
+                (function (ann, idx) {
+                  if (ann.line !== lineNo) return
+                  var cm = el('div', 'wx-planrev__comment')
+                  cm.appendChild(el('span', 'wx-planrev__commenttag', 'L' + lineNo))
+                  cm.appendChild(el('span', 'wx-planrev__commentbody', ann.text))
+                  var delB = el('button', 'wx-planrev__commentdel', '删除')
+                  delB.setAttribute('type', 'button')
+                  delB.addEventListener('click', function () { planState.annotations.splice(idx, 1); renderTabs(); renderBody(); renderFoot(); renderStrip() })
+                  cm.appendChild(delB)
+                  linesBox.appendChild(cm)
+                })(planState.annotations[ci], ci)
+              }
+
+              if (editingLine === lineNo) {
+                var ce = el('div', 'wx-planrev__commenteditor')
+                var inp = el('input', 'wx-planrev__commentinput')
+                inp.setAttribute('placeholder', '对第 ' + lineNo + ' 行的修改意见…（Enter 添加）')
+                function submitComment() {
+                  var v = inp.value.trim()
+                  if (v) planState.annotations.push({ line: lineNo, text: v })
+                  editingLine = null
+                  renderTabs(); renderBody(); renderFoot(); renderStrip()
+                }
+                inp.addEventListener('keydown', function (ev) {
+                  ev.stopPropagation()
+                  if (ev.key === 'Enter') { ev.preventDefault(); submitComment() }
+                  if (ev.key === 'Escape') { editingLine = null; renderBody() }
+                })
+                ce.appendChild(inp)
+                var addOk = el('button', 'wx-approval__mini', '添加')
+                addOk.setAttribute('type', 'button')
+                addOk.addEventListener('click', submitComment)
+                ce.appendChild(addOk)
+                var addCancel = el('button', 'wx-approval__mini', '取消')
+                addCancel.setAttribute('type', 'button')
+                addCancel.addEventListener('click', function () { editingLine = null; renderBody() })
+                ce.appendChild(addCancel)
+                linesBox.appendChild(ce)
+                setTimeout(function () { try { inp.focus() } catch (e) {} }, 0)
+              }
+            })(li + 1, lines[li])
+          }
+          body.appendChild(linesBox)
+        }
+
+        var modes = el('div', 'wx-planrev__modes')
+        var mlabel = el('div', 'wx-planrev__modelabel')
+        mlabel.appendChild(document.createTextNode('执行模式'))
+        mlabel.appendChild(el('span', 'wx-planrev__modespacer'))
+        var saveB = el('button', 'wx-approval__mini', '保存草稿与落盘')
+        saveB.setAttribute('type', 'button')
+        saveB.addEventListener('click', function () {
+          noticeText = '已把当前 Markdown 与执行模式保存到工作区 .wexora/plans/token-rotation.md。'
+          renderBody()
+        })
+        mlabel.appendChild(saveB)
+        modes.appendChild(mlabel)
+
+        var grid = el('div', 'wx-planrev__modegrid')
+        for (var mi = 0; mi < PLAN_EXECUTION_OPTIONS.length; mi++) {
+          (function (opt) {
+            var b = el('button', 'wx-planrev__modeopt')
+            b.setAttribute('type', 'button')
+            attr(b, 'data-selected', planState.mode === opt.value || undefined)
+            b.setAttribute('data-plan-mode', opt.value)
+            var head = el('div', 'wx-planrev__modeopt-head')
+            head.appendChild(el('span', 'wx-planrev__modeopt-mark', planState.mode === opt.value ? '●' : '○'))
+            head.appendChild(document.createTextNode(opt.title))
+            b.appendChild(head)
+            b.appendChild(el('div', 'wx-planrev__modeopt-desc', opt.shortDesc))
+            b.addEventListener('click', function () { planState.mode = opt.value; renderBody(); renderFoot() })
+            grid.appendChild(b)
+          })(PLAN_EXECUTION_OPTIONS[mi])
+        }
+        modes.appendChild(grid)
+        if (planState.mode === 'goal') {
+          var grow = el('div', 'wx-planrev__goalrow')
+          grow.appendChild(el('span', '', 'Goal 最大自动循环轮次'))
+          var roundsInp = el('input', 'wx-planrev__rounds')
+          roundsInp.setAttribute('type', 'number')
+          roundsInp.setAttribute('min', '1')
+          roundsInp.setAttribute('max', '256')
+          roundsInp.value = String(planState.rounds)
+          roundsInp.addEventListener('input', function () {
+            var n = parseInt(roundsInp.value, 10)
+            if (n > 0) planState.rounds = Math.min(256, n)
+          })
+          grow.appendChild(roundsInp)
+          grow.appendChild(el('span', 'wx-planrev__goalhint', '轮内持续推进，完成时模型自动调用 goal 结束'))
+          modes.appendChild(grow)
+        }
+        body.appendChild(modes)
+
+        var noteInp = el('input', 'wx-planrev__note')
+        noteInp.setAttribute('placeholder', '补充修改意见（可选，随「按意见修订」一起发给模型，例如：先补兼容层再改表结构）…')
+        noteInp.setAttribute('data-plan-note', '')
+        noteInp.value = planState.extraNote
+        noteInp.addEventListener('input', function () { planState.extraNote = noteInp.value; renderFoot() })
+        body.appendChild(noteInp)
+
+        if (noticeText) body.appendChild(el('div', 'wx-planrev__notice', noticeText))
+      }
+
+      renderStrip()
+      renderTabs()
+      renderBody()
+      renderFoot()
+      card.appendChild(strip)
+      card.appendChild(body)
+      foot.appendChild(rejectB)
+      foot.appendChild(el('span', 'wx-planrev__footspacer'))
+      foot.appendChild(reviseB)
+      foot.appendChild(approveB)
+      card.appendChild(foot)
+      root.appendChild(card)
+      attachComposerCard(run, root, function () { finish({ action: 'cancel' }) })
+      setStatus('计划审批：可编辑 Markdown / 逐行批注后「按意见修订」，或直接选择执行模式批准（Ctrl+Enter）', true)
+    })
+  }
+
   function sleepRun(run, ms) {
     var scaled = Math.max(1, ms * SPEED)
     return new Promise(function (resolve) {
@@ -1995,6 +2810,11 @@
       var r = run.approvalResolve
       run.approvalResolve = null
       r('cancelled')
+    }
+    if (run.activeCard) {
+      var ac = run.activeCard
+      run.activeCard = null
+      try { ac.cancel() } catch (e) { /* 忽略 */ }
     }
     clearApprovalPanel()
   }
@@ -2029,6 +2849,456 @@
   }
 
   /* 流式执行一轮 */
+  /* ---------------- 排队（Enter）/ 插话（Ctrl+Enter）与底部 dock 状态 ---------------- */
+  function getDockHost() {
+    var host = byId('demo-dock-host')
+    if (host) return host
+    var stack = appDemo ? appDemo.querySelector('.wSkVaW_composerStack') : null
+    if (!stack) return null
+    host = el('div', 'demo-dock-host')
+    host.id = 'demo-dock-host'
+    stack.appendChild(host)
+    return host
+  }
+
+  function renderDock() {
+    var host = getDockHost()
+    if (!host) return
+    clearEl(host)
+    if (state.steerQueue.length > 0) {
+      var sd = el('div', 'wx-steer-dock wx-steer-dock--steering')
+      sd.setAttribute('data-wx-steer-dock', 'steering')
+      sd.appendChild(el('span', 'wx-steer-dock__dot'))
+      sd.appendChild(el('span', 'wx-steer-dock__text', state.steerQueue.length + ' 条插话已就绪，将在当前工具完成后送达（不打断正在执行的任务）'))
+      host.appendChild(sd)
+    }
+    if (state.running && state.promptQueue.length > 0) {
+      var qd = el('div', 'wx-steer-dock wx-steer-dock--queue-hint')
+      qd.setAttribute('data-wx-steer-dock', 'queue-hint')
+      qd.appendChild(el('span', 'wx-steer-dock__dot'))
+      qd.appendChild(el('span', 'wx-steer-dock__text', 'Enter 排队到下一轮 · Ctrl+Enter 插话到当前工具后'))
+      host.appendChild(qd)
+    }
+    for (var q = 0; q < state.promptQueue.length; q++) {
+      (function (item, idx) {
+        var row = el('div', 'demo-queue-row')
+        row.setAttribute('data-queue-index', String(idx))
+        row.appendChild(el('span', '', '排队 ' + (idx + 1) + '：' + (item.text.length > 26 ? item.text.slice(0, 26) + '…' : item.text)))
+        var cancelB = el('button', 'demo-queue-cancel', '撤回')
+        cancelB.setAttribute('type', 'button')
+        cancelB.addEventListener('click', function () {
+          state.promptQueue.splice(idx, 1)
+          renderDock()
+          setStatus('已撤回该条排队消息', false)
+        })
+        row.appendChild(cancelB)
+        host.appendChild(row)
+      })(state.promptQueue[q], q)
+    }
+    for (var d = 0; d < state.deferredCards.length; d++) {
+      (function (entry) {
+        var itemRow = el('div', 'demo-dock-item')
+        var chip = el('button', 'demo-deferred-chip', (entry.kind === 'plan' ? '📋 待审批计划：' : '📝 待作答提问：') + entry.label)
+        chip.setAttribute('type', 'button')
+        chip.setAttribute('data-deferred-id', entry.id)
+        chip.setAttribute('title', '点击重新打开这张卡片')
+        chip.addEventListener('click', function () { reopenDeferredCard(entry) })
+        itemRow.appendChild(chip)
+        var closeC = el('button', 'demo-queue-cancel', '移除')
+        closeC.setAttribute('type', 'button')
+        closeC.addEventListener('click', function () {
+          state.deferredCards = state.deferredCards.filter(function (x) { return x.id !== entry.id })
+          renderDock()
+        })
+        itemRow.appendChild(closeC)
+        host.appendChild(itemRow)
+      })(state.deferredCards[d])
+    }
+  }
+
+  function addDeferredCard(entry) {
+    state.deferredCards = state.deferredCards.filter(function (x) { return x.label !== entry.label })
+    state.deferredCards.push(entry)
+    renderDock()
+  }
+
+  function enqueuePrompt(text) {
+    var dyn = buildDynamicFlow(text)
+    var matchedKey = null
+    for (var k in FLOWS) if (FLOWS[k] === dyn && !FLOWS[k].planScript) matchedKey = k
+    state.promptQueue.push({ text: text, sceneKey: matchedKey, flowOverride: matchedKey ? FLOWS[matchedKey] : dyn, title: defaultTitleFor(text) })
+    renderDock()
+    setStatus('已加入下一轮队列（第 ' + state.promptQueue.length + ' 位）· 当前回合结束后自动执行，也可 Ctrl+Enter 立即插话', true)
+  }
+
+  function enqueueSteer(text) {
+    if (!state.running) return false
+    var bubble = appendUserMessage(text)
+    state.steerQueue.push({ text: text, bubble: bubble })
+    renderDock()
+    scrollChat(true)
+    setStatus('插话已就绪 · 将在当前工具完成后的安全边界注入（不打断正在执行的任务）', true)
+    return true
+  }
+
+  async function drainSteer(run, turn) {
+    if (!state.steerQueue.length) return true
+    var items = state.steerQueue.splice(0, state.steerQueue.length)
+    renderDock()
+    var texts = items.map(function (x) { return x.text })
+    turn.extraSteers = turn.extraSteers.concat(texts)
+    appendNoteInsideGroup(turn, '安全边界插话已注入：' + texts.join('；') + '（当前工具批次已完成，未硬打断进程）')
+    // 用一次只读检索响应插话，让追加要求真实进入后续执行
+    var t = turn.addTool({
+      name: 'search_text', summary: '插话上下文检索：' + firstLine(texts[0]).slice(0, 24), bodyKind: 'io', mutating: false,
+      input: JSON.stringify({ query: texts[0].slice(0, 80), scope: 'workspace' }),
+      output: '已根据插话补充检索本地上下文并合并进当前执行计划（工具边界注入，任务保持连续）。', ms: 320
+    }, 'running')
+    if (!(await sleepRun(run, 360))) return false
+    t.state = 'ok'
+    t.outputText = t.spec.output
+    turn.refreshTool(t)
+    markTraceState(t)
+    return true
+  }
+
+  function reopenDeferredCard(entry) {
+    if (state.running && state.currentRun && state.currentRun.activeCard) {
+      setStatus('当前有正在等待你的卡片，请先处理或移除后再打开其他待办', false)
+      return
+    }
+    if (entry.kind === 'question') {
+      var cardRun = { id: 'deferred-q', cancelled: false, timers: [], approvalResolve: null, activeCard: null }
+      askQuestionCard(cardRun, entry.questions, { detached: true }).then(function (res) {
+        if (res.action === 'cancel') return
+        state.deferredCards = state.deferredCards.filter(function (x) { return x.id !== entry.id })
+        renderDock()
+        if (res.action === 'skip') {
+          setStatus('已关闭后台提问卡片', false)
+          return
+        }
+        var followText = '补充回答（之前后台挂起的提问）：' + res.summary
+        if (state.running) enqueueSteer(followText)
+        else startRun(followText, null, { title: '后台提问补充回答' })
+      })
+      return
+    }
+    // 重新审阅待审批计划：完整保留修订 / 拒绝 / 批准交互
+    startRun('继续审阅并执行待审批计划', null, {
+      title: '令牌轮换改造（待审批计划）',
+      executor: function (run, turn) {
+        turn.addNote('已恢复保存的待审批提案（.wexora/plans/token-rotation.md），请继续审阅。')
+        return reviewAndExecutePlan(run, turn, entry.planState)
+      }
+    })
+  }
+
+  /* ---------------- 计划与 Goal 场景（真实约束文案 + 真实执行链路） ---------------- */
+  function defaultAnswersFor(questions) {
+    return questions.map(function (q) {
+      var rec = q.options.filter(function (o) { return o.recommended })
+      var chosen = (rec.length ? rec : q.options.slice(0, 1)).map(function (o) { return o.value })
+      return chosen
+    })
+  }
+
+  function buildInitialPlanMarkdown(constraintSummary) {
+    return '# 会话鉴权升级为带轮换的短期令牌\n\n' +
+      '## 已确认约束\n- ' + (constraintSummary || 'TTL 15 分钟（推荐）· 覆盖桌面与脚本调用') + '\n\n' +
+      '## 实施步骤\n' +
+      '1. 抽象 TokenSigner 接口，支持密钥版本号 kid 与双密钥并行校验\n' +
+      '2. 实现刷新令牌轮换与重放检测（reuse 时撤销整个 token family）\n' +
+      '3. 桌面端令牌存储迁移至加密凭据账本，启动时自动迁移旧 Token\n' +
+      '4. 增加灰度开关 WEXORA_AUTH_V2 与 7 天旧 Token 兼容窗口\n' +
+      '5. 补充单元与集成测试并跑通完整回归'
+  }
+
+  function planExecSteps() {
+    return [
+      {
+        kind: 'tool', tool: {
+          name: 'edit_file', summary: 'server/src/auth/token.ts', bodyKind: 'diff', filePath: 'server/src/auth/token.ts',
+          mutating: true, ms: 720, reason: '修改令牌签发模块（已批准计划内范围）',
+          input: '{"path":"server/src/auth/token.ts","edits":[{"oldText":"const TOKEN = staticToken","newText":"TokenSigner rotation"}]}',
+          diff: [
+            { kind: 'path', text: 'server/src/auth/token.ts' },
+            { kind: 'del', text: '-export const STATIC_TOKEN = env.STATIC_TOKEN' },
+            { kind: 'add', text: '+export const ACCESS_TTL_SEC = 900' },
+            { kind: 'add', text: '+export interface TokenSigner { kid: string; sign(claims): string; verify(token): Claims }' },
+            { kind: 'add', text: '+export function verifyWithKeyring(keys, token) { /* 双 kid 并行校验 */ }' }
+          ],
+          produces: {
+            path: 'server/src/auth/token.ts', size: 3840, previewType: 'code', desc: 'TokenSigner 双密钥轮换实现',
+            text: 'export const ACCESS_TTL_SEC = 900\nexport const REFRESH_TTL_SEC = 7 * 24 * 3600\n\nexport interface TokenSigner {\n  kid: string\n  sign(claims: Record<string, unknown>): string\n  verify(token: string): Record<string, unknown>\n}\n\n// 支持新旧 kid 并行校验，轮换窗口内旧令牌平滑过渡'
+          }
+        }
+      },
+      {
+        kind: 'tool', tool: {
+          name: 'write_file', summary: 'server/tests/token-rotation.test.ts', bodyKind: 'diff', filePath: 'server/tests/token-rotation.test.ts',
+          mutating: true, ms: 620, reason: '新增轮换与重放检测测试（已批准计划内范围）',
+          input: '{"path":"server/tests/token-rotation.test.ts"}',
+          diff: [
+            { kind: 'path', text: 'server/tests/token-rotation.test.ts' },
+            { kind: 'add', text: "+import { describe, it, expect } from 'vitest'" },
+            { kind: 'add', text: "+describe('token rotation', () => {" },
+            { kind: 'add', text: "+  it('rotates refresh token and revokes family on replay') }) " },
+            { kind: 'add', text: '+})' }
+          ],
+          produces: {
+            path: 'server/tests/token-rotation.test.ts', size: 2140, previewType: 'code', desc: '令牌轮换回归测试',
+            text: 'import { describe, it, expect } from "vitest"\n\ndescribe("token rotation", () => {\n  it("expires access token after 900s", () => {})\n  it("rotates refresh token on every use", () => {})\n  it("revokes family on replay", () => {})\n  it("keeps legacy token valid within grace window", () => {})\n})'
+          }
+        }
+      },
+      {
+        kind: 'tool', tool: {
+          name: 'run_command', summary: 'npm test -- token-rotation', bodyKind: 'terminal',
+          command: 'npm test -- token-rotation', cwd: '~/wexora', mutating: true, ms: 860,
+          exitCode: 0,
+          output: 'vitest run server/tests/token-rotation.test.ts\n  ✓ expires access token after 900s (6ms)\n  ✓ rotates refresh token on every use (9ms)\n  ✓ revokes family on replay (11ms)\n  ✓ keeps legacy token valid within grace window (4ms)\nTests: 14 passed, 0 failed (0.62s)'
+        }
+      }
+    ]
+  }
+
+  function planGoalExtraSteps(roundNo) {
+    if (roundNo === 1) {
+      return [
+        {
+          kind: 'tool', tool: {
+            name: 'run_command', summary: 'npm run verify:all -- --filter=auth', bodyKind: 'terminal',
+            command: 'npm run verify:all -- --filter=auth', cwd: '~/wexora', mutating: true, ms: 780, exitCode: 1,
+            output: 'vitest run (auth gate)\n  ✓ unit token rotation (14 passed)\n  ✗ clock-skew refresh race under 300ms window\nAssertionError: expected 200, received 401 (simultaneous refresh)\nGate check: 1 edge case requires fix — Goal 保持 active 继续下一轮'
+          }
+        },
+        {
+          kind: 'tool', tool: {
+            name: 'edit_file', summary: 'server/src/auth/token.ts（时钟偏移宽限）', bodyKind: 'diff', filePath: 'server/src/auth/token.ts',
+            mutating: true, ms: 620, reason: '修复 Goal 第 1 轮发现的并发刷新边界问题',
+            input: '{"edits":[{"clockToleranceSec":30}]}',
+            diff: [
+              { kind: 'path', text: 'server/src/auth/token.ts' },
+              { kind: 'add', text: '+const CLOCK_TOLERANCE_SEC = 30 // 容忍 30s 时钟偏移与并发刷新去重' }
+            ],
+            produces: {
+              path: 'server/src/auth/token.ts', size: 3980, previewType: 'code', desc: '含时钟容差与并发去重的轮换实现',
+              text: 'export const ACCESS_TTL_SEC = 900\nconst CLOCK_TOLERANCE_SEC = 30\n// Goal 循环第 1 轮自动修复：并发刷新单飞锁 + 时钟偏移宽限'
+            }
+          }
+        }
+      ]
+    }
+    return [
+      {
+        kind: 'tool', tool: {
+          name: 'run_command', summary: 'npm run verify:all -- --filter=auth（复验）', bodyKind: 'terminal',
+          command: 'npm run verify:all -- --filter=auth', cwd: '~/wexora', mutating: true, ms: 820, exitCode: 0,
+          output: 'vitest run (auth gate)\n  ✓ unit token rotation (14 passed)\n  ✓ clock-skew refresh race under 300ms window (passed)\nALL AUTH GATES PASSED · Goal 目标已达成'
+        }
+      }
+    ]
+  }
+
+  function applyPlanRevision(planState) {
+    var notes = []
+    for (var i = 0; i < planState.annotations.length; i++) {
+      notes.push('落实 L' + planState.annotations[i].line + ' 批注意见：' + planState.annotations[i].text)
+    }
+    if (planState.extraNote.trim()) notes.push('按补充意见调整：' + planState.extraNote.trim())
+    // 将修订意见整合为实施步骤中的新增编号步骤（与 itemId 按编号重新生成一致）
+    var lines = planState.markdown.split('\n')
+    var maxNum = 0
+    for (var l = 0; l < lines.length; l++) {
+      var m = /^(\d+)\.\s+/.exec(lines[l])
+      if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10))
+    }
+    for (var n = 0; n < notes.length; n++) {
+      maxNum += 1
+      lines.push(maxNum + '. ' + notes[n])
+    }
+    planState.markdown = lines.join('\n')
+    planState.version += 1
+    planState.annotations = []
+    planState.extraNote = ''
+    planState.subtitle = '第 ' + planState.version + ' 版 · 已按批注修订'
+    planState.uiTab = 'preview'
+    return notes.length
+  }
+
+  async function executeApprovedPlanSteps(run, turn, planState, decision) {
+    var mode = decision.mode || planState.mode || 'auto'
+    run.planApproved = true
+    turn.addNote('计划已批准（' + (mode === 'stepwise' ? '逐步审阅' : mode === 'goal' ? 'Goal 循环' : '自动执行') + '）并落盘到 .wexora/plans/token-rotation.md；计划内写入在当前授权范围内执行（「仅可查看」模式仍会硬拦截）。')
+    var steps = planExecSteps()
+
+    if (mode === 'stepwise') {
+      var firstOk = await executeTurn(run, turn, steps.slice(0, 1))
+      if (!firstOk || run.cancelled) return { cancelled: true }
+      turn.addNote('逐步审阅：第 1 批（TokenSigner 接口抽象）已完成并暂停汇报。')
+      var cont = await askStepConfirm(run, '第 1 批计划条目已完成，是否继续第 2–3 批？', '已完成：edit_file server/src/auth/token.ts\n待执行：新增轮换测试 + 运行 npm test 回归。', '继续下一步', '暂停并结束本轮')
+      if (!cont || run.cancelled) {
+        return { answerText: '## 逐步审阅已暂停\n\n第 1 批 **TokenSigner 接口抽象与双密钥校验** 已按你的批准写入工作区（可在上方「本轮变更」审阅 Diff）。剩余测试与回归步骤未执行；随时可重新批准计划继续推进。' }
+      }
+      var restOk = await executeTurn(run, turn, steps.slice(1))
+      if (!restOk || run.cancelled) return { cancelled: true }
+    } else {
+      var allOk = await executeTurn(run, turn, steps)
+      if (!allOk || run.cancelled) return { cancelled: true }
+    }
+
+    var goalSummary = ''
+    if (mode === 'goal') {
+      var maxRounds = Math.min(256, Math.max(1, planState.rounds || 20))
+      var goalTool = turn.addTool({ name: 'goal', summary: 'goal · 建立自动循环目标', bodyKind: 'io', mutating: false, input: '{"phase":"active","tokenBudget":120000,"maxRounds":' + maxRounds + '}', output: 'Goal 已创建：phase=active，tokenBudget=120000，最大循环轮次 ' + maxRounds }, 'running')
+      if (!(await sleepRun(run, 480))) return { cancelled: true }
+      goalTool.state = 'ok'
+      goalTool.outputText = goalTool.spec.output
+      turn.refreshTool(goalTool)
+      markTraceState(goalTool)
+
+      // 演示自动推进 2 轮：第 1 轮发现边界失败 → 自动修复；第 2 轮复验通过 → goal complete
+      for (var r = 1; r <= 2; r++) {
+        turn.addNote('Goal 自动循环第 ' + r + ' 轮 / 上限 ' + maxRounds + ' 轮（无需人工再发消息，预算内持续推进）')
+        var rOk = await executeTurn(run, turn, planGoalExtraSteps(r))
+        if (!rOk || run.cancelled) return { cancelled: true }
+      }
+      var goalDone = turn.addTool({ name: 'goal', summary: 'goal · 更新目标状态 complete', bodyKind: 'io', mutating: false, input: '{"phase":"complete","note":"鉴权轮换与全部质量门通过"}', output: 'Goal phase: active → complete，累计消耗在 tokenBudget 内，自动循环正常收敛。' }, 'running')
+      if (!(await sleepRun(run, 420))) return { cancelled: true }
+      goalDone.state = 'ok'
+      goalDone.outputText = goalDone.spec.output
+      turn.refreshTool(goalDone)
+      markTraceState(goalDone)
+      goalSummary = '\n\n- **Goal 自动循环**：在第 1 轮 `verify:all` 发现时钟偏移并发边界失败，自动发起修复并在第 2 轮复验通过，`goal` 已将目标收敛为 `complete`（上限 ' + maxRounds + ' 轮 / Token 预算内）。'
+    }
+
+    var extraNoteSuffix = ''
+    if (turn.extraSteers.length) {
+      extraNoteSuffix = '\n\n### 插话追加处理\n已在工具安全边界接收并落实你的插话：' + turn.extraSteers.map(function (t) { return '「' + t + '」' }).join('、') + '。'
+    }
+    var modeText = mode === 'stepwise' ? '逐步审阅（中途确认后连续完成）' : mode === 'goal' ? 'Goal 循环' : '自动执行'
+    var answer = '## 计划已批准并执行完成（' + modeText + '）\n\n- **TokenSigner 双密钥抽象**：`server/src/auth/token.ts` 已改造为按 kid 并行校验 + 短期令牌轮换。\n- **回归测试**：新增 `server/tests/token-rotation.test.ts`，14 项断言全部通过。' + goalSummary + '\n- **变更审阅**：所有改动已汇总在下方 **本轮变更** 卡片中，可标记「全部标为已审」、展开查看 Diff 或单文件撤回。' + extraNoteSuffix
+    return { answerText: answer }
+  }
+
+  async function reviewAndExecutePlan(run, turn, planState) {
+    for (;;) {
+      if (run.cancelled) return { cancelled: true }
+      var decision = await askPlanReviewCard(run, planState)
+      if (run.cancelled || decision.action === 'cancel') return { cancelled: true }
+      if (decision.action === 'revise') {
+        var cnt = applyPlanRevision(planState)
+        appendNoteInsideGroup(turn, '已根据 ' + cnt + ' 条修订意见更新计划至第 ' + planState.version + ' 版（重新按编号生成步骤 itemId），再次提交审批。')
+        if (!(await sleepRun(run, 520))) return { cancelled: true }
+        continue
+      }
+      if (decision.action === 'reject') {
+        turn.addNote('plan_mode 提案状态已更新为 rejected，未执行任何写工具。')
+        return { answerText: '## 已拒绝计划提案\n\n你拒绝了本次「令牌轮换」实施计划，提案状态已标记为 `rejected`，工作区**没有产生任何文件变更**。\n\n你可以重新描述想要的约束（例如调整兼容窗口或密钥轮换策略），我会重新出一份计划。' }
+      }
+      if (decision.action === 'later') {
+        addDeferredCard({
+          id: 'dp-' + Date.now(),
+          kind: 'plan',
+          label: '令牌轮换实施计划（第 ' + planState.version + ' 版）',
+          planState: {
+            id: planState.id, markdown: planState.markdown, originalMarkdown: planState.originalMarkdown,
+            mode: planState.mode, rounds: planState.rounds, annotations: planState.annotations.map(function (a) { return { line: a.line, text: a.text } }),
+            extraNote: planState.extraNote, version: planState.version, subtitle: planState.subtitle
+          }
+        })
+        turn.addNote('提案保持 pending 状态并挂起到输入框下方 dock（plan_mode 稍后处理），不阻塞你其他操作。')
+        return { answerText: '## 计划已暂存，稍后处理\n\n实施计划已保存为 `pending` 提案并落盘到 `.wexora/plans/token-rotation.md`，我**没有擅自执行任何修改**。\n\n下方输入框区域保留了「待审批计划」入口——点击即可重新打开这张审批卡继续批注、修订或批准执行。' }
+      }
+      // approve
+      return await executeApprovedPlanSteps(run, turn, planState, decision)
+    }
+  }
+
+  async function runPlanScenario(run, turn, flow) {
+    turn.startMs = Date.now()
+    var preOk = await executeTurn(run, turn, [
+      { kind: 'reason', text: '先把现有鉴权实现与调用点摸清楚，同时有两个约束会改变方案结构：短期令牌 TTL 取值、以及本轮覆盖哪些调用端。用 ask_user_question 非阻塞提问确认，不阻塞时你也可以让我先按推荐值推进。' },
+      {
+        kind: 'tool', tool: {
+          name: 'search_text', summary: 'search_text · createToken / verifyToken 调用点', bodyKind: 'io', mutating: false,
+          input: '{"pattern":"createToken|verifyToken","path":"server/src","output_mode":"content"}',
+          output: 'server/src/auth/token.ts:14  export function verifyToken(...)\nserver/src/auth/token.ts:28  export function createToken(...)\nserver/src/server.ts:61  authMiddleware → verifyToken\n共 9 处引用，集中在 server/src/auth/token.ts。', ms: 560
+        }
+      },
+      {
+        kind: 'tool', tool: {
+          name: 'read_file', summary: 'server/src/auth/token.ts', filePath: 'server/src/auth/token.ts', bodyKind: 'read',
+          label: 'server/src/auth/token.ts', lang: 'ts', totalLines: 64, mutating: false,
+          lines: [
+            { number: 1, text: 'import { createHmac, timingSafeEqual } from "node:crypto"' },
+            { number: 3, text: 'export function createToken(payload: object, secret: string) {' },
+            { number: 4, text: '  // 当前为固定长效 Token，不支持 kid 轮换' },
+            { number: 5, text: '  return base64url(JSON.stringify(payload)) + "." + hmac(secret)' },
+            { number: 6, text: '}' }
+          ], ms: 520
+        }
+      }
+    ])
+    if (!preOk || run.cancelled) return { cancelled: true }
+
+    var questions = [
+      {
+        id: 'ttl', title: '短期访问令牌的有效期（TTL）定为多久？', header: '令牌 TTL', detail: '影响刷新频率与令牌泄露后的风险窗口', multi: false,
+        options: [
+          { label: '15 分钟', value: '15 分钟', desc: '安全性与刷新开销均衡，适合桌面会话', recommended: true },
+          { label: '30 分钟', value: '30 分钟', desc: '减少弱网环境下的刷新次数' },
+          { label: '5 分钟', value: '5 分钟', desc: '最高安全等级，刷新频率较高' }
+        ]
+      },
+      {
+        id: 'clients', title: '本次轮换改造需要同步覆盖哪些调用端？', header: '覆盖范围', detail: '可多选；未覆盖端继续使用兼容窗口内的旧令牌', multi: true,
+        options: [
+          { label: '桌面客户端', value: '桌面客户端', desc: '自动迁移本地加密凭据账本', recommended: true },
+          { label: 'CLI / 脚本调用', value: 'CLI / 脚本调用', desc: '支持环境变量刷新令牌' },
+          { label: '第三方 API 集成', value: '第三方 API 集成', desc: '保留 7 天兼容窗口平滑过渡' }
+        ]
+      }
+    ]
+    var qRes = await askQuestionCard(run, questions, {})
+    if (run.cancelled || qRes.action === 'cancel') return { cancelled: true }
+
+    var constraintSummary = ''
+    if (qRes.action === 'skip') {
+      constraintSummary = '访问令牌 TTL 15 分钟（默认推荐）· 覆盖桌面客户端（已跳过提问）'
+      turn.addNote('question.skip：你已选择「跳过全部」，按推荐默认值继续制定计划，不阻塞任务。')
+    } else if (qRes.action === 'defer') {
+      var defs = defaultAnswersFor(questions)
+      var defSummary = 'TTL：' + defs[0].join('、') + '；覆盖端：' + defs[1].join('、') + '（推荐默认值）'
+      addDeferredCard({ id: 'dq-' + Date.now(), kind: 'question', label: 'TTL 与覆盖端补充提问', questions: questions, defaults: defs })
+      constraintSummary = defSummary + '（后台作答默认值，稍后作答会自动发回补充）'
+      turn.addNote('question.defer：提问已挂起到下方 dock，Agent 立即释放继续推进任务；稍后作答会自动作为补充消息发回。')
+    } else {
+      constraintSummary = qRes.summary.replace(/Q1：/, '令牌 TTL ').replace(/；Q2：/, '；覆盖端 ')
+      turn.addNote('已收到你的约束确认（' + constraintSummary + '），正在结合约束编写实施计划。')
+    }
+    if (!(await sleepRun(run, 460))) return { cancelled: true }
+
+    var pm = turn.addTool({
+      name: 'plan_mode', summary: 'plan_mode · 提交实施计划提案', bodyKind: 'io', mutating: false,
+      input: JSON.stringify({ title: '会话鉴权令牌轮换', items: 5, saveTo: '.wexora/plans/' }),
+      output: '提案 plan-auth-v2 已创建（status: pending），已保存至 .wexora/plans/token-rotation.md；写执行工具已被计划门控，等待审批。', ms: 480
+    }, 'running')
+    if (!(await sleepRun(run, 560))) return { cancelled: true }
+    pm.state = 'ok'
+    pm.outputText = pm.spec.output
+    turn.refreshTool(pm)
+    markTraceState(pm)
+
+    var md = buildInitialPlanMarkdown(constraintSummary)
+    var planState = {
+      id: 'token-rotation', markdown: md, originalMarkdown: md,
+      mode: 'auto', rounds: 20, annotations: [], extraNote: '', version: 1, subtitle: '第 1 版 · 待审批', uiTab: 'preview'
+    }
+    return await reviewAndExecutePlan(run, turn, planState)
+  }
+
+  /* 流式执行一轮（支持 planApproved 范围放行与工具安全边界插话注入） */
   async function executeTurn(run, turn, steps) {
     var ctx = { rejected: 0 }
     for (var i = 0; i < steps.length; i++) {
@@ -2056,11 +3326,10 @@
         scrollChat(false)
         if (!(await sleepRun(run, 260))) return false
 
-        // 权限判定：仅可查看直接拦截；完全权限直接放行；工作区内修改弹 ApprovalPanel
         var gate = 'allow'
         if (spec.mutating) {
           if (state.access === 'read-only') gate = 'blocked-readonly'
-          else if (state.access === 'workspace-write') {
+          else if (state.access === 'workspace-write' && !run.planApproved) {
             var choice = await askApproval(run, spec)
             if (choice === 'cancelled' || run.cancelled) return false
             gate = choice === 'allowed-once' ? 'allow' : 'denied'
@@ -2070,7 +3339,7 @@
         if (gate !== 'allow') {
           turn.rejectedCount++
           ctx.rejected++
-          item.state = gate === 'blocked-readonly' ? 'error' : 'error'
+          item.state = 'error'
           item.outputText = gate === 'blocked-readonly'
             ? 'AccessDeniedError: 当前访问模式为「仅可查看」，已拦截写入 / 执行工具 ' + spec.name
             : 'PermissionDeniedError: 用户在审批面板拒绝了本次调用（permission_denied）'
@@ -2082,32 +3351,29 @@
           if (step.rejectNote || spec.rejectNote) appendNoteInsideGroup(turn, step.rejectNote || spec.rejectNote)
           if (state.mainTab === 'trace') renderTrace()
           if (!(await sleepRun(run, 650))) return false
+          if (!(await drainSteer(run, turn))) return false
           continue
         }
 
-        // 已放行：根据 bodyKind 决定模拟运行时长
         var dur = spec.ms || 650
-        if (spec.bodyKind === 'terminal' && spec.outputText) {
-          // 支持流式输出终端行
-          var lines = String(spec.outputText).split('\n')
-          spec._streamLines = []
-          var totalMs = dur
+        if (spec.bodyKind === 'terminal' && spec.output) {
+          var lines = String(spec.output).split('\n')
           for (var li = 0; li < lines.length; li++) {
             if (run.cancelled) return false
             item.outputText = lines.slice(0, li + 1).join('\n')
             if (item.open && item.bodyWrap.parentNode) buildToolBodyContent(item)
-            if (!(await sleepRun(run, Math.max(20, totalMs / Math.max(3, lines.length))))) return false
+            if (!(await sleepRun(run, Math.max(20, dur / Math.max(3, lines.length))))) return false
           }
-          delete spec._streamLines
+          item.outputText = spec.output
         } else {
           if (!(await sleepRun(run, dur))) return false
           item.outputText = spec.bodyKind === 'read' ? (spec.lines || []).map(function (l) { return l.text }).join('\n') : (spec.output || spec.diffText || ('已完成 ' + spec.name))
         }
 
-        // 子智能体卡片在非工具 outputText 初始化前已完成生成；统一在此赋值
         item.exitCode = spec.exitCode || 0
         item.state = spec.exitCode ? 'error' : 'ok'
-        item.errorSummary = spec.exitCode ? '退出码 ' + spec.exitCode + ' · 沙箱策略拒绝' : null
+        item.errorSummary = spec.exitCode ? '退出码 ' + spec.exitCode + ' · 沙箱策略拒绝或质量门未过' : null
+        if (spec.mutating && spec.filePath) turn.recordChange(spec)
         if (spec.produces) {
           var f = registerFile(spec.produces)
           turn.produced.push(f)
@@ -2116,7 +3382,7 @@
         }
         if (spec.filePath && !spec.produces && state.workspaceFiles.indexOf(spec.filePath) < 0) state.workspaceFiles.push(spec.filePath)
 
-        if (spec.bodyKind === 'terminal' || spec.name === 'bash') {
+        if (spec.bodyKind === 'terminal' || spec.name === 'run_command') {
           appendTermLines([{ kind: 'meta', text: '$ ' + (spec.command || spec.summary) }])
           var outLines = String(item.outputText || '').split('\n')
           for (var oiIdx = 0; oiIdx < outLines.length; oiIdx++) appendTermLines([{ kind: spec.exitCode ? 'error' : 'normal', text: outLines[oiIdx] }])
@@ -2129,7 +3395,9 @@
         if (state.mainTab === 'trace') renderTrace()
         renderRightPanelIfActive(['files', 'deliverables', 'terminal'])
         scrollChat(false)
-        if (!(await sleepRun(run, 220))) return false
+        if (!(await sleepRun(run, 180))) return false
+        // Steer 安全边界：当前工具批次结束后注入排队插话（不打断执行中的工具）
+        if (!(await drainSteer(run, turn))) return false
       }
     }
     turn._ctxRejected = ctx.rejected
@@ -2142,10 +3410,7 @@
     closeMenus()
     closeDropdownOnly()
 
-    if (!state.blank && state.sessionStack.length) {
-      // 在子会话里发消息直接新开独立会话，不污染父会话
-      state.sessionStack = []
-    }
+    if (!state.blank && state.sessionStack.length) state.sessionStack = []
     if (state.blank) {
       state.blank = false
       input.placeholder = '给智能体发消息'
@@ -2162,22 +3427,44 @@
       state.lastRun = { promptText: promptText, sceneKey: sceneKey && FLOWS[sceneKey] ? sceneKey : null, flowOverride: options.flowOverride || null, title: options.title || null }
     }
 
-    var run = { id: Date.now() + Math.random(), cancelled: false, timers: [], approvalResolve: null }
+    var run = { id: Date.now() + Math.random(), cancelled: false, timers: [], approvalResolve: null, activeCard: null, planApproved: false }
     state.currentRun = run
     state.running = true
     state.stickBottom = true
+    input.placeholder = 'Enter 排队到下一轮 · Ctrl+Enter 插话到当前工具后（不打断任务）'
     updateSendButton()
     setMainTab('chat')
-    setStatus('正在处理 · 点击「停止生成」或按 Esc 可中断当前回合', true)
+    renderDock()
+    setStatus('正在处理 · Enter 排队下一轮，Ctrl+Enter 插话当前工具后，Esc 中断', true)
 
     var turn = createTurn(sceneKey || 'custom', 0)
     turn.startMs = Date.now()
+    var fullAnswer = flow.answer
     var ok = true
+
     try {
-      ok = await executeTurn(run, turn, flow.items)
+      if (typeof options.executor === 'function') {
+        var exRes = await options.executor(run, turn, flow)
+        if (exRes && exRes.cancelled) ok = false
+        else if (exRes && exRes.answerText) fullAnswer = exRes.answerText
+      } else if (flow.planScript) {
+        var pr = await runPlanScenario(run, turn, flow)
+        if (pr && pr.cancelled) ok = false
+        else if (pr && pr.answerText) fullAnswer = pr.answerText
+      } else {
+        ok = await executeTurn(run, turn, flow.items)
+        if (turn.extraSteers.length) {
+          fullAnswer = (turn.rejectedCount > 0 ? flow.partialAnswer : flow.answer) + '\n\n### 插话追加处理\n已在工具安全边界接收并处理你的追加要求：' + turn.extraSteers.map(function (t) { return '「' + t + '」' }).join('、') + '。'
+        } else {
+          fullAnswer = turn.rejectedCount > 0 ? flow.partialAnswer : flow.answer
+        }
+      }
     } catch (err) {
       ok = false
+      state.lastError = (err && (err.stack || err.message)) || String(err)
+      if (typeof console !== 'undefined' && console.error) console.error('[wexora-demo] run failed:', err)
     }
+
     if (run.cancelled || !ok) {
       if (turn.running) {
         var partialText = turn.answerText || '已收到停止指令，当前已完成的工具调用保留在上面展开的过程组中。'
@@ -2189,22 +3476,23 @@
         state.running = false
         state.currentRun = null
       }
+      input.placeholder = state.blank ? '描述你想要构建的内容' : '给智能体发消息'
       updateSendButton()
+      renderDock()
       recomputeStatsFromDom()
       setStatus('已中断本轮生成 · 可继续输入追问或点击「重演当前场景」', false)
       return
     }
 
-    turn.setAnswerMarkdown(turn.rejectedCount > 0 ? flow.partialAnswer : flow.answer)
-    // 打字机流式呈现结论正文（渲染器安全解析 markdown）
+    turn.setAnswerMarkdown(fullAnswer)
     var full = turn.answerText
     var len = 0
     while (len < full.length) {
       if (run.cancelled) break
-      len = Math.min(full.length, len + 16)
+      len = Math.min(full.length, len + 20)
       turn.renderMarkdownText(full.slice(0, len))
       scrollChat(false)
-      if (len < full.length && !(await sleepRun(run, 22))) { run.cancelled = true; break }
+      if (len < full.length && !(await sleepRun(run, 20))) { run.cancelled = true; break }
     }
     if (run.cancelled) {
       if (turn.running) {
@@ -2213,7 +3501,9 @@
         turn.appendTailAndDeliverables(turn.produced, { tps: '58' })
       }
       if (state.currentRun === run) { state.running = false; state.currentRun = null }
+      input.placeholder = state.blank ? '描述你想要构建的内容' : '给智能体发消息'
       updateSendButton()
+      renderDock()
       recomputeStatsFromDom()
       setStatus('已停止生成', false)
       return
@@ -2226,9 +3516,22 @@
     updateContextMeter()
     recomputeStatsFromDom()
     if (state.currentRun === run) { state.running = false; state.currentRun = null }
+    input.placeholder = '给智能体发消息'
     updateSendButton()
-    renderRightPanelIfActive(['deliverables', 'files'])
-    setStatus('已完成本轮回答 · 过程组已自动折叠，可点击展开查看推理与工具行；点文件卡片可在右侧预览', false)
+    renderRightPanelIfActive(['deliverables', 'files', 'changes', 'outline'])
+    renderDock()
+
+    // 队列持久化自动续跑（Enter 排队的消息在当前回合结束后作为下一轮执行）
+    if (state.promptQueue.length > 0) {
+      var nextItem = state.promptQueue.shift()
+      renderDock()
+      setStatus('队列自动推进：开始下一轮（剩余 ' + state.promptQueue.length + ' 条排队消息）', true)
+      setTimeout(function () {
+        if (!state.running) startRun(nextItem.text, nextItem.sceneKey || null, { flowOverride: nextItem.flowOverride, title: nextItem.title })
+      }, 60)
+      return
+    }
+    setStatus('已完成本轮回答 · 可切换过程组右上角三档视图，或在输入框继续追问', false)
   }
 
   function defaultTitleFor(text) {
@@ -2248,7 +3551,7 @@
         { kind: 'reason', text: '收到用户的新指令：「' + text + '」。先拆解目标与验收标准，在本地工作区检索相关上下文，然后执行必要工具并汇总交付。涉及写入或命令执行时严格遵守当前访问模式与审批闸门。' },
         {
           kind: 'tool', tool: {
-            name: 'search', summary: text.slice(0, 48), bodyKind: 'io', mutating: false,
+            name: 'search_text', summary: text.slice(0, 48), bodyKind: 'io', mutating: false,
             input: JSON.stringify({ query: text, scope: 'workspace' }),
             output: '在工作区检索到 5 个相关文件片段，已按相关度排序并去重。\n- src/features/chat/process-group.tsx\n- server/services/agent-loop.ts\n- docs/SECURITY.md',
             ms: 600
@@ -2256,7 +3559,7 @@
         },
         {
           kind: 'tool', tool: {
-            name: 'read', summary: 'docs/SECURITY.md', filePath: 'docs/SECURITY.md', bodyKind: 'read',
+            name: 'read_file', summary: 'docs/SECURITY.md', filePath: 'docs/SECURITY.md', bodyKind: 'read',
             label: 'docs/SECURITY.md', lang: 'md', totalLines: 64,
             lines: [
               { number: 1, text: '# Wexora 本地安全边界' },
@@ -2267,10 +3570,10 @@
         },
         {
           kind: 'tool', tool: {
-            name: 'write', summary: 'notes/' + defaultTitleFor(text).replace(/[\\/:*?"<>|…]/g, '') + '-plan.md', bodyKind: 'diff',
+            name: 'write_file', summary: 'notes/' + defaultTitleFor(text).replace(/[\\/:*?"<>|…]/g, '') + '-plan.md', bodyKind: 'diff',
             filePath: 'notes/' + defaultTitleFor(text).replace(/[\\/:*?"<>|…]/g, '') + '-plan.md', mutating: true, ms: 520,
             input: 'notes/plan.md',
-            reason: '工具 write 请求把执行方案写入工作区 notes 目录',
+            reason: '工具 write_file 请求把执行方案写入工作区 notes 目录',
             diff: [
               { kind: 'path', text: 'notes/plan.md' },
               { kind: 'add', text: '+# 执行计划' },
@@ -2327,6 +3630,7 @@
         it.outputText = spec.bodyKind === 'read' ? (spec.lines || []).map(function (l) { return l.text }).join('\n') : (spec.output || '')
         it.exitCode = spec.exitCode || 0
         turn.refreshTool(it)
+        if (spec.mutating && spec.filePath) turn.recordChange(spec)
         if (spec.produces) {
           var f = registerFile(spec.produces)
           if (turn.produced.indexOf(f) < 0) turn.produced.push(f)
@@ -2342,7 +3646,6 @@
     }
     turn.setAnswerMarkdown(flow.answer)
     turn.finish(false, flow.snapDuration)
-    turn.explicitOpen = false
     turn.refreshGroup()
     turn.appendTailAndDeliverables(turn.produced, { tps: '64' })
     state.ctx.toolsTokens = 960
@@ -2370,6 +3673,10 @@
     state.traceEvents = []
     state.sessionStack = []
     state.producedFiles = []
+    state.promptQueue = []
+    state.steerQueue = []
+    state.deferredCards = []
+    renderDock()
     state.blank = true
     state.scene = 'new'
     state.lastRun = null
@@ -2456,7 +3763,7 @@
     list.scrollTop = keepScrollTop
 
     var foot = el('div', 'wx-modelsel-foot')
-    foot.setAttribute('title', '仅列出在设置中显式添加过的提供方（内置候选需先在设置中添加）')
+    foot.setAttribute('title', '内置目录 12 家提供方 / 32 个模型；Ollama 与 Azure OpenAI 通过自动发现拉取清单')
     var totalModels = 0
     for (var tg = 0; tg < MODEL_GROUPS.length; tg++) totalModels += MODEL_GROUPS[tg].models.length
     foot.appendChild(el('span', '', MODEL_GROUPS.length + ' 个提供方 · ' + totalModels + ' 个模型'))
@@ -2514,6 +3821,7 @@
     var found = findModel(name)
     state.model = found.model.name
     storageSet('wexora-site-model', state.model)
+    if (found.model.contextWindow) { state.ctx.contextWindow = found.model.contextWindow; updateContextMeter() }
     if (modelLabel) modelLabel.textContent = state.model
     closeMenus()
     if (!silent) setStatus('模型已切换为 ' + state.model + (found.model.local ? ' · 本地 Ollama 推理，数据不出本机' : ' · 立即作用于下一回合'), false)
@@ -2620,23 +3928,28 @@
   function buildCommandList() {
     return [
       { label: '多智能体并行调研与决策简报', hint: '/agents', run: function () { selectTab('orchestrate') } },
-      { label: 'Bots 退款工单与超限赔付审批', hint: '/bots', run: function () { selectTab('bots') } },
-      { label: '沙箱探针与审批账本验证', hint: '/sandbox', run: function () { selectTab('tools') } },
+      { label: '计划审批、行批注与 Goal 循环', hint: '/plan', run: function () { selectTab('plan') } },
+      { label: 'Bots 工单协作与审批', hint: '/bots', run: function () { selectTab('bots') } },
+      { label: '沙箱探针与权限审批', hint: '/sandbox', run: function () { selectTab('tools') } },
       { label: '生成 PPT 与 Word 办公交付物', hint: '/office', run: function () { selectTab('office') } },
-      { label: '权限与安全哈希链巡检', hint: '/security', run: function () { selectTab('security') } },
+      { label: '权限与安全 HMAC 哈希链巡检', hint: '/security', run: function () { selectTab('security') } },
+      { label: '上下文一键压缩（/compact）', hint: '/compact', run: function () { runContextCompact() } },
+      { label: '过程显示：简洁（默认收起过程组）', hint: '视图', run: function () { setProcessViewMode('concise') } },
+      { label: '过程显示：含思考（展开思考与工具）', hint: '视图', run: function () { setProcessViewMode('thinking') } },
+      { label: '过程显示：完整过程（展开全部正文）', hint: '视图', run: function () { setProcessViewMode('verbose') } },
       { label: '新建空白会话', hint: '/new', run: function () { newSession() } },
       { label: '打开模板库', hint: '/templates', run: function () { openTemplateModal() } },
       { label: '切换访问模式：仅可查看', hint: 'read-only', run: function () { applyAccessMode('read-only') } },
       { label: '切换访问模式：工作区内修改', hint: 'workspace-write', run: function () { applyAccessMode('workspace-write') } },
       { label: '切换应用预览明暗主题', hint: 'theme', run: function () { toggleAppTheme() } },
-      { label: '打开交付物面板', hint: 'panel', run: function () { openRpTab({ id: 'deliverables', kind: 'deliverables', title: '交付物' }) } }
+      { label: '打开本轮变更审阅', hint: '右栏', run: function () { openRpTab({ id: 'changes', kind: 'changes', title: '变更' }) } },
+      { label: '查看对话大纲', hint: '右栏', run: function () { openRpTab({ id: 'outline', kind: 'outline', title: '对话大纲' }) } }
     ].concat(MODEL_GROUPS.reduce(function (acc, g) {
       return acc.concat(g.models.map(function (m) {
         return { label: '切换模型：' + m.name, hint: g.name, run: function () { applyModel(m.name) } }
       }))
     }, []))
   }
-
   function toggleCmdMenu() {
     if (!cmdMenu) return
     var opening = cmdMenu.hidden
@@ -2858,7 +4171,6 @@
     modal.setAttribute('role', 'dialog')
     modal.setAttribute('aria-modal', 'true')
     modal.setAttribute('aria-label', '回退到此消息之前')
-
     var head = el('div', 'wx-a1-modal__head')
     head.appendChild(el('span', 'wx-a1-modal__title', '回退到此消息之前'))
     var closeB = el('button', 'wx-a1-iconbtn')
@@ -2873,88 +4185,181 @@
     var quote = el('div', 'wx-a1-quote', promptText)
     quote.setAttribute('title', promptText)
     body.appendChild(quote)
+    var kids = Array.prototype.slice.call(chatBox.children)
+    var startIdx = Math.max(0, kids.indexOf(flowItem))
     var counts = countTurnsAfter(flowItem)
-    var options = el('div', 'wx-a1-options')
-    var filesList = el('div', 'wx-a1-files')
-    var mode = 'conversation'
+    // 计算被移除轮次（含本条提问起）与之后的文件变更
+    var removedTurns = []
+    var removedUsers = 0, removedAssistants = 0
+    for (var ri = startIdx; ri < kids.length; ri++) {
+      var fk = kids[ri].getAttribute('data-chat-flow-kind')
+      if (fk === 'user') removedUsers++
+      if (fk === 'assistant-step') removedAssistants++
+      if (fk !== 'user') continue
+      var rb = kids[ri].querySelector('.gdEzaW_bubble')
+      removedTurns.push({ turn: removedTurns.length + 1, text: rb ? rb.textContent : '含工具调用的执行过程', time: nowClock() })
+    }
+    var affectedMap = {}, affectedOrder = []
+    var removedWrappers = []
+    for (var ti = 0; ti < state.turns.length; ti++) {
+      var t = state.turns[ti]
+      var wIdx = kids.indexOf(t.wrapper)
+      if (wIdx < 0 || wIdx < startIdx) continue
+      removedWrappers.push(t.wrapper)
+      for (var ci = 0; ci < (t.changes || []).length; ci++) {
+        var ch = t.changes[ci]
+        if (!affectedMap[ch.path]) { affectedMap[ch.path] = ch; affectedOrder.push(ch.path) }
+      }
+      for (var pi = 0; pi < (t.produced || []).length; pi++) {
+        var pp = t.produced[pi].path
+        if (!affectedMap[pp]) { affectedMap[pp] = { path: pp, status: 'added', added: 1, removed: 0 }; affectedOrder.push(pp) }
+      }
+    }
+    var changedFiles = affectedOrder.map(function (p) { return affectedMap[p] })
+    var filesAvailable = changedFiles.length > 0
+    var mode = filesAvailable ? 'both' : 'conversation'
 
-    var opts = [
-      { id: 'conversation', title: '仅回退对话', desc: '移除之后的 ' + counts.userMessages + ' 条提问、' + counts.assistantMessages + ' 段回复；文件保持现状。' },
-      { id: 'files', title: '仅回退文件', desc: '把本会话产出的交付文件恢复到回合前的快照（演示中以移除交付物记录模拟），对话记录保留。' },
-      { id: 'both', title: '对话与文件一起回退', desc: '回到这条消息发送前的状态：对话上下文和代码文件同时还原（最接近 Claude /rewind）。' }
-    ]
+    var options = el('div', 'wx-a1-options')
+    var dynamicHost = el('div')
     var confirmBtn
-    function renderOptions() {
+    var opts = [
+      { id: 'conversation', title: '仅回退对话' },
+      { id: 'files', title: '仅回退文件' },
+      { id: 'both', title: '对话与文件一起回退' }
+    ]
+    function optDesc(id) {
+      if (id === 'conversation') return '移除之后的 ' + removedUsers + ' 条提问、' + removedAssistants + ' 段回复与 ' + counts.toolCalls + ' 次工具调用；文件保持现状。'
+      if (id === 'files') return filesAvailable ? ('按回合前的文件快照恢复工作区（' + changedFiles.length + ' 个文件有差异）；对话记录保留。') : '当前无可用文件快照。'
+      return '回到这条消息发送前的状态：对话上下文和代码文件同时还原（最接近 Claude /rewind）。'
+    }
+    function badgeFor(ch, m) {
+      if (m === 'conversation') return { kind: 'keep', text: '磁盘保留不动' }
+      if (ch.status === 'added') return { kind: 'del', text: '将删除' }
+      if (ch.status === 'deleted') return { kind: 'add', text: '将找回' }
+      return { kind: 'mod', text: '将恢复' }
+    }
+    function renderAll() {
       clearEl(options)
       for (var i = 0; i < opts.length; i++) {
         (function (o) {
+          var disabled = (o.id !== 'conversation' && !filesAvailable)
           var lab = el('label', 'wx-a1-option')
-          attr(lab, 'data-selected', mode === o.id || undefined)
+          if (mode === o.id) lab.setAttribute('data-selected', 'true')
+          if (disabled) lab.setAttribute('data-disabled', 'true')
           var radio = el('input')
           radio.setAttribute('type', 'radio')
           radio.setAttribute('name', 'wx-rollback-mode')
           radio.checked = mode === o.id
-          radio.addEventListener('change', function () { mode = o.id; renderOptions(); updateConfirmLabel() })
+          radio.disabled = disabled
+          radio.setAttribute('data-mode', o.id)
+          radio.addEventListener('change', function () { if (!disabled) { mode = o.id; renderAll() } })
           var txt = el('span', 'wx-a1-option__text')
           txt.appendChild(el('span', 'wx-a1-option__title', o.title))
-          txt.appendChild(el('span', 'wx-a1-option__desc', o.desc))
+          txt.appendChild(el('span', 'wx-a1-option__desc', optDesc(o.id)))
           lab.appendChild(radio)
           lab.appendChild(txt)
           options.appendChild(lab)
         })(opts[i])
       }
-      clearEl(filesList)
-      if (mode !== 'conversation' && state.producedFiles.length) {
-        filesList.appendChild(el('div', 'wx-a1-files__title', '将处理的文件（' + state.producedFiles.length + '）'))
+      clearEl(dynamicHost)
+      if (mode !== 'files' && removedTurns.length) {
+        var turnsBox = el('div', 'wx-a1-turns')
+        turnsBox.appendChild(el('div', 'wx-a1-turns__title', '将移除的对话轮次（' + removedTurns.length + ' 轮）'))
+        var tl = el('div', 'wx-a1-turns__list')
+        for (var r = 0; r < removedTurns.length; r++) {
+          var tr = el('div', 'wx-a1-turn')
+          tr.setAttribute('title', removedTurns[r].text)
+          tr.appendChild(el('span', 'wx-a1-turn__meta', '第 ' + removedTurns[r].turn + ' 轮 · ' + removedTurns[r].time))
+          tr.appendChild(el('span', 'wx-a1-turn__text', removedTurns[r].text || '含工具调用的执行过程'))
+          tl.appendChild(tr)
+        }
+        turnsBox.appendChild(tl)
+        dynamicHost.appendChild(turnsBox)
+      }
+      if (changedFiles.length) {
+        var artBox = el('div', 'wx-a1-files wx-a1-artifacts')
+        artBox.appendChild(el('div', 'wx-a1-files__title', '产物影响（' + changedFiles.length + '）'))
+        var al = el('div', 'wx-a1-files__list')
+        for (var a = 0; a < changedFiles.length; a++) {
+          var badge = badgeFor(changedFiles[a], mode)
+          var ar = el('div', 'wx-a1-file')
+          ar.setAttribute('title', changedFiles[a].path)
+          var ab = el('span', 'wx-a1-file__badge', badge.text)
+          ab.setAttribute('data-kind', badge.kind)
+          ar.appendChild(ab)
+          ar.appendChild(el('span', 'wx-a1-file__path', changedFiles[a].path))
+          al.appendChild(ar)
+        }
+        artBox.appendChild(al)
+        dynamicHost.appendChild(artBox)
+      }
+      if (mode !== 'conversation' && filesAvailable) {
+        var fBox = el('div', 'wx-a1-files')
+        fBox.appendChild(el('div', 'wx-a1-files__title', '将处理的文件（' + changedFiles.length + '）'))
         var fl = el('div', 'wx-a1-files__list')
-        for (var f = 0; f < state.producedFiles.length; f++) {
+        for (var f = 0; f < changedFiles.length; f++) {
+          var b2 = badgeFor(changedFiles[f], 'files')
           var fr = el('div', 'wx-a1-file')
-          fr.setAttribute('title', state.producedFiles[f])
-          var badge = el('span', 'wx-a1-file__badge', '将恢复')
-          badge.setAttribute('data-kind', 'mod')
-          fr.appendChild(badge)
-          fr.appendChild(el('span', 'wx-a1-file__path', state.producedFiles[f]))
+          var fb = el('span', 'wx-a1-file__badge', b2.text)
+          fb.setAttribute('data-kind', b2.kind)
+          fr.appendChild(fb)
+          fr.appendChild(el('span', 'wx-a1-file__path', changedFiles[f].path))
           fl.appendChild(fr)
         }
-        filesList.appendChild(fl)
+        fBox.appendChild(fl)
+        dynamicHost.appendChild(fBox)
       }
+      updateConfirmLabel()
     }
     function updateConfirmLabel() {
       if (!confirmBtn) return
+      confirmBtn.disabled = (mode !== 'conversation' && !filesAvailable)
       confirmBtn.textContent = mode === 'files' ? '确认回退文件' : mode === 'both' ? '确认一起回退' : '确认回退对话'
+      confirmBtn.setAttribute('data-rollback-confirm', mode)
     }
     body.appendChild(options)
-    body.appendChild(filesList)
+    body.appendChild(dynamicHost)
     body.appendChild(el('div', 'wx-a1-tip', '注意：shell 命令对外部系统产生的副作用（安装依赖、远程接口调用等）不在文件快照范围内。'))
     modal.appendChild(body)
 
     var foot = el('div', 'wx-a1-modal__foot')
     var cancelB = el('button', 'wx-editor-btn', '取消')
     cancelB.setAttribute('type', 'button')
-    confirmBtn = el('button', 'wx-editor-btn wx-a1-danger-btn', '确认回退对话')
+    confirmBtn = el('button', 'wx-editor-btn wx-a1-danger-btn', '确认一起回退')
     confirmBtn.setAttribute('type', 'button')
+    confirmBtn.setAttribute('data-rollback-confirm', mode)
     cancelB.addEventListener('click', function () { removeOverlay(mask) })
     confirmBtn.addEventListener('click', function () {
+      var applyMode = mode
+      confirmBtn.setAttribute('data-rollback-confirm', applyMode)
       if (state.running) interruptRun()
       removeOverlay(mask)
-      if (mode === 'files') {
-        setStatus('已按文件快照恢复工作区文件（演示模式保留对话记录）', false)
-        return
+      // 移除交付物或标记回退文件
+      var touchedPaths = changedFiles.map(function (c) { return c.path })
+      if (applyMode !== 'conversation') {
+        state.producedFiles = state.producedFiles.filter(function (p) { return touchedPaths.indexOf(p) < 0 })
+        for (var t = 0; t < state.turns.length; t++) {
+          var tt = state.turns[t]
+          if (removedWrappers.indexOf(tt.wrapper) < 0) continue
+          for (var c = 0; c < (tt.changes || []).length; c++) tt.changes[c].mark = 'reverted'
+          if (tt.changesHost && tt.changes.length) tt.renderChangesCard()
+        }
       }
-      var kids = Array.prototype.slice.call(chatBox.children)
-      var startRemove = false
-      for (var i = 0; i < kids.length; i++) {
-        if (kids[i] === flowItem) startRemove = true
-        if (startRemove) chatBox.removeChild(kids[i])
+      if (applyMode !== 'files') {
+        for (var k = startIdx; k < kids.length; k++) if (kids[k].parentNode === chatBox) chatBox.removeChild(kids[k])
+        state.turns = state.turns.filter(function (t) { return kids.indexOf(t.wrapper) < 0 || kids.indexOf(t.wrapper) < startIdx })
+        state.traceEvents = state.traceEvents.filter(function (ev) { return !ev.turn || removedWrappers.indexOf(ev.turn.wrapper) < 0 })
+        state.ctx.messageTokens = Math.max(300, Math.round(state.ctx.messageTokens * Math.max(0.15, startIdx / Math.max(1, kids.length))))
+        state.ctx.usedTokens = state.ctx.systemTokens + state.ctx.toolsTokens + state.ctx.messageTokens
+        input.value = promptText
+        updateContextMeter()
       }
-      state.turns = state.turns.filter(function (t) { return kids.indexOf(t.wrapper) >= 0 && kids.indexOf(t.wrapper) < kids.indexOf(flowItem) })
-      state.producedFiles = []
-      if (mode === 'both') state.producedFiles = []
-      input.value = promptText
       updateSendButton()
+      renderDock()
       recomputeStatsFromDom()
+      renderRightPanelIfActive(['deliverables', 'files', 'changes', 'outline'])
       scrollChat(true)
-      setStatus('已回退到此消息之前，原提问已放回输入框，可直接修改或按 Enter 重新发送', false)
+      setStatus(applyMode === 'files' ? '已按文件快照回滚 ' + touchedPaths.length + ' 个文件，对话记录保留' : '已回退到此消息之前' + (applyMode === 'both' ? '并同步还原文件' : '（文件保持磁盘现状）') + '，原提问已放回输入框', false)
       input.focus()
     })
     foot.appendChild(cancelB)
@@ -2962,9 +4367,8 @@
     modal.appendChild(foot)
     mask.appendChild(modal)
     overlaysRoot.appendChild(mask)
-    renderOptions()
+    renderAll()
   }
-
   /* ---------------- 文件预览（右侧标签 / 独立预览弹窗 / 下载） ---------------- */
   function buildFilePreviewContent(file) {
     var wrap = el('div', 'demo-preview-body')
@@ -3297,6 +4701,8 @@
     if (active.kind === 'terminal') { renderTerminalTab(rightBody); return }
     if (active.kind === 'browser') { renderBrowserTab(rightBody); return }
     if (active.kind === 'tools') { renderToolsTab(rightBody); return }
+    if (active.kind === 'changes') { renderChangesTab(rightBody); return }
+    if (active.kind === 'outline') { renderOutlineTab(rightBody); return }
     if (active.kind === 'inspect' && active.item) { rightBody.appendChild(renderInspectPanel(active.item)); return }
     renderGuideTab(rightBody)
   }
@@ -3334,6 +4740,8 @@
     guide.appendChild(guideEntry(guideSvg('deliverable', 20), '交付物', '本会话产出的文件汇总', undefined, false, function () { openRpTab({ id: 'deliverables', kind: 'deliverables', title: '交付物' }) }))
     guide.appendChild(guideEntry(guideSvg('terminal', 20), '新建终端', '在会话工作区运行命令', 'Ctrl + `', true, function () { openRpTab({ id: 'terminal', kind: 'terminal', title: '终端' }) }))
     guide.appendChild(guideEntry(guideSvg('globe', 20), '浏览器', '浏览网页', 'Ctrl + T', false, function () { openRpTab({ id: 'browser', kind: 'browser', title: '浏览器' }) }))
+    guide.appendChild(guideEntry(guideSvg('grid', 20), '变更审阅', '按文件审阅本轮代码改动，支持标记已审或撤回', undefined, false, function () { openRpTab({ id: 'changes', kind: 'changes', title: '变更' }) }))
+    guide.appendChild(guideEntry(guideSvg('compass', 20), '对话大纲', 'Todo 进度、提问时间线与交付物汇总', undefined, false, function () { openRpTab({ id: 'outline', kind: 'outline', title: '对话大纲' }) }))
     guide.appendChild(guideEntry(guideSvg('grid', 20), '更多工具', undefined, undefined, false, function () { openRpTab({ id: 'tools', kind: 'tools', title: '更多工具' }) }))
     host.appendChild(guide)
   }
@@ -3522,18 +4930,18 @@
     host.appendChild(b)
   }
 
+  var demoMcpServers = [
+    { name: 'filesystem-local', desc: '本地 MCP（stdio）· 文件读写受访问模式与路径越界拦截约束', on: true },
+    { name: 'terminal-sandbox', desc: '命令执行沙箱 · Windows Job Object + 受限令牌隔离', on: true },
+    { name: 'mcp-docs-remote', desc: '远程 MCP（Streamable HTTP + OAuth2 PKCE）· 工具白名单过滤', on: false },
+    { name: 'office-suite', desc: '内置 office_write / document_ingest / sheet_calc 办公工具族', on: true },
+    { name: 'custom-http-ops', desc: '声明式 HTTP 自定义工具 · {{args.key}} 参数与 $ref 凭据引用', on: true }
+  ]
   function renderToolsTab(host) {
     var wrap = el('div')
     wrap.setAttribute('style', 'padding:12px;display:flex;flex-direction:column;gap:8px')
-    wrap.appendChild(el('div', 'wxrp-filesGroup', '已连接的 MCP 与技能'))
-    var items = [
-      { name: 'filesystem-local', desc: '本地工作区文件读写 · 受访问模式约束', on: true },
-      { name: 'terminal-sandbox', desc: 'PowerShell / Bash 沙箱执行 · Job Object 隔离', on: true },
-      { name: 'connector-gmail', desc: '邮件连接器 · 读取与草拟（发送需审批）', on: state.scene === 'bots' },
-      { name: 'office-suite', desc: 'PPT / Word / Excel 原生文档生成', on: state.scene === 'office' },
-      { name: 'web-search', desc: '联网检索与网页抓取', on: true }
-    ]
-    for (var i = 0; i < items.length; i++) {
+    wrap.appendChild(el('div', 'wxrp-filesGroup', 'MCP 服务与工具来源（stdio / http / sse）'))
+    for (var i = 0; i < demoMcpServers.length; i++) {
       (function (it) {
         var row = el('button', 'wxrp-fileRow')
         row.setAttribute('type', 'button')
@@ -3549,74 +4957,430 @@
           it.on = !it.on
           clearEl(host)
           renderToolsTab(host)
-          setStatus('MCP 工具「' + it.name + '」已' + (it.on ? '启用' : '停用'), false)
+          setStatus('「' + it.name + '」已' + (it.on ? '启用（工具以 mcp__<server>__<tool> 注入）' : '停用'), false)
         })
         wrap.appendChild(row)
-      })(items[i])
+      })(demoMcpServers[i])
+    }
+    wrap.appendChild(el('div', 'wxrp-filesGroup', '会话审阅视图'))
+    var links = [
+      { t: '变更', d: '单轮 / 累计净变更范围、行级批注与文件接受或撤销', id: 'changes', kind: 'changes' },
+      { t: '对话大纲', d: '当前 Todo 进度、提问时间线跳转与交付物汇总', id: 'outline', kind: 'outline', title: '对话大纲' }
+    ]
+    for (var j = 0; j < links.length; j++) {
+      (function (lk) {
+        var b = el('button', 'wxrp-fileRow')
+        b.setAttribute('type', 'button')
+        var l = el('span')
+        l.setAttribute('style', 'flex:1;min-width:0;display:flex;flex-direction:column;gap:2px')
+        l.appendChild(el('span', 'wxrp-fileName', lk.t))
+        l.appendChild(el('span', 'wxrp-fileMeta', lk.d))
+        b.appendChild(l)
+        b.appendChild(el('span', 'wxrp-fileMeta', '打开 →'))
+        b.addEventListener('click', function () { openRpTab({ id: lk.id, kind: lk.kind, title: lk.title || lk.t }) })
+        wrap.appendChild(b)
+      })(links[j])
     }
     host.appendChild(wrap)
   }
 
-  /* ---------------- 上下文计量环（ContextMeter JObwrW_） ---------------- */
+  /* ---------------- 右栏：变更审阅（对齐 changes-tab.tsx） ---------------- */
+  function collectSessionChanges(scope, selectedTurnIdx) {
+    var map = {}, order = []
+    for (var i = 0; i < state.turns.length; i++) {
+      var t = state.turns[i]
+      if (scope === 'turn' && selectedTurnIdx !== null && i !== selectedTurnIdx) continue
+      for (var j = 0; j < (t.changes || []).length; j++) {
+        var c = t.changes[j]
+        if (!map[c.path]) { map[c.path] = { path: c.path, status: c.status, added: 0, removed: 0, diff: c.diff || [], mark: c.mark || '', refs: [c] }; order.push(c.path) }
+        var m = map[c.path]
+        m.added += c.added || 0
+        m.removed += c.removed || 0
+        if (c.diff && c.diff.length) m.diff = c.diff
+        if (c.mark) m.mark = c.mark
+      }
+    }
+    return order.map(function (p) { return map[p] })
+  }
+  var changesTabScope = 'all'
+  var changesTabTurnIdx = null
+  function renderChangesTab(host) {
+    var root = el('div', 'wx-changes-tab')
+    root.setAttribute('data-wexora-changes', '')
+    var toolbar = el('div', 'wx-changes-tab__toolbar')
+    var scopes = el('div', 'wx-changes-tab__scopes')
+    scopes.setAttribute('role', 'group')
+    scopes.setAttribute('aria-label', '变更范围')
+    var bTurn = el('button', '', '单轮')
+    bTurn.setAttribute('type', 'button')
+    if (changesTabScope === 'turn') bTurn.setAttribute('data-active', 'true')
+    bTurn.addEventListener('click', function () { changesTabScope = 'turn'; if (changesTabTurnIdx === null) changesTabTurnIdx = Math.max(0, state.turns.length - 1); renderChangesTab(host) })
+    var bAll = el('button', '', '累计净变更')
+    bAll.setAttribute('type', 'button')
+    if (changesTabScope === 'all') bAll.setAttribute('data-active', 'true')
+    bAll.addEventListener('click', function () { changesTabScope = 'all'; renderChangesTab(host) })
+    scopes.appendChild(bTurn); scopes.appendChild(bAll)
+    toolbar.appendChild(scopes)
+    if (changesTabScope === 'turn' && state.turns.length > 0) {
+      var sel = el('select', 'wx-changes-tab__turnSelect')
+      sel.setAttribute('aria-label', '单轮')
+      if (changesTabTurnIdx === null || changesTabTurnIdx >= state.turns.length) changesTabTurnIdx = state.turns.length - 1
+      for (var ti = 0; ti < state.turns.length; ti++) {
+        var opt = el('option', '', '第 ' + (ti + 1) + ' 轮')
+        opt.value = String(ti)
+        if (ti === changesTabTurnIdx) opt.selected = true
+        sel.appendChild(opt)
+      }
+      sel.addEventListener('change', function () { changesTabTurnIdx = Number(sel.value) || 0; renderChangesTab(host) })
+      toolbar.appendChild(sel)
+    }
+    var sp = el('span', 'wx-codecard-spacer')
+    toolbar.appendChild(sp)
+    var files = collectSessionChanges(changesTabScope, changesTabScope === 'turn' ? changesTabTurnIdx : null)
+    var reviewed = files.filter(function (f) { return f.mark === 'accepted' }).length
+    var markAllB = el('button', 'wx-codecard-btn', reviewed === files.length && files.length > 0 ? '重置审阅' : '全部标为已审')
+    markAllB.setAttribute('type', 'button')
+    markAllB.disabled = files.length === 0
+    markAllB.addEventListener('click', function () {
+      var nextMark = (reviewed === files.length && files.length > 0) ? '' : 'accepted'
+      for (var k = 0; k < files.length; k++) for (var r = 0; r < files[k].refs.length; r++) files[k].refs[r].mark = nextMark
+      renderChangesTab(host)
+    })
+    toolbar.appendChild(markAllB)
+    root.appendChild(toolbar)
+
+    var meta = el('div', 'wx-changes-tab__meta')
+    var cntSpan = el('span')
+    var st = el('strong', '', String(files.length))
+    cntSpan.appendChild(st)
+    cntSpan.appendChild(document.createTextNode(' 个文件'))
+    meta.appendChild(cntSpan)
+    var totA = 0, totD = 0
+    for (var m0 = 0; m0 < files.length; m0++) { totA += files[m0].added; totD += files[m0].removed }
+    meta.appendChild(el('span', 'wx-diff-badge-add', '+' + totA))
+    meta.appendChild(el('span', 'wx-diff-badge-del', '-' + totD))
+    meta.appendChild(el('span', 'wx-changes-tab__sep', '·'))
+    meta.appendChild(el('span', '', '已审阅 ' + reviewed + '/' + files.length))
+    root.appendChild(meta)
+    root.appendChild(el('div', 'wx-changes-tab__hint', '行级批注跨文件共享，底部汇总一次发回；支持按文件接受或撤销。'))
+
+    var list = el('div', 'wx-changes-tab__list')
+    if (!files.length) list.appendChild(el('div', 'wx-changes-tab__empty', '所选范围暂无文件变更'))
+    for (var fi = 0; fi < files.length; fi++) {
+      (function (f) {
+        var sec = el('section', 'wx-changes-tab__file')
+        var head = el('div', 'wx-changes-tab__fileHead')
+        head.setAttribute('style', 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;width:100%')
+        head.appendChild(el('span', 'wx-turnchanges__status', f.status === 'added' ? '新增' : f.status === 'deleted' ? '删除' : '修改'))
+        head.querySelector('.wx-turnchanges__status').setAttribute('data-status', f.status)
+        head.appendChild(el('span', 'wx-turnchanges__path', f.path))
+        head.appendChild(el('span', 'wx-diff-badge-add', '+' + f.added))
+        head.appendChild(el('span', 'wx-diff-badge-del', '-' + f.removed))
+        if (f.mark) {
+          var pill = el('span', 'wx-review-pill', f.mark === 'accepted' ? '已审' : '已撤')
+          pill.setAttribute('data-mark', f.mark)
+          head.appendChild(pill)
+        }
+        var openB = el('button', 'wx-codecard-btn', '打开文件')
+        openB.setAttribute('type', 'button')
+        openB.addEventListener('click', function () { openFilePathInPanel(f.path) })
+        head.appendChild(openB)
+        var revB = el('button', 'wx-codecard-btn', f.mark === 'accepted' ? '重置审阅' : '标为已审')
+        revB.setAttribute('type', 'button')
+        revB.addEventListener('click', function () {
+          var nm = f.mark === 'accepted' ? '' : 'accepted'
+          for (var x = 0; x < f.refs.length; x++) f.refs[x].mark = nm
+          renderChangesTab(host)
+        })
+        head.appendChild(revB)
+        sec.appendChild(head)
+        list.appendChild(sec)
+      })(files[fi])
+    }
+    root.appendChild(list)
+    clearEl(host)
+    host.appendChild(root)
+  }
+
+  /* ---------------- 右栏：对话大纲（对齐 OutlineTab.tsx） ---------------- */
+  function renderOutlineTab(host) {
+    var wrap = el('div', 'wxrp-outline')
+    wrap.setAttribute('data-wexora-outline', '')
+    // 1. Todo 卡
+    var todoCard = el('section', 'wxol-card')
+    var todos = []
+    if (state.scene === 'plan') {
+      todos = [
+        { content: '确认 TTL 与客户端约束（提问卡）', status: 'completed' },
+        { content: '提交计划提案并完成审批 / 批注修订', status: 'completed' },
+        { content: '按批准步骤改造 TokenSigner 与轮换存储', status: 'in_progress' },
+        { content: 'Goal 循环回归测试直至通过', status: 'pending' }
+      ]
+    } else if (state.turns.length > 0) {
+      todos = [
+        { content: '检索与核对工作区上下文', status: 'completed' },
+        { content: state.blank ? '拆解并执行用户任务' : (state.crumbs[0] ? state.crumbs[0].label : '执行核心工具任务'), status: state.running ? 'in_progress' : 'completed' },
+        { content: '汇总交付物与验证结果', status: state.running ? 'pending' : 'completed' }
+      ]
+    }
+    var doneN = todos.filter(function (t) { return t.status === 'completed' }).length
+    var pct = todos.length ? Math.round(doneN * 100 / todos.length) : 0
+    var headB = el('button', 'wxol-cardHead wxol-cardHeadBtn')
+    headB.setAttribute('type', 'button')
+    headB.setAttribute('aria-expanded', 'true')
+    headB.appendChild(el('span', 'wxol-cardTitle', '当前 Todo 进度'))
+    if (todos.length) headB.appendChild(el('span', 'wxol-countPill', doneN + '/' + todos.length))
+    headB.appendChild(el('span', 'wxol-chevron', '▾'))
+    todoCard.appendChild(headB)
+    if (todos.length) {
+      var track = el('div', 'wxol-progressTrack')
+      track.setAttribute('aria-hidden', 'true')
+      var bar = el('div', 'wxol-progressBar')
+      bar.style.width = pct + '%'
+      track.appendChild(bar)
+      todoCard.appendChild(track)
+      var ul = el('ul', 'wxol-todoList')
+      for (var i = 0; i < todos.length; i++) {
+        var li = el('li', 'wxol-todoItem')
+        li.setAttribute('data-status', todos[i].status)
+        li.appendChild(el('span', 'wxol-todoIcon', todos[i].status === 'completed' ? '✓' : todos[i].status === 'in_progress' ? '◐' : '○'))
+        li.appendChild(el('span', 'wxol-todoText', todos[i].content))
+        ul.appendChild(li)
+      }
+      todoCard.appendChild(ul)
+    } else todoCard.appendChild(el('div', 'wxol-emptyLine', '当前会话暂无任务清单'))
+    wrap.appendChild(todoCard)
+
+    // 2. 提问时间线
+    var sec = el('section', 'wxol-outlineSection')
+    var tlHead = el('div', 'wxol-cardHead wxol-timelineHead')
+    var userNodes = []
+    for (var n = 0; n < chatBox.children.length; n++) if (chatBox.children[n].getAttribute('data-chat-flow-kind') === 'user') userNodes.push(chatBox.children[n])
+    var titleSp = el('span', 'wxol-cardTitle', '提问时间线')
+    if (userNodes.length) titleSp.appendChild(el('span', 'wxol-headTotal', String(userNodes.length)))
+    tlHead.appendChild(titleSp)
+    var latestB = el('button', 'wxol-miniBtn', '最新')
+    latestB.setAttribute('type', 'button')
+    latestB.disabled = userNodes.length === 0
+    tlHead.appendChild(latestB)
+    sec.appendChild(tlHead)
+    var search = el('input', 'wxol-search')
+    search.setAttribute('type', 'search')
+    search.setAttribute('placeholder', '筛选提问内容或输入 #序号')
+    sec.appendChild(search)
+    var scrollBox = el('div', 'wxol-timelineScroll')
+    sec.appendChild(scrollBox)
+    function drawTimeline() {
+      clearEl(scrollBox)
+      var q = search.value.trim()
+      var items = []
+      for (var u = 0; u < userNodes.length; u++) {
+        var bub = userNodes[u].querySelector('.gdEzaW_bubble')
+        var txt = bub ? bub.textContent : ''
+        if (q) {
+          if (q.charAt(0) === '#' && '#' + (u + 1) !== q) continue
+          if (q.charAt(0) !== '#' && txt.toLowerCase().indexOf(q.toLowerCase()) < 0) continue
+        }
+        items.push({ node: userNodes[u], idx: u, text: txt })
+      }
+      if (!items.length) { scrollBox.appendChild(el('div', 'wxol-emptyLine', q ? '没有匹配的提问' : '暂无提问记录')); return }
+      var tl = el('div', 'wxol-timeline')
+      for (var k = 0; k < items.length; k++) {
+        (function (it) {
+          var btn = el('button', 'wxol-item')
+          btn.setAttribute('type', 'button')
+          btn.setAttribute('data-seq', String(it.idx + 1))
+          btn.setAttribute('title', '点击在对话中定位此提问')
+          var meta = el('span', 'wxol-itemMeta')
+          meta.appendChild(el('span', 'wxol-itemIndex', '#' + (it.idx + 1)))
+          meta.appendChild(el('span', 'wxol-itemTurn', '第 ' + (it.idx + 1) + ' 轮'))
+          btn.appendChild(meta)
+          btn.appendChild(el('span', 'wxol-itemText', it.text))
+          btn.addEventListener('click', function () {
+            var all = tl.querySelectorAll('.wxol-item')
+            for (var a = 0; a < all.length; a++) all[a].classList.remove('is-active')
+            btn.classList.add('is-active')
+            if (it.node.scrollIntoView) it.node.scrollIntoView({ block: 'center', behavior: 'smooth' })
+            var targetBub = it.node.querySelector('.gdEzaW_bubble') || it.node
+            targetBub.classList.add('demo-outline-flash')
+            setTimeout(function () { targetBub.classList.remove('demo-outline-flash') }, 1600)
+            setStatus('已定位到第 ' + (it.idx + 1) + ' 轮提问', false)
+          })
+          tl.appendChild(btn)
+        })(items[k])
+      }
+      scrollBox.appendChild(tl)
+    }
+    search.addEventListener('input', drawTimeline)
+    latestB.addEventListener('click', function () { scrollBox.scrollTop = scrollBox.scrollHeight || 0 })
+    drawTimeline()
+    wrap.appendChild(sec)
+
+    // 3. 交付物汇总
+    var dCard = el('section', 'wxol-card')
+    var dHead = el('div', 'wxol-cardHead')
+    dHead.appendChild(el('span', 'wxol-cardTitle', '交付物汇总'))
+    if (state.producedFiles.length) {
+      dHead.appendChild(el('span', 'wxol-countPill', String(state.producedFiles.length)))
+      var allB = el('button', 'wxol-linkBtn', '全部 →')
+      allB.setAttribute('type', 'button')
+      allB.addEventListener('click', function () { openRpTab({ id: 'deliverables', kind: 'deliverables', title: '交付物' }) })
+      dHead.appendChild(allB)
+    }
+    dCard.appendChild(dHead)
+    if (!state.producedFiles.length) dCard.appendChild(el('div', 'wxol-emptyLine', '暂无产出文件'))
+    else {
+      var fl = el('div', 'wxol-fileList')
+      for (var f = 0; f < Math.min(6, state.producedFiles.length); f++) {
+        (function (p) {
+          var fr = el('button', 'wxol-fileRow')
+          fr.setAttribute('type', 'button')
+          fr.setAttribute('title', p)
+          fr.appendChild(el('span', 'wxol-fileDot'))
+          fr.appendChild(el('span', 'wxol-fileName', p.split('/').pop()))
+          fr.addEventListener('click', function () { openFilePathInPanel(p) })
+          fl.appendChild(fr)
+        })(state.producedFiles[f])
+      }
+      dCard.appendChild(fl)
+    }
+    wrap.appendChild(dCard)
+    clearEl(host)
+    host.appendChild(wrap)
+  }
+
+  /* ---------------- 上下文占用弹层 + 一键压缩（对齐 context-compact.tsx .wx-ctx*） ---------------- */
+  function formatTokenCount(tokens) {
+    var n = Math.max(0, Math.round(tokens || 0))
+    if (n < 1000) return String(n)
+    if (n < 1000000) { var v = (n / 1000).toFixed(1); return (v.slice(-2) === '.0' ? v.slice(0, -2) : v) + 'k' }
+    var m = (n / 1000000).toFixed(2)
+    return m.replace(/\.0+$|(\.[0-9])0$/, '$1') + 'M'
+  }
+  var ctxCompactTimer = null
+  function syncCtxTrigger(pct) {
+    if (!ctxTrigger) return
+    var high = pct >= 75
+    ctxTrigger.className = high ? 'wx-ctx__trigger wx-ctx__trigger--warn' : 'wx-ctx__trigger'
+    ctxTrigger.setAttribute('aria-label', '上下文占用与压缩')
+    ctxTrigger.setAttribute('title', '查看上下文构成 / 一键压缩（/compact）')
+    clearEl(ctxTrigger)
+    if (high) ctxTrigger.appendChild(el('span', 'wx-ctx__chiptext', '压缩'))
+    else {
+      var svg = svgEl('svg', { viewBox: '0 0 16 16', width: 15, height: 15, fill: 'none', 'aria-hidden': 'true' })
+      svg.appendChild(svgEl('path', { d: 'M6.2 2.2v3.4H2.8M13.2 9.8H9.8v4M3.1 6.2l2.6-2.6M9.6 12.4l2.5-2.5', stroke: 'currentColor', 'stroke-width': 1.35, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }))
+      ctxTrigger.appendChild(svg)
+    }
+  }
   function updateContextMeter() {
     var c = state.ctx
     var pct = Math.max(0, Math.min(100, Math.round(c.usedTokens * 100 / c.contextWindow)))
-    if (pct === 0 && c.usedTokens > 0) pct = 1
-    if (ctxRing) {
-      var circ = 2 * Math.PI * 5.5
-      ctxRing.setAttribute('stroke-dasharray', (circ * pct / 100).toFixed(2) + ' ' + circ.toFixed(4))
-    }
-    if (ctxTrigger) ctxTrigger.setAttribute('aria-label', '上下文已用 ' + pct + '%')
+    syncCtxTrigger(pct)
     if (ctxPanel && !ctxPanel.hidden) renderContextPanel(pct)
   }
   function renderContextPanel(pct) {
     if (!ctxPanel) return
     clearEl(ctxPanel)
     var c = state.ctx
-    var head = el('div', 'JObwrW_header')
-    head.appendChild(el('span', 'JObwrW_headline', '上下文已用'))
-    head.appendChild(el('span', 'JObwrW_percent', pct + '%'))
-    head.appendChild(el('span', 'JObwrW_figures', '~' + formatTokens(c.usedTokens) + ' / ' + formatTokens(c.contextWindow)))
-    ctxPanel.appendChild(head)
-    var total = Math.max(1, c.systemTokens + c.toolsTokens + c.messageTokens)
-    var segs = [
-      { key: 'system', cls: 'JObwrW_colorSystem', label: '系统提示词', val: c.systemTokens, w: pct * c.systemTokens / total },
-      { key: 'tools', cls: 'JObwrW_colorTools', label: '工具', val: c.toolsTokens, w: pct * c.toolsTokens / total },
-      { key: 'msg', cls: 'JObwrW_colorMessages', label: '对话消息', val: c.messageTokens, w: pct * c.messageTokens / total }
+    var userTok = Math.min(c.messageTokens, state.lastPromptTokens || 180)
+    var historyTok = Math.max(0, c.messageTokens - userTok)
+    var rows = [
+      { key: 'system', label: '系统提示与规则', tokens: c.systemTokens, color: 'var(--dsw-static-neutral-bluish-400, #979da6)' },
+      { key: 'tools', label: '工具定义', tokens: c.toolsTokens, color: '#a78bfa' },
+      { key: 'history', label: '对话历史与摘要', tokens: historyTok, color: 'var(--dsw-static-blue-450, #4d93f8)' },
+      { key: 'user', label: '本轮用户输入', tokens: userTok, color: 'var(--dsw-static-green-400, #4ed17e)' }
     ]
-    var bar = el('div', 'JObwrW_bar')
-    for (var i = 0; i < segs.length; i++) {
-      var seg = el('div', 'JObwrW_segment ' + segs[i].cls)
-      seg.setAttribute('style', 'width:' + segs[i].w.toFixed(2) + '%')
+    var head = el('div', 'wx-ctx__head')
+    head.appendChild(el('span', 'wx-ctx__title', '上下文占用'))
+    head.appendChild(el('span', 'wx-ctx__percent', pct + '%'))
+    ctxPanel.appendChild(head)
+    var fig = el('div', 'wx-ctx__figures')
+    fig.appendChild(document.createTextNode(formatTokenCount(c.usedTokens) + ' / ' + (c.contextWindow > 0 ? formatTokenCount(c.contextWindow) : '—') + ' tokens'))
+    fig.appendChild(el('span', 'wx-ctx__est', '估算'))
+    ctxPanel.appendChild(fig)
+    var bar = el('div', 'wx-ctx__bar')
+    bar.setAttribute('aria-hidden', 'true')
+    for (var i = 0; i < rows.length; i++) {
+      var seg = el('span', 'wx-ctx__seg')
+      var w = c.usedTokens > 0 ? Math.min(100, rows[i].tokens * 100 / c.usedTokens) : 0
+      seg.setAttribute('style', 'width:' + w.toFixed(2) + '%;background:' + rows[i].color)
       bar.appendChild(seg)
     }
     ctxPanel.appendChild(bar)
-    var dl = el('dl', 'JObwrW_rows')
-    for (var r = 0; r < segs.length; r++) {
-      var row = el('div', 'JObwrW_row')
+    var dl = el('dl', 'wx-ctx__rows')
+    for (var r = 0; r < rows.length; r++) {
+      var row = el('div', 'wx-ctx__row')
       var dt = el('dt')
-      var sw = el('span', 'JObwrW_swatch ' + segs[r].cls)
+      var sw = el('span', 'wx-ctx__swatch')
+      sw.setAttribute('style', 'background:' + rows[r].color)
       sw.setAttribute('aria-hidden', 'true')
       dt.appendChild(sw)
-      dt.appendChild(document.createTextNode(segs[r].label))
+      dt.appendChild(document.createTextNode(rows[r].label))
       row.appendChild(dt)
-      row.appendChild(el('dd', '', '~' + formatTokens(segs[r].val)))
+      row.appendChild(el('dd', '', formatTokenCount(rows[r].tokens)))
       dl.appendChild(row)
     }
     ctxPanel.appendChild(dl)
+    ctxPanel.appendChild(el('div', 'wx-ctx__threshold', '达到约 ' + formatTokenCount(Math.round(c.contextWindow * 0.8)) + ' tokens'))
+    ctxPanel.appendChild(el('div', 'wx-ctx__tip', '压缩只折叠模型上下文，不删聊天记录；也可在输入框输入 /compact。'))
+    if (state.compactNotice) ctxPanel.appendChild(el('div', 'wx-ctx__notice', state.compactNotice))
+    if (state.compactError) ctxPanel.appendChild(el('div', 'wx-ctx__error', state.compactError))
+    var foot = el('div', 'wx-ctx__foot')
+    var btn = el('button', 'wx-editor-btn wx-editor-btn--primary', state.compacting ? '正在压缩…' : '一键压缩（/compact）')
+    btn.setAttribute('type', 'button')
+    btn.disabled = !!state.compacting || !!state.running
+    btn.setAttribute('data-action-compact', 'run')
+    btn.addEventListener('click', function (e) { e.stopPropagation(); runContextCompact() })
+    foot.appendChild(btn)
+    ctxPanel.appendChild(foot)
+    if (state.running) ctxPanel.appendChild(el('div', 'wx-ctx__tip', '当前回合运行中，结束后即可压缩。'))
+  }
+  function runContextCompact() {
+    if (state.compacting) return
+    if (state.running) {
+      if (ctxPanel) { ctxPanel.hidden = false; state.compactNotice = ''; updateContextMeter() }
+      if (ctxTrigger) ctxTrigger.setAttribute('aria-expanded', 'true')
+      setStatus('当前回合运行中，结束后即可压缩。', false)
+      return
+    }
+    state.compacting = true
+    state.compactNotice = ''
+    state.compactError = ''
+    if (ctxPanel) { ctxPanel.hidden = false; renderContextPanel(Math.round(state.ctx.usedTokens * 100 / state.ctx.contextWindow)) }
+    ctxCompactTimer = setTimeout(function () {
+      ctxCompactTimer = null
+      state.compacting = false
+      var before = 0
+      for (var i = 0; i < chatBox.children.length; i++) {
+        var k = chatBox.children[i].getAttribute('data-chat-flow-kind')
+        if (k === 'user' || k === 'assistant-step') before++
+      }
+      before = Math.max(before, state.turns.length * 2)
+      if (before < 4 || state.ctx.messageTokens < 1500) {
+        state.compactNotice = '当前没有可压缩的历史上下文。'
+      } else {
+        var oldTok = state.ctx.messageTokens
+        var summaryChars = Math.max(180, Math.round(oldTok / 5))
+        state.ctx.messageTokens = Math.max(360, Math.round(oldTok * 0.22))
+        state.ctx.usedTokens = state.ctx.systemTokens + state.ctx.toolsTokens + state.ctx.messageTokens
+        state.compactNotice = '已把 ' + before + ' 条历史折叠为摘要（' + summaryChars + ' 字），并已保存回滚检查点。'
+        setStatus('上下文已一键压缩，聊天记录保留完整', false)
+      }
+      updateContextMeter()
+    }, 380)
   }
   function toggleContextPanel() {
     if (!ctxPanel) return
     var opening = ctxPanel.hidden
     closeMenus()
     if (opening) {
-      var pct = Math.max(1, Math.round(state.ctx.usedTokens * 100 / state.ctx.contextWindow))
+      state.compactNotice = ''
+      state.compactError = ''
       ctxPanel.hidden = false
       ctxTrigger.setAttribute('aria-expanded', 'true')
-      renderContextPanel(pct)
+      updateContextMeter()
     }
   }
-
   /* ---------------- 主题与场景切换 ---------------- */
   function toggleAppTheme() {
     if (!appDemo) return
@@ -3641,6 +5405,9 @@
     state.producedFiles = []
     state.sessionStack = []
     state.pendingApproval = null
+    state.promptQueue = []
+    state.steerQueue = []
+    renderDock()
     state.ctx.systemTokens = 1820
     state.ctx.toolsTokens = 960
     state.ctx.messageTokens = 340
@@ -3694,32 +5461,43 @@
     else input.focus()
   }
 
-  function sendFromInput() {
+  function sendFromInput(mode) {
+    mode = mode || 'queue'
     var text = input ? input.value.trim() : ''
     if (!text) {
       if (state.running) interruptRun()
       return
     }
+    if (text.charAt(0) === '/') {
+      var sl = text.toLowerCase()
+      if (sl.indexOf('/compact') === 0) {
+        input.value = ''; input.style.height = 'auto'; updateSendButton()
+        runContextCompact()
+        return
+      }
+      if (!state.running) {
+        if (sl.indexOf('/plan') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('plan'); return }
+        if (sl.indexOf('/agents') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('orchestrate'); return }
+        if (sl.indexOf('/bots') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('bots'); return }
+        if (sl.indexOf('/tools') === 0 || sl.indexOf('/sandbox') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('tools'); return }
+        if (sl.indexOf('/office') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('office'); return }
+        if (sl.indexOf('/security') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('security'); return }
+        if (sl.indexOf('/new') === 0 || sl.indexOf('/clear') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); newSession(); return }
+      }
+    }
     if (state.running) {
-      setStatus('智能体正在运行中，可先点击蓝色停止按钮中断后再发送新消息', false)
+      input.value = ''
+      input.style.height = 'auto'
+      updateSendButton()
+      if (mode === 'steer') enqueueSteer(text)
+      else enqueuePrompt(text)
       return
     }
     input.value = ''
     input.style.height = 'auto'
     updateSendButton()
+    state.lastPromptTokens = Math.max(60, Math.round(text.length * 0.8))
 
-    // 斜杠命令直接触发对应动作
-    if (text.charAt(0) === '/') {
-      var sl = text.toLowerCase()
-      if (sl.indexOf('/agents') === 0) return void selectTab('orchestrate')
-      if (sl.indexOf('/bots') === 0) return void selectTab('bots')
-      if (sl.indexOf('/tools') === 0) return void selectTab('tools')
-      if (sl.indexOf('/office') === 0) return void selectTab('office')
-      if (sl.indexOf('/security') === 0) return void selectTab('security')
-      if (sl.indexOf('/new') === 0 || sl.indexOf('/clear') === 0) return void newSession()
-    }
-
-    // 关键词强匹配则运行对应精编场景；否则按用户原文生成专属执行流
     var dyn = buildDynamicFlow(text)
     var matchedKey = null
     for (var k in FLOWS) if (FLOWS[k] === dyn) matchedKey = k
@@ -3731,7 +5509,6 @@
       startRun(text, null, { flowOverride: dyn, title: defaultTitleFor(text) })
     }
   }
-
   /* ---------------- 事件绑定与初始化 ---------------- */
   function bindStaticEvents() {
     if (!appDemo) return
@@ -3778,7 +5555,8 @@
       input.addEventListener('keydown', function (e) {
         if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
           e.preventDefault()
-          sendFromInput()
+          if (e.ctrlKey || e.metaKey) sendFromInput('steer')
+          else sendFromInput('queue')
         }
       })
     }
@@ -3898,6 +5676,8 @@
     renderAccessMenu()
     bindStaticEvents()
     renderSnapshot('orchestrate', false)
+    renderDock()
+    updateContextMeter()
   })()
 
   // 测试与调试钩子（不影响页面交互）
@@ -3913,7 +5693,22 @@
       interruptRun: interruptRun,
       newSession: newSession,
       openTemplateModal: openTemplateModal,
-      openRiskModal: openRiskModal
+      openRiskModal: openRiskModal,
+      selectTab: selectTab,
+      sendFromInput: sendFromInput,
+      setProcessViewMode: setProcessViewMode,
+      runContextCompact: runContextCompact,
+      toggleContextPanel: toggleContextPanel,
+      updateContextMeter: updateContextMeter,
+      openRpTab: openRpTab,
+      renderRightPanel: renderRightPanel,
+      openRollbackModal: openRollbackModal,
+      buildCommandList: buildCommandList,
+      buildDynamicFlow: buildDynamicFlow,
+      MODEL_GROUPS: MODEL_GROUPS,
+      PRESETS: PRESETS,
+      FLOWS: FLOWS,
+      stateRef: state
     }
   }
 
