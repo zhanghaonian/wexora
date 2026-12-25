@@ -24,7 +24,7 @@
         }
       })()
     </script>
-    <link rel="stylesheet" href="./styles.css?v=3d82aaa" />
+    <link rel="stylesheet" href="./styles.css?v=ux2" />
   </head>
   <body>
     <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
@@ -61,6 +61,7 @@
       <symbol id="wx-i-file" viewBox="0 0 16 16"><path d="M4 2h5l3 3v9H4V2Z"/><path d="M9 2v3h3"/></symbol>
       <symbol id="wx-i-terminal" viewBox="0 0 16 16"><rect x="2" y="2.6" width="12" height="10.8" rx="1.6"/><path d="m4.8 6.2 2 1.8-2 1.8M8.4 10h2.8"/></symbol>
       <symbol id="wx-i-refresh" viewBox="0 0 16 16"><path d="M13 7.2A5 5 0 1 0 11.4 12M13 3.6v3.6H9.4"/></symbol>
+      <symbol id="wx-i-plus" viewBox="0 0 16 16"><path d="M8 3.2v9.6M3.2 8h9.6"/></symbol>
     </svg>
 
     <!-- ============================================================== 顶栏 -->
@@ -176,7 +177,6 @@
                 <!-- 中央对话列 -->
                 <div class="app-main">
                   <div class="app-main-head">
-                    <button type="button" class="wx-hdr-layout__btn" id="btn-sidebar-toggle" data-action="toggle-sidebar" title="切换左栏" aria-label="切换左栏"><svg class="wx-ic"><use href="#wx-i-panel-left"/></svg></button>
                     <span class="app-session-title" id="app-session-title">Fix ACME-412: EU promo tax</span>
                     <button type="button" class="wx-mode-chip" id="app-preset-chip" data-action="preset-menu" title="切换 Agent 预设" aria-haspopup="menu" aria-expanded="false"><svg class="wx-ic"><use href="#wx-i-spark"/></svg><span>默认助手</span><svg class="wx-ic wx-ic-xs"><use href="#wx-i-chevron-down"/></svg></button>
                     <span class="app-titlebar-spacer"></span>
@@ -188,7 +188,15 @@
                     </span>
                   </div>
 
+                  <div class="app-tour" id="app-tour">
+                    <span class="app-tour__badge">交互指引</span>
+                    <span>点下方快捷提问 → 展开「思考」与工具行 → 在审批卡点允许 → 点交付物「查看」预览</span>
+                    <button type="button" class="app-tour__close" data-action="dismiss-tour" aria-label="关闭指引">×</button>
+                  </div>
+
                   <div class="app-chat" id="app-chat" role="log" aria-live="polite"></div>
+
+                  <div class="app-promptbar" id="app-promptbar" aria-label="快捷提问"></div>
 
                   <div class="app-composer" id="app-composer">
                     <div class="app-composer-input-row">
@@ -228,6 +236,7 @@
                     <button type="button" data-panel="deliverables">交付物</button>
                     <button type="button" data-panel="terminal">终端</button>
                     <button type="button" data-panel="browser">浏览器</button>
+                    <button type="button" class="wxrp-close" data-action="toggle-right" title="关闭右侧面板" aria-label="关闭右侧面板">×</button>
                   </div>
                   <div class="wxrp-body" id="app-right-body"></div>
                 </aside>
@@ -450,6 +459,6 @@
       </div>
     </div>
 
-    <script src="./app.js?v=3d82aaa" defer></script>
+    <script src="./app.js?v=ux2" defer></script>
   </body>
 </html>

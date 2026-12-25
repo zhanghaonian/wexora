@@ -124,6 +124,9 @@
     activeProc: null,
     activeToolRows: [],
     deliverables: [],
+    sessions: {},
+    lastQuestion: '',
+    tourDismissed: storageGet('wexora-site-tour', '') === '1',
     terminalLines: [
       ['$ pytest -q', '27 passed in 1.8s'],
       ['$ git status --short', ' M src/tax/rules.ts'],
@@ -150,9 +153,47 @@
     office: 'DOCX / XLSX / PPTX 读写与交付物预览，输出就落在右侧面板里。',
     security: '本地优先：127.0.0.1 监听、AES + DPAPI 加密凭据、三档权限与哈希链审计。',
   }
+  var PROMPTS = {
+    orchestrate: ['拆成 3 个 worker 并行处理', '生成季度报告并导出 Excel', '巡检权限与审计链', '@Scout 分类退款邮件'],
+    bots: ['立即发送', '9 点发送', '@Scout 汇总本周退款邮件', '把工作项导出成 Markdown'],
+    tools: ['允许一次', '读取 sales.csv 并生成报表', '在隔离工作区运行全部测试', '巡检权限与审计链'],
+    office: ['生成 12 页竞品调研 PPT', '汇总销售数据并导出 Excel', '运行测试验证交付物', '巡检审计链'],
+    security: ['巡检权限模式与审计链', '切换为仅可查看后再试写入', '运行测试验证沙箱', '分析季度销售数据'],
+    new: ['分析季度销售数据并导出 Excel', '@Scout 分类本周退款邮件', '在隔离工作区运行全部测试', '巡检权限与审计链'],
+  }
 
   /* ------------------------------------------------------------ 工具函数 */
-  function setStatus(text) { if (statusBar) statusBar.textContent = text }
+  function setStatus(text) {
+    if (!statusBar) return
+    statusBar.textContent = text
+    statusBar.dataset.active = state.running ? 'true' : 'false'
+  }
+  function dismissTour() {
+    state.tourDismissed = true
+    storageSet('wexora-site-tour', '1')
+    var tour = byId('app-tour')
+    if (tour) tour.hidden = true
+  }
+  function renderPromptBar(sceneKey) {
+    var bar = byId('app-promptbar')
+    if (!bar) return
+    bar.textContent = ''
+    bar.appendChild(el('span', 'app-promptbar__label', '试试：'))
+    ;(PROMPTS[sceneKey] || PROMPTS.orchestrate).forEach(function (text) {
+      var b = el('button')
+      b.type = 'button'
+      b.appendChild(icon('wx-i-spark', 'wx-ic'))
+      b.appendChild(document.createTextNode(text))
+      b.addEventListener('click', function () { sendDemo(text) })
+      bar.appendChild(b)
+    })
+    var more = el('button')
+    more.type = 'button'
+    more.dataset.action = 'templates'
+    more.appendChild(icon('wx-i-plus', 'wx-ic'))
+    more.appendChild(document.createTextNode('更多模板'))
+    bar.appendChild(more)
+  }
   function clearTimers() {
     state.timers.forEach(function (t) { clearTimeout(t) })
     state.timers = []
@@ -278,9 +319,20 @@
     return row
   }
 
+  function toolDetailText(tool, label, next) {
+    var result = next === 'denied' ? '已拒绝：权限策略拦截，未产生副作用'
+      : next === 'running' ? '执行中… 等待本机返回结果'
+        : '完成 · 本机返回，耗时 ' + (18 + (tool.length * 7) % 90) + 'ms'
+    return 'tool: ' + tool + '\nargs: ' + (label || '—') + '\nresult: ' + result
+  }
+
   function addToolRow(proc, tool, label, stateName) {
-    var row = el('div', 'wx-tool-row')
+    var item = el('div', 'wx-tool-item')
+    var row = el('button', 'wx-tool-row')
+    row.type = 'button'
+    row.dataset.action = 'toggle-tool'
     row.dataset.state = stateName || 'done'
+    row.title = '点击查看工具入参与返回结果'
     var ic = el('span', 'wx-tool-row__icon')
     ic.appendChild(icon(TOOL_ICONS[tool] || 'wx-i-api', 'wx-ic'))
     row.appendChild(ic)
@@ -289,13 +341,21 @@
     var statusText = { pending: '等待', running: '执行中', done: '完成', denied: '已拒绝' }
     var status = el('span', 'wx-tool-row__status', statusText[row.dataset.state])
     row.appendChild(status)
-    proc.body.appendChild(row)
+    var chev = el('span', 'wx-tool-row__chev')
+    chev.appendChild(icon('wx-i-chevron-down', 'wx-ic wx-ic-xs'))
+    row.appendChild(chev)
+    var detail = el('div', 'wx-tool-detail', toolDetailText(tool, label, row.dataset.state))
+    detail.hidden = true
+    item.appendChild(row)
+    item.appendChild(detail)
+    proc.body.appendChild(item)
     scrollChat()
     return {
       row: row,
       setState: function (next) {
         row.dataset.state = next
         status.textContent = statusText[next] || next
+        detail.textContent = toolDetailText(tool, label, next)
         scrollChat()
       },
     }
@@ -312,6 +372,11 @@
     copyBtn.dataset.action = 'copy-answer'
     copyBtn.title = '复制回答'
     meta.appendChild(copyBtn)
+    var regenBtn = el('button', '', '重新生成')
+    regenBtn.type = 'button'
+    regenBtn.dataset.action = 'regenerate'
+    regenBtn.title = '重新生成本轮回复'
+    meta.appendChild(regenBtn)
     box.appendChild(meta)
     chatBox.appendChild(box)
     scrollChat()
@@ -324,6 +389,12 @@
     var head = el('div', 'wx-approval__head')
     head.appendChild(icon('wx-i-shield', 'wx-ic'))
     head.appendChild(el('span', '', spec.title || '参数级审批 · 需要你确认'))
+    var keys = el('span', 'wx-approval__keys')
+    keys.appendChild(el('kbd', '', '1'))
+    keys.appendChild(document.createTextNode('允许'))
+    keys.appendChild(el('kbd', '', '2'))
+    keys.appendChild(document.createTextNode('拒绝'))
+    head.appendChild(keys)
     card.appendChild(head)
     card.appendChild(el('div', 'wx-approval__desc', spec.desc))
     if (spec.args) card.appendChild(el('pre', 'wx-approval__args', spec.args))
@@ -347,6 +418,7 @@
     card.appendChild(actions)
     chatBox.appendChild(card)
     scrollChat()
+    card.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
     function resolve(choice) {
       if (card.dataset.state !== 'pending') return
       card.dataset.state = choice
@@ -507,6 +579,46 @@
   }
 
   /* ============================================================ 场景脚本 */
+  function saveSession() {
+    if (!chatBox) return
+    var frag = document.createDocumentFragment()
+    while (chatBox.firstChild) frag.appendChild(chatBox.firstChild)
+    state.sessions[state.scene] = frag
+  }
+  function switchScene(key) {
+    if (!SCENES[key] || key === state.scene) return
+    interruptRunning()
+    saveSession()
+    state.scene = key
+    var cached = state.sessions[key]
+    var scene = SCENES[key]
+    var title = byId('app-session-title')
+    var modeChip = byId('app-preset-chip')
+    if (title) title.textContent = scene.title
+    if (modeChip) {
+      state.preset = scene.preset || '默认助手'
+      modeChip.querySelector('span').textContent = state.preset
+    }
+    clearTimers()
+    state.pendingApproval = null
+    state.activeProc = null
+    state.activeToolRows = []
+    state.running = false
+    setRunning(false)
+    renderPanel(scene.panel || 'start')
+    renderPromptBar(key)
+    document.querySelectorAll('.app-side-item, .app-side-foot').forEach(function (b) {
+      b.classList.toggle('active', b.dataset.scene === key)
+    })
+    if (cached) {
+      chatBox.textContent = ''
+      chatBox.appendChild(cached)
+      scrollChat()
+      setStatus('已回到「' + scene.title + '」 · 上一轮对话与审批记录仍在')
+    } else {
+      renderScene(key)
+    }
+  }
   function renderScene(key, silent) {
     var scene = SCENES[key]
     if (!scene) return
@@ -517,6 +629,7 @@
     state.pendingApproval = null
     state.activeProc = null
     state.activeToolRows = []
+    delete state.sessions[key]
     state.scene = key
     setRunning(false)
     if (!silent) state.deliverables = []
@@ -560,16 +673,17 @@
       }
       if (scene.answer) addAnswer(scene.answer)
       if (scene.files && scene.files.length) addDeliverables(scene.files)
-      // 真实过程组行为：运行结束后默认折叠，用户可点击展开
-      proc.group.dataset.open = 'false'
-      proc.body.hidden = true
+      // 默认展开过程组，让推理与工具行一眼可见，用户可点标题手动折叠
       setGroupTitle(proc, '已完成 · ' + scene.tools.length + ' 个工具', false)
     }
     renderPanel(scene.panel || 'start')
+    renderPromptBar(key)
+    var tour = byId('app-tour')
+    if (tour) tour.hidden = state.tourDismissed
     document.querySelectorAll('.app-side-item, .app-side-foot').forEach(function (b) {
       b.classList.toggle('active', b.dataset.scene === key)
     })
-    if (!silent) setStatus('已切换到「' + scene.title + '」 · 可继续输入消息或点开过程组')
+    if (!silent) setStatus('已进入「' + scene.title + '」 · 点下方快捷提问或输入任意指令')
   }
 
   var SCENES = {
@@ -744,6 +858,8 @@
     state.stopRequested = false
     state.pendingApproval = null
     chatBox.querySelectorAll('.app-quick').forEach(function (n) { n.remove() })
+    dismissTour()
+    state.lastQuestion = question
     userBubble(question)
     if (input) input.value = ''
     setRunning(true)
@@ -759,27 +875,22 @@
     function stopped() { return state.stopRequested || runId !== state.runId }
     function finish(title) {
       setGroupTitle(proc, title || '已完成 · ' + toolRows.length + ' 个工具', false)
-      proc.group.dataset.open = 'false'
-      proc.body.hidden = true
-      setGroupTitle(proc, title || '已完成 · ' + toolRows.length + ' 个工具', false)
       setRunning(false)
     }
 
     // 1) 流式推理
-    var chunks = [flow.reasoning.slice(0, 14), flow.reasoning.slice(0, 38), flow.reasoning]
-    var reasoningText = ''
+    var chunks = [flow.reasoning.slice(0, 10), flow.reasoning.slice(0, 24), flow.reasoning.slice(0, 42), flow.reasoning]
     chunks.forEach(function (chunk, i) {
       later(function () {
         if (stopped()) return
-        reasoningText = chunk
-        reasoning.update(reasoningText)
-      }, 140 + i * 150)
+        reasoning.update(chunk)
+      }, 80 + i * 110)
     })
 
     // 2) 逐个执行工具
-    var toolBase = 560
+    var toolBase = 330
     flow.tools.forEach(function (tool, i) {
-      var delay = toolBase + i * 420
+      var delay = toolBase + i * 300
       later(function () {
         if (stopped()) return
         var row = addToolRow(proc, tool[0], tool[1], 'running')
@@ -793,12 +904,12 @@
             if (state.terminalLines.length > 8) state.terminalLines.shift()
             if (state.panel === 'terminal') renderPanel('terminal')
           }
-        }, 260)
+        }, 190)
       }, delay)
     })
 
     // 3) 权限判定：只读模式拒绝写入；ask 规则触发审批闸门（只有真实交互后才继续）
-    var afterTools = toolBase + flow.tools.length * 420 + 120
+    var afterTools = toolBase + flow.tools.length * 300 + 160
     later(function () {
       if (stopped()) return
       reasoning.settle(flow.reasoning)
@@ -994,7 +1105,7 @@
     })
     var caption = byId('stage-caption')
     if (caption) caption.textContent = CAPTIONS[key] || ''
-    if (SCENES[key]) renderScene(key)
+    if (SCENES[key]) switchScene(key)
   }
   document.querySelectorAll('.tab').forEach(function (tab) {
     tab.addEventListener('click', function () { selectTab(tab.dataset.tab) })
@@ -1082,6 +1193,22 @@
       var action = target.dataset.action
 
       if (action === 'app-theme') { toggleAppTheme(); return }
+      if (action === 'dismiss-tour') { dismissTour(); return }
+      if (action === 'toggle-tool') {
+        var item = target.closest('.wx-tool-item')
+        if (item) {
+          var detail = item.querySelector('.wx-tool-detail')
+          var open = !item.hasAttribute('data-open')
+          if (open) item.setAttribute('data-open', '')
+          else item.removeAttribute('data-open')
+          if (detail) detail.hidden = !open
+        }
+        return
+      }
+      if (action === 'regenerate') {
+        if (state.lastQuestion) sendDemo(state.lastQuestion)
+        return
+      }
       if (action === 'new') { renderScene('new'); if (input) input.focus(); return }
       if (action === 'reset') { renderScene(state.scene, true); setStatus('已重演当前场景'); return }
       if (action === 'open-settings') { selectTab('security'); return }
@@ -1241,6 +1368,13 @@
     if (e.key === 'Escape') {
       closeAllModals()
       if (state.running) interruptRunning()
+      return
+    }
+    if (state.pendingApproval && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      var tag = e.target && e.target.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable)) return
+      if (e.key === '1') { e.preventDefault(); state.pendingApproval.resolve('allow'); return }
+      if (e.key === '2') { e.preventDefault(); state.pendingApproval.resolve('deny'); return }
     }
   })
 
