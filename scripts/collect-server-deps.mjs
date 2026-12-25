@@ -20,49 +20,24 @@ const NM = path.join(ROOT, 'node_modules')
 const DEST = path.join(ROOT, 'server', 'node_modules')
 
 /**
- * 后端运行时 import 的包（静态 + 动态）。
- * 动态 import 的 dsh 包缺失时后端只降级（宿主行 skip），但能加载就加载。
+ * 后端运行时真正 import 的包（以 server/dist 的静态 import 为准）：
+ *   - js-yaml   : agent-presets / agentPresetSchema
+ *   - semver    : agentPresetSchema / sbom
+ *   - node-pty  : pty（原生 prebuilds）
+ *   - @deepseek-ai/cordis : 后端零运行时 import，但 after-pack / verify-dist
+ *     用它作为「后端依赖已收集」的哨兵文件；保留它以兼容现有发布门禁。
+ *
+ * 以前这里额外把 dsh-base 的 cordis.patch.yml 与 package.json 里的 93 个
+ * @deepseek-ai 包全部作为根递归收集，闭包达 401 个包 / 约 161 MB，
+ * 而后端实际只用到上面 4 个。这些死重让安装包膨胀到 154 MB、安装慢数十秒到数分钟。
+ * 收敛到真实闭包后仅 8 个包 / 约 29 MB（剔除平台与开发文件后约 20 MB）。
  */
 const ROOTS = [
   '@deepseek-ai/cordis',
-  '@deepseek-ai/cordis-plugin-loader',
-  '@deepseek-ai/dsh-base',
-  '@deepseek-ai/dsh-fs-local',
-  '@deepseek-ai/dsh-home-paths',
-  '@deepseek-ai/dsh-tool-todo',
   'js-yaml',
+  'node-pty',
+  'semver',
 ]
-
-/**
- * dsh-base 的 cordis.patch.yml 里每一行都是一个宿主服务插件。这些包在各自
- * package.json 里常常只声明为 devDependencies（由宿主 profile 提供），
- * 只跟 dependencies 闭包会漏掉它们 —— 打包后就会「模块加载失败：Cannot find
- * package '@deepseek-ai/dsh-scope'」。这里把 patch 里出现的包名一并作为根。
- */
-function basePatchRoots() {
-  const file = path.join(NM, '@deepseek-ai', 'dsh-base', 'cordis.patch.yml')
-  try {
-    const text = fs.readFileSync(file, 'utf8')
-    return [...text.matchAll(/name:\s*'([^']+)'/g)]
-      .map((m) => m[1])
-      // 行名可能是「包名/子路径」（如 .../list-agents），只保留包名本身。
-      .filter((name) => name.startsWith('@') ? name.split('/').length <= 2 : !name.includes('/'))
-  } catch {
-    return []
-  }
-}
-
-/** 仓库根 package.json 里声明的 @deepseek-ai 依赖（后端可能动态 import）。 */
-function manifestRoots() {
-  try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
-    return Object.keys(pkg.dependencies ?? {}).filter((name) => name.startsWith('@deepseek-ai/'))
-  } catch {
-    return []
-  }
-}
-
-ROOTS.push(...basePatchRoots(), ...manifestRoots())
 
 function packageJson(name) {
   const file = path.join(NM, name, 'package.json')

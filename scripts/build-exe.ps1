@@ -179,6 +179,25 @@ catch {
     }
 }
 
+# ---------------------------------------------------------------- 3b. 安装界面品牌资源
+# 生成 NSIS 自定义头图 / 侧栏 / 图标（Pillow 仅构建期需要；资源已纳入 git，
+# 无 Pillow 时沿用仓库现成 BMP/ICO，不阻断打包）。
+Write-Host "`n==> 生成自定义安装界面资源" -ForegroundColor Cyan
+$assetScript = Join-Path $root "scripts\make-installer-assets.py"
+try {
+    Invoke-Native { & python $assetScript } -FailMessage "安装界面资源生成失败"
+}
+catch {
+    $bmpHeader = Join-Path $root "installer\installerHeader.bmp"
+    $bmpSidebar = Join-Path $root "installer\installerSidebar.bmp"
+    if ((Test-Path $bmpHeader) -and (Test-Path $bmpSidebar)) {
+        Write-Host "    警告：未找到 Pillow，沿用仓库现有安装界面资源：$($_.Exception.Message)" -ForegroundColor Yellow
+    }
+    else {
+        throw
+    }
+}
+
 # ---------------------------------------------------------------- 4. 产物校验
 Write-Host "`n==> 校验打包输入" -ForegroundColor Cyan
 $webIndex = Join-Path $root "web\index.html"
