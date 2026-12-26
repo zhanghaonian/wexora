@@ -14,6 +14,7 @@
   'use strict'
 
   var API = 'https://api.github.com/repos/zhanghaonian/wexora/releases/latest'
+  var SITE_VERSION = '0.1.3'
   var REPO = 'https://github.com/zhanghaonian/wexora'
   var RELEASES = REPO + '/releases'
   var ACTIONS = REPO + '/actions'
@@ -5915,7 +5916,14 @@
       box.appendChild(link)
     })
   }
+  function atLeastSiteVersion(tag) {
+    function parts(v) { return String(v || '').replace(/^v/, '').split(/[-+]/)[0].split('.').map(function (x) { return parseInt(x, 10) || 0 }) }
+    var a = parts(tag), b = parts(SITE_VERSION)
+    for (var i = 0; i < 3; i++) { if ((a[i] || 0) > (b[i] || 0)) return true; if ((a[i] || 0) < (b[i] || 0)) return false }
+    return true
+  }
   function applyRelease(data) {
+    if (!atLeastSiteVersion(data.tag_name)) return
     var tag = data.tag_name || ''
     var published = formatDate(data.published_at || data.created_at)
     var assets = Array.isArray(data.assets) ? data.assets : []
