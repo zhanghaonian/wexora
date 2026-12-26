@@ -6,8 +6,7 @@
  */
 
 import React from 'react'
-import { zh } from '../locales'
-import type { AgentKey } from '../locales'
+import { zh , AgentKey } from '../locales'
 import type {
   PermissionCategory,
   PlanItemStatus,
@@ -269,17 +268,26 @@ export const AGENT_CSS = `
   border-radius:9px;background:var(--wx-bg-layer-1);color:var(--wx-label-secondary);flex:none}
 .wx-agent-title{margin:0;font-size:20px;line-height:28px;font-weight:650;letter-spacing:-.01em}
 .wx-agent-subtitle{margin:2px 0 0;color:var(--wx-label-tertiary);font-size:12.5px;line-height:18px}
-.wx-agent-tabs{display:flex;gap:20px;margin-top:22px;border-bottom:1px solid var(--wx-border-l2);flex-wrap:wrap}
-.wx-agent-tab{display:inline-flex;align-items:center;gap:8px;height:38px;padding:0 2px;border:0;
-  border-bottom:2px solid transparent;margin-bottom:-1px;background:transparent;color:var(--wx-label-tertiary);
-  font:inherit;font-size:15px;font-weight:500;cursor:pointer}
-.wx-agent-tab:hover{color:var(--wx-label-primary)}
-.wx-agent-tab[data-active="true"]{color:var(--wx-label-primary);border-bottom-color:var(--wx-label-primary)}
+.wx-agent-tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px 20px;margin-top:20px;padding-bottom:14px;border-bottom:1px solid var(--wx-border-l2)}
+.wx-agent-tab-group{display:flex;flex-direction:column;align-items:flex-start;gap:7px;min-width:0}
+.wx-agent-tab-group__label{font-size:11.5px;line-height:18px;font-weight:600;color:var(--wx-label-tertiary);letter-spacing:.03em;padding-left:2px}
+.wx-agent-tab-group__items{display:flex;flex-wrap:wrap;gap:5px}
+@media (max-width:1100px){.wx-agent-tabs{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:640px){.wx-agent-tabs{grid-template-columns:1fr}}
+.wx-agent-tab{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:28px;padding:0 10px;
+  border:1px solid transparent;border-radius:7px;background:transparent;color:var(--wx-label-secondary);
+  font:inherit;font-size:12.5px;line-height:26px;font-weight:400;cursor:pointer;white-space:nowrap}
+.wx-agent-tab:hover{color:var(--wx-label-primary);background:var(--wx-interactive-bg-hover)}
+.wx-agent-tab[data-active="true"]{color:var(--wx-state-business-primary);font-weight:500;
+  border-color:color-mix(in srgb,var(--wx-state-business-primary) 25%,transparent);
+  background:color-mix(in srgb,var(--wx-state-business-primary) 12%,transparent)}
 .wx-agent-count{font-size:12px;line-height:18px;padding:0 8px;border-radius:999px;
   background:var(--wx-bg-layer-1);color:var(--wx-label-tertiary)}
 .wx-agent-section{margin-top:16px;display:flex;flex-direction:column;gap:12px}
 .wx-agent-section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;
   margin-bottom:2px;flex-wrap:wrap}
+.wx-agent-section-head--start{justify-content:flex-start;gap:8px}
+.wx-agent-section-head--start .wx-agent-select{max-width:210px;height:32px}
 .wx-agent-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .wx-agent-search{box-sizing:border-box;width:230px;height:34px;padding:0 12px;border-radius:10px;
   border:1px solid var(--wx-border-l2);background:var(--wx-bg-layer-1);color:var(--wx-label-primary);
@@ -349,11 +357,11 @@ export const AGENT_CSS = `
 .wx-agent-icon-btn:hover:not(:disabled){background:var(--wx-bg-layer-1);color:var(--wx-label-primary)}
 .wx-agent-icon-btn:disabled{opacity:.4;cursor:default}
 .wx-agent-switch{box-sizing:border-box;flex:none;width:40px;height:24px;padding:2px;border:0;border-radius:999px;
-  background:var(--wx-bg-layer-1);cursor:pointer;transition:background .16s var(--wx-ease-in-out);
+  background:var(--wx-border-l3);cursor:pointer;transition:background .16s var(--wx-ease-in-out);
   display:inline-flex;align-items:center}
 .wx-agent-switch[data-on="true"]{background:var(--wx-success);justify-content:flex-end}
 .wx-agent-switch:disabled{opacity:.4;cursor:default}
-.wx-agent-switch-dot{width:20px;height:20px;border-radius:999px;background:var(--wx-label-primary-foreground);
+.wx-agent-switch-dot{width:20px;height:20px;border-radius:999px;background:#fff;
   box-shadow:var(--wx-shadow-lv1,0 1px 2px rgba(0,0,0,.2))}
 .wx-agent-tags{display:flex;flex-wrap:wrap;gap:4px}
 .wx-agent-tag{display:inline-flex;align-items:center;border-radius:5px;padding:1px 6px;font-size:11px;

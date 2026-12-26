@@ -76,6 +76,7 @@ export interface ToolView {
   approval: 'never' | 'always'
   reason: string
   enabled: boolean
+  group?: string
 }
 
 export interface ToolPermissionView {
@@ -203,7 +204,7 @@ export interface PendingApproval {
 
 // ------------------------------------------------------------------ 目标
 
-export type GoalPhase = 'active' | 'paused' | 'blocked' | 'complete'
+export type GoalPhase = 'active' | 'paused' | 'blocked' | 'budget-limited' | 'complete'
 
 export interface GoalBlockReason {
   code: string
@@ -219,6 +220,10 @@ export interface GoalSnapshot {
   /** 仅 phase === 'blocked' 时出现。 */
   blockedReason?: GoalBlockReason
   maxGoalRounds: number
+  /** A-1：任务 Token 预算（未设置时省略）。 */
+  tokenBudget?: number
+  /** A-1：本目标累计已用 token。 */
+  tokensUsed: number
 }
 
 /** `goal` 投影的整值（`goal.current` 返回的 `projection`）。 */
@@ -399,9 +404,11 @@ export interface PresetEvalSuite {
   thresholds: {
     passRate: number
     maxAvgCostUsd: number
+    maxTotalCostUsd?: number
     maxAvgLatencyMs: number
     maxToolDenialRate: number
   }
+  model?: string
 }
 
 export interface PresetEvalResult {
@@ -433,7 +440,27 @@ export interface PresetEvalRun {
   passRate: number
   avgLatencyMs: number
   totalCostUsd: number
+  avgCostUsd?: number
   toolDenialRate: number
+}
+
+export interface ModelCompareRow {
+  provider: string
+  model: string
+  text: string
+  durationMs: number
+  tokens?: number
+  ttftMs?: number
+  usage?: { inputTokens: number; outputTokens: number; totalTokens: number }
+  cost?: number
+  costMean?: number
+  score?: number
+  scoreMean?: number
+  scoreStd?: number
+  costPerPoint?: number
+  judgeCostUsd?: number
+  judgeReason?: string
+  error?: string
 }
 
 export interface PresetCanaryState {
@@ -533,6 +560,9 @@ export interface AgentHost {
   toolSetEnabled(name: string, enabled: boolean): Promise<ToolView>
   toolGroups(): Promise<ToolGroup[]>
   toolDryRun(name: string, args: Record<string, unknown>): Promise<ToolDryRunResult>
+  customToolCreate(input: { name: string; method: string; url: string; description?: string; category?: string; headers?: Record<string, string>; bodyTemplate?: string; inputSchema?: Record<string, unknown> }): Promise<{ id: string; name: string }>
+  customToolRemove(id: string): Promise<boolean>
+  toolTokenUsage(limit?: number): Promise<Array<{ name: string; calls: number; totalTokens: number; avgTokens: number; maxTokens: number }>>
   // 工具权限
   permissionList(): Promise<ToolPermissionView[]>
   permissionSet(name: string, mode: ToolPermissionMode): Promise<ToolPermissionView>
@@ -584,9 +614,9 @@ export interface AgentHost {
   auditList(limit?: number, type?: string): Promise<AuditEntry[]>
   auditExport(): Promise<string>
   // 备份 / 恢复
-  backupCreate(label?: string, includePlugins?: boolean): Promise<BackupSummary>
+  backupCreate(label?: string, includePlugins?: boolean, includeCredentials?: boolean): Promise<BackupSummary>
   backupList(): Promise<BackupSummary[]>
-  backupRestore(id: string, includePlugins?: boolean): Promise<BackupSummary>
+  backupRestore(id: string, includePlugins?: boolean, includeCredentials?: boolean): Promise<BackupSummary>
   backupRemove(id: string): Promise<boolean>
   // 工具审批
   approvalPending(sessionId: string): Promise<PendingApproval[]>
@@ -601,6 +631,7 @@ export interface AgentHost {
   goalComplete(input: { sessionId: string; ref: GoalRef }): Promise<GoalRef>
   goalClear(input: { sessionId: string; ref: GoalRef }): Promise<void>
   goalBlock(input: { sessionId: string; ref: GoalRef; reason: GoalBlockReason }): Promise<GoalRef>
+  goalSetBudget(input: { sessionId: string; ref: GoalRef; tokenBudget: number }): Promise<GoalRef>
   // 子智能体
   subagentList(parentSessionId: string): Promise<SubagentListEntry[]>
   subagentInterrupt(input: { parentSessionId: string; childSessionId: string }): Promise<void>
@@ -725,7 +756,12 @@ export interface AgentHost {
   crashList(limit?: number): Promise<Array<{ id: string; message: string; at: number }>>
   feedbackStats(): Promise<{ total: number; up: number; down: number; withComment: number }>
   evalRun(provider: string, model: string, limit?: number): Promise<{ passed: number; total: number; passRate: number }>
-  modelCompareRun(prompt: string, models: Array<{ provider: string; model: string }>): Promise<Array<{ provider: string; model: string; text: string; durationMs: number; error?: string }>>
+  modelCompareRun(
+    prompt: string,
+    models: Array<{ provider: string; model: string }>,
+    options?: { repeats?: number; expect?: string; timeoutMs?: number; judge?: { mode: 'expect' | 'llm'; rubric?: string } },
+  ): Promise<ModelCompareRow[]>
+  llmModels(): Promise<Array<{ provider: string; model: string; label?: string }>>
   // 会话 trace
   sessionTrace(sessionId: string, limit?: number): Promise<{
     sessionId: string
@@ -876,6 +912,21 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
     async toolDryRun(name, args) {
       return (await guard()('tool.dryRun', { name, args })) as ToolDryRunResult
     },
+    async customToolCreate(input) {
+      const value = (await guard()('customTool.create', input)) as { tool?: { id: string; name: string } } | undefined
+      if (value?.tool === undefined) throw new Error('customTool.create 未返回工具')
+      return value.tool
+    },
+    async customToolRemove(id) {
+      const value = (await guard()('customTool.remove', { id })) as { removed?: boolean } | undefined
+      return value?.removed === true
+    },
+    async toolTokenUsage(limit) {
+      const value = (await guard()('tool.tokenUsage', { limit: limit ?? 10 })) as {
+        tools?: Array<{ name: string; calls: number; totalTokens: number; avgTokens: number; maxTokens: number }>
+      } | undefined
+      return Array.isArray(value?.tools) ? value.tools : []
+    },
     // -------------------------------------------------------------- 工具权限
     async permissionList() {
       const value = (await guard()('toolPermission.list', {})) as { permissions?: ToolPermissionView[] } | undefined
@@ -1005,10 +1056,11 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
       return typeof value?.text === 'string' ? value.text : ''
     },
     // -------------------------------------------------------------- 备份 / 恢复
-    async backupCreate(label, includePlugins) {
+    async backupCreate(label, includePlugins, includeCredentials) {
       const value = (await guard()('backup.create', {
         ...(label === undefined ? {} : { label }),
         ...(includePlugins === true ? { includePlugins: true } : {}),
+        ...(includeCredentials === false ? { includeCredentials: false } : {}),
       })) as BackupSummary | undefined
       if (value === undefined) throw new Error('backup.create 未返回摘要')
       return value
@@ -1017,10 +1069,11 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
       const value = (await guard()('backup.list', {})) as { backups?: BackupSummary[] } | undefined
       return Array.isArray(value?.backups) ? value.backups : []
     },
-    async backupRestore(id, includePlugins) {
+    async backupRestore(id, includePlugins, includeCredentials) {
       const value = (await guard()('backup.restore', {
         id,
         ...(includePlugins === true ? { includePlugins: true } : {}),
+        ...(includeCredentials === false ? { includeCredentials: false } : {}),
       })) as { safety?: BackupSummary } | undefined
       if (value?.safety === undefined) throw new Error('backup.restore 未返回安全快照')
       return value.safety
@@ -1080,6 +1133,11 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
     async goalBlock(input) {
       const value = (await guard()('goal.block', input)) as { ref?: GoalRef } | undefined
       if (value?.ref === undefined) throw new Error('goal.block 未返回 ref')
+      return value.ref
+    },
+    async goalSetBudget(input) {
+      const value = (await guard()('goal.setBudget', input)) as { ref?: GoalRef } | undefined
+      if (value?.ref === undefined) throw new Error('goal.setBudget 未返回 ref')
       return value.ref
     },
     // -------------------------------------------------------------- 子智能体
@@ -1440,11 +1498,32 @@ export function buildAgentHost(call: AgentCall | null): AgentHost {
         | undefined
       return { passed: value?.passed ?? 0, total: value?.total ?? 0, passRate: value?.passRate ?? 0 }
     },
-    async modelCompareRun(prompt, models) {
-      const value = (await guard()('modelCompare.run', { prompt, models })) as
-        | { results?: Array<{ provider: string; model: string; text: string; durationMs: number; error?: string }> }
-        | undefined
+    async modelCompareRun(prompt, models, options) {
+      const value = (await guard()('modelCompare.run', {
+        prompt,
+        models,
+        ...(options?.repeats !== undefined ? { repeats: options.repeats } : {}),
+        ...(options?.expect !== undefined ? { expect: options.expect } : {}),
+        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options?.judge !== undefined ? { judge: options.judge } : {}),
+      })) as { results?: ModelCompareRow[] } | undefined
       return Array.isArray(value?.results) ? value.results : []
+    },
+    async llmModels() {
+      const value = (await guard()('llm.models', {})) as
+        | { groups?: Array<{ id: string; name?: string; models?: Array<{ id: string; name?: string }> }> }
+        | undefined
+      const out: Array<{ provider: string; model: string; label?: string }> = []
+      for (const group of value?.groups ?? []) {
+        for (const model of group.models ?? []) {
+          out.push({
+            provider: group.id,
+            model: model.id,
+            label: model.name !== undefined && model.name !== model.id ? `${model.name}（${model.id}）` : model.id,
+          })
+        }
+      }
+      return out
     },
     // -------------------------------------------------------------- 会话 trace
     async sessionTrace(sessionId, limit = 500) {

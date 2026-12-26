@@ -26,11 +26,16 @@ const getArg = (name, fallback) => {
 }
 const dir = path.resolve(ROOT, getArg('--dir', 'dist/win-unpacked'))
 const smoke = args.includes('--smoke')
+const budgetFlag = args.includes('--budget')
 const exeArg = getArg('--exe', undefined)
 
 const problems = []
 
 if (!fs.existsSync(dir)) {
+  if (args.includes('--allow-missing')) {
+    console.log(`[verify-dist] SKIP：发布目录不存在（${dir}，未打包的源码检出）；打包后不带 --allow-missing 运行会做完整自检。`)
+    process.exit(0)
+  }
   console.error(`✗ 发布目录不存在：${dir}`)
   process.exit(1)
 }
@@ -240,6 +245,33 @@ async function smokeStart() {
   const added = after.filter((name) => !before.has(name))
   const unexpected = added.filter((name) => name !== 'data')
   if (unexpected.length > 0) problems.push(`冒烟启动后多出未预期目录：${unexpected.join(', ')}`)
+}
+
+if (budgetFlag) {
+  const budgetPath = path.resolve(ROOT, getArg('--budget-file', 'bench/dist-budget.json'))
+  const budget = JSON.parse(fs.readFileSync(budgetPath, 'utf8'))
+  const sizeMb = (target) => {
+    let bytes = 0
+    const walk = (d) => {
+      if (!fs.existsSync(d)) return
+      for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, entry.name)
+        if (entry.isDirectory()) walk(p)
+        else if (entry.isFile()) bytes += fs.statSync(p).size
+      }
+    }
+    walk(target)
+    return bytes / (1024 * 1024)
+  }
+  const totalMb = sizeMb(dir)
+  const serverMb = sizeMb(path.join(dir, 'resources', 'server', 'node_modules'))
+  console.log('产物体积：win-unpacked=' + totalMb.toFixed(1) + 'MB，server/node_modules=' + serverMb.toFixed(1) + 'MB')
+  if (totalMb > budget.winUnpackedMaxMb) {
+    problems.push('体积预算超限：win-unpacked ' + totalMb.toFixed(1) + 'MB > ' + budget.winUnpackedMaxMb + 'MB')
+  }
+  if (serverMb > budget.serverNodeModulesMaxMb) {
+    problems.push('体积预算超限：server/node_modules ' + serverMb.toFixed(1) + 'MB > ' + budget.serverNodeModulesMaxMb + 'MB')
+  }
 }
 
 if (smoke) await smokeStart()

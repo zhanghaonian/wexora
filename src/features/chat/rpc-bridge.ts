@@ -16,6 +16,8 @@ interface GlobalRef {
   __wexoraRpc?: RpcCall
   __wexoraOpenSession?: OpenSession
   __wexoraSetLocale?: SetLocale
+  __wexoraResyncSession?: (sessionId: string) => Promise<void>
+  __wexoraSetTheme?: (mode: 'light' | 'dark' | 'system') => void
 }
 
 function globalRef(): GlobalRef {
@@ -68,9 +70,47 @@ export function changeLocale(id: string): boolean {
   return true
 }
 
-/** 调用后端 RPC；桥未就绪时抛可读错误（而不是静默失败）。 */
+/** 回滚 / 编辑重发 / 重新生成截断事件流后，让客户端会话窗口丢弃旧缓存并重新拉取。 */
+export function setResyncSessionBridge(fn: (sessionId: string) => Promise<void>): void {
+  globalRef().__wexoraResyncSession = fn
+}
+
+export async function resyncSession(sessionId: string): Promise<void> {
+  const fn = globalRef().__wexoraResyncSession
+  if (fn === undefined) return
+  await fn(sessionId)
+}
+
+/** 明 / 暗 / 跟随系统切换交给官方 `theme` 服务，由其统一维护 `data-ds-dark-theme` 与 token。 */
+export function setThemeBridge(fn: (mode: 'light' | 'dark' | 'system') => void): void {
+  globalRef().__wexoraSetTheme = fn
+}
+
+export function changeTheme(mode: 'light' | 'dark' | 'system'): boolean {
+  const fn = globalRef().__wexoraSetTheme
+  if (fn === undefined) return false
+  try {
+    fn(mode)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 调用后端 RPC；桥未就绪或业务失败时抛可读错误。统一解包 `{ ok, value }` 外壳。 */
 export async function callRpc(endpoint: string, payload: unknown): Promise<unknown> {
   const call = getRpcBridge()
   if (call === undefined) throw new Error('RPC 桥尚未就绪（对话域还在装配）')
-  return await call(endpoint, payload)
+  const raw = await call(endpoint, payload)
+  // connection.rpc.call 返回完整 RpcResult（{ ok: true, value } | { ok: false, error }），
+  // 调用方消费的是业务字段（result.text / result.items / result.checkpoints …）。
+  // 之前原样透传导致所有读取拿到 undefined（导出空文件、分享报错、搜索恒空等）。
+  if (raw !== null && typeof raw === 'object' && 'ok' in (raw as Record<string, unknown>)) {
+    const result = raw as { ok: unknown; value?: unknown; error?: { code?: string; message?: string } }
+    if (result.ok === false) {
+      throw new Error(result.error?.message ?? `RPC ${endpoint} 调用失败（${result.error?.code ?? 'unknown'}）`)
+    }
+    return result.value
+  }
+  return raw
 }

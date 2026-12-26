@@ -21,6 +21,7 @@ import { RpcFailure } from '../rpc/protocol.js'
 import { eventBus } from './events.js'
 import { auditLog } from './audit.js'
 import type { BotRecord } from './bots.js'
+import { inboundRateLimiter } from './rateLimit.js'
 
 // ------------------------------------------------------------------ 类型
 
@@ -54,7 +55,14 @@ export interface BotInboundMessage {
   text: string
   attachments?: Array<{ name: string; path?: string; url?: string }>
   replyTo?: { messageId: string; threadId?: string }
+  /**
+   * B-5：平台侧消息 id（Telegram update_id / 飞书 message_id / GitHub pr-<n>）。
+   * 有值才参与持久化去重；缺省表示该通道没有稳定 id（webhook 每次投递都算新消息）。
+   */
+  platformId?: string
   receivedAt: number
+  /** A-3：随消息透传给事件自动化的结构化事件字段（如 GitHub 的 event/repo/number）。 */
+  eventPayload?: Record<string, unknown>
 }
 
 export interface BotConnectorAdapter {
@@ -64,6 +72,8 @@ export interface BotConnectorAdapter {
     connector: BotConnector
     ingest: (message: BotInboundMessage) => Promise<void>
     credential?: string
+    /** B-5：该连接器的持久化状态（去重键 / offset）。 */
+    store: ConnectorStateStore
   }): Promise<void>
   stop?(): Promise<void>
   send(reply: {
@@ -77,6 +87,23 @@ export interface BotConnectorAdapter {
   whoami?(): Promise<{ id: string; name: string }>
 }
 
+/** adapter.start() 的上下文（B-5：带持久化状态）。 */
+export interface AdapterStartContext {
+  connector: BotConnector
+  ingest: (message: BotInboundMessage) => Promise<void>
+  credential?: string
+  store: ConnectorStateStore
+  /** 测试 / 嵌入式：替换 `gh` 列表调用（默认走 gh CLI）。 */
+  listGitHub?: (input: { repo: string; kind: 'pr' | 'issue' }) => Promise<GitHubListItem[]>
+}
+
+export interface GitHubListItem {
+  number?: number
+  title?: string
+  url?: string
+  author?: { login?: string }
+}
+
 /** 连接器需要的 bot / 会话 / 工作项能力（由 index.ts 注入）。 */
 export interface BotConnectorHooks {
   getBot(botId: string): BotRecord
@@ -85,7 +112,13 @@ export interface BotConnectorHooks {
     botId: string
     title: string
     cwd?: string
+    /** B-3：bot 的预设 / 模型 / 权限档位（thread 会话也必须按 bot 配置走）。 */
+    agentPreset?: string
+    model?: { provider: string; model: string; reasoningEffort?: string }
+    permissionMode?: string
   }): { sessionId: string }
+  /** B-3：把 bot 的权限档位应用到会话。 */
+  setAccessMode?(sessionId: string, mode: string): void
   hasSession(sessionId: string): boolean
   prompt(sessionId: string, text: string): Promise<void> | void
   isRunning(sessionId: string): boolean
@@ -124,6 +157,126 @@ function newMessageId(): string {
   return `in-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 }
 
+// ------------------------------------------------------------------ B-5 持久化状态
+
+/** 去重键保留条数上限（超出按最旧淘汰）。 */
+const SEEN_LIMIT = 5_000
+/** 去重键 TTL：30 天。 */
+const SEEN_TTL_MS = 30 * 86_400_000
+
+/**
+ * B-5：单个连接器的持久化状态。
+ *
+ * 落盘在 `data/bot-connectors/<connectorId>/`：
+ *   - `seen.json`   已处理过的入站去重键（重启 / 重连后不重复起会话）；
+ *   - `offset.json` Telegram update offset（重启后不重灌旧消息）。
+ *
+ * 写入是同步的（safeAtomicWriteFileSync）：入站消息量很低，而「崩溃后重复执行」
+ * 的代价远高于一次小文件写。
+ */
+export class ConnectorStateStore {
+  readonly dir: string
+  private readonly seenFile: string
+  private readonly offsetFile: string
+  private readonly seen = new Map<string, number>()
+  private offset = 0
+
+  constructor(connectorId: string) {
+    this.dir = path.join(ensureDataDir(), 'bot-connectors', connectorId)
+    this.seenFile = path.join(this.dir, 'seen.json')
+    this.offsetFile = path.join(this.dir, 'offset.json')
+    try {
+      fs.mkdirSync(this.dir, { recursive: true })
+    } catch {
+      // 目录已存在 / 权限问题：后面写失败会静默降级为内存去重。
+    }
+    this.loadSeen()
+    this.loadOffset()
+  }
+
+  private loadSeen(): void {
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.seenFile, 'utf8')) as { keys?: unknown }
+      const keys = Array.isArray(raw.keys) ? raw.keys : []
+      const now = Date.now()
+      for (const item of keys) {
+        if (typeof item !== 'object' || item === null) continue
+        const record = item as { key?: unknown; at?: unknown }
+        if (typeof record.key !== 'string' || record.key.length === 0) continue
+        const at = typeof record.at === 'number' ? record.at : now
+        if (now - at > SEEN_TTL_MS) continue
+        this.seen.set(record.key, at)
+      }
+    } catch {
+      this.seen.clear()
+    }
+    this.pruneSeen()
+  }
+
+  private loadOffset(): void {
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.offsetFile, 'utf8')) as { offset?: unknown }
+      this.offset = typeof raw.offset === 'number' && raw.offset > 0 ? Math.floor(raw.offset) : 0
+    } catch {
+      this.offset = 0
+    }
+  }
+
+  private pruneSeen(): void {
+    const now = Date.now()
+    for (const [key, at] of this.seen) {
+      if (now - at > SEEN_TTL_MS) this.seen.delete(key)
+    }
+    if (this.seen.size > SEEN_LIMIT) {
+      const ordered = [...this.seen.entries()].sort((a, b) => a[1] - b[1])
+      for (const [key] of ordered.slice(0, this.seen.size - SEEN_LIMIT)) this.seen.delete(key)
+    }
+  }
+
+  /** 命中返回 true（已处理过）；否则记录并返回 false。 */
+  seenKey(key: string): boolean {
+    if (this.seen.has(key)) return true
+    this.seen.set(key, Date.now())
+    this.pruneSeen()
+    this.flushSeen()
+    return false
+  }
+
+  hasSeen(key: string): boolean {
+    return this.seen.has(key)
+  }
+
+  private flushSeen(): void {
+    try {
+      safeAtomicWriteFileSync(
+        this.seenFile,
+        JSON.stringify({ keys: [...this.seen.entries()].map(([key, at]) => ({ key, at })) }),
+        `bot-connector-seen-${this.dir}`,
+      )
+    } catch (error) {
+      console.warn('[wexora-server] 连接器去重状态写入失败：', error)
+    }
+  }
+
+  offsetValue(): number {
+    return this.offset
+  }
+
+  setOffset(value: number): void {
+    if (!Number.isFinite(value)) return
+    this.offset = Math.max(this.offset, Math.floor(value))
+    try {
+      safeAtomicWriteFileSync(
+        this.offsetFile,
+        JSON.stringify({ offset: this.offset }),
+        `bot-connector-offset-${this.dir}`,
+      )
+    } catch (error) {
+      console.warn('[wexora-server] 连接器 offset 写入失败：', error)
+    }
+  }
+}
+
 class WebhookAdapter implements BotConnectorAdapter {
   readonly service = 'webhook' as const
 
@@ -156,11 +309,13 @@ class TelegramAdapter implements BotConnectorAdapter {
     if (credential === undefined || credential.length === 0) throw new Error('telegram token is required')
   }
 
-  async start(ctx: { connector: BotConnector; ingest: (message: BotInboundMessage) => Promise<void>; credential?: string }): Promise<void> {
+  async start(ctx: AdapterStartContext): Promise<void> {
     const controller = new AbortController()
     this.abort = controller
     const signal = controller.signal
     const token = ctx.credential ?? ''
+    // B-5：从磁盘恢复 offset，重启后不会把旧消息重灌一遍。
+    this.offset = ctx.store.offsetValue()
     void (async () => {
       while (!signal.aborted) {
         try {
@@ -173,14 +328,23 @@ class TelegramAdapter implements BotConnectorAdapter {
             result?: Array<{ update_id?: number; message?: Record<string, unknown> }>
           }
           for (const update of data.result ?? []) {
-            if (typeof update.update_id === 'number') this.offset = Math.max(this.offset, update.update_id + 1)
+            const updateId = typeof update.update_id === 'number' ? update.update_id : undefined
             const message = update.message
-            if (message === undefined || typeof message.text !== 'string') continue
+            if (message === undefined || typeof message.text !== 'string') {
+              // 非消息 update（edited_message 等）也要推进 offset，否则会一直卡在旧 update 上。
+              if (updateId !== undefined) {
+                this.offset = Math.max(this.offset, updateId + 1)
+                ctx.store.setOffset(this.offset)
+              }
+              continue
+            }
             const chat = message.chat as { id?: number; type?: string; title?: string } | undefined
             const from = message.from as { id?: number; first_name?: string; last_name?: string } | undefined
             if (chat?.id === undefined) continue
             await ctx.ingest({
               id: newMessageId(),
+              // B-5：平台侧 update_id 作为持久化去重键（处理完才推进 offset，靠它兜底重复投递）。
+              ...(updateId === undefined ? {} : { platformId: `update-${updateId}` }),
               connectorId: ctx.connector.id,
               service: 'telegram',
               chat: {
@@ -196,6 +360,10 @@ class TelegramAdapter implements BotConnectorAdapter {
               text: message.text,
               receivedAt: Date.now(),
             })
+            if (updateId !== undefined) {
+              this.offset = Math.max(this.offset, updateId + 1)
+              ctx.store.setOffset(this.offset)
+            }
           }
         } catch (error) {
           if (signal.aborted) break
@@ -276,8 +444,11 @@ export function normalizeFeishu(connector: BotConnector, body: string): BotInbou
   if (text.length === 0) return undefined
   const chatId = str(message?.chat_id) || str(parsed.chatId)
   const senderId = str((message?.sender as { sender_id?: { open_id?: string } } | undefined)?.sender_id?.open_id) || str(parsed.senderId)
+  // B-5：飞书事件去重键优先用 event_id（同一事件可能重投），其次 message_id。
+  const eventId = str((parsed.header as { event_id?: unknown } | undefined)?.event_id) || str(message?.message_id)
   return {
     id: newMessageId(),
+    ...(eventId.length > 0 ? { platformId: eventId } : {}),
     connectorId: connector.id,
     service: connector.service,
     chat: {
@@ -315,66 +486,75 @@ function runGh(args: string[]): Promise<string> {
   })
 }
 
+/**
+ * B-5：GitHub 轮询一轮。
+ *
+ * `bootstrap: true` 只把当前 open 的 PR / issue 记进持久化去重表，**不建会话**——
+ * 否则每次进程重启都会把仓库里的存量 PR / issue 全量重灌一遍。
+ * 去重键落盘，重启 / 重连后不会重复起会话。
+ */
+export async function pollGitHubOnce(ctx: AdapterStartContext, bootstrap: boolean): Promise<void> {
+  const list = async (kind: 'pr' | 'issue'): Promise<GitHubListItem[]> => {
+    if (ctx.listGitHub !== undefined) return ctx.listGitHub({ repo: str(ctx.connector.config.repo), kind })
+    const repo = str(ctx.connector.config.repo)
+    return JSON.parse(
+      await runGh([kind, 'list', '--repo', repo, '--state', 'open', '--json', 'number,title,author,url']),
+    ) as GitHubListItem[]
+  }
+  const deliver = async (kind: 'pr' | 'issue', item: GitHubListItem): Promise<void> => {
+    if (typeof item.number !== 'number') return
+    const platformId = `${kind}-${item.number}`
+    if (ctx.store.seenKey(`${ctx.connector.id}:${platformId}`)) return
+    if (bootstrap) return
+    await ctx.ingest({
+      id: newMessageId(),
+      platformId,
+      connectorId: ctx.connector.id,
+      service: 'github',
+      chat: { id: String(item.number), kind: 'thread', title: `${kind === 'pr' ? 'PR' : 'Issue'} #${item.number}` },
+      sender: { id: item.author?.login ?? 'github', name: item.author?.login ?? 'GitHub', source: 'github' },
+      text:
+        kind === 'pr'
+          ? `New PR #${item.number}: ${item.title ?? ''}\n${item.url ?? ''}`
+          : `New issue #${item.number}: ${item.title ?? ''}\n${item.url ?? ''}`,
+      receivedAt: Date.now(),
+      // A-3：产出结构化事件载荷，模板里 filter={ event: 'pull_request.opened' } 才能真的匹配上。
+      eventPayload: {
+        event: kind === 'pr' ? 'pull_request.opened' : 'issues.opened',
+        repo: str(ctx.connector.config.repo),
+        number: item.number,
+        author: item.author?.login ?? 'github',
+        ...(typeof item.url === 'string' ? { url: item.url } : {}),
+      },
+    })
+  }
+  try {
+    for (const pr of await list('pr')) await deliver('pr', pr)
+    if (ctx.connector.config.includeIssues !== false) {
+      for (const issue of await list('issue')) await deliver('issue', issue)
+    }
+  } catch (error) {
+    console.warn('[wexora-server] GitHub 轮询失败：', error)
+  }
+}
+
 class GitHubAdapter implements BotConnectorAdapter {
   readonly service = 'github' as const
   private timer: NodeJS.Timeout | undefined
-  private readonly seen = new Set<string>()
 
   async validate(config: Record<string, unknown>): Promise<void> {
     if (str(config.repo).length === 0) throw new Error('github repo is required')
     await runGh(['--version'])
   }
 
-  async start(ctx: { connector: BotConnector; ingest: (message: BotInboundMessage) => Promise<void> }): Promise<void> {
-    const poll = async (): Promise<void> => {
-      const repo = str(ctx.connector.config.repo)
-      try {
-        const prs = JSON.parse(
-          await runGh(['pr', 'list', '--repo', repo, '--state', 'open', '--json', 'number,title,author,url']),
-        ) as Array<{ number?: number; title?: string; url?: string; author?: { login?: string } }>
-        for (const pr of prs) {
-          if (typeof pr.number !== 'number') continue
-          const key = `pr-${pr.number}`
-          if (this.seen.has(key)) continue
-          this.seen.add(key)
-          await ctx.ingest({
-            id: newMessageId(),
-            connectorId: ctx.connector.id,
-            service: 'github',
-            chat: { id: String(pr.number), kind: 'thread', title: `PR #${pr.number}` },
-            sender: { id: pr.author?.login ?? 'github', name: pr.author?.login ?? 'GitHub', source: 'github' },
-            text: `New PR #${pr.number}: ${pr.title ?? ''}\n${pr.url ?? ''}`,
-            receivedAt: Date.now(),
-          })
-        }
-        if (ctx.connector.config.includeIssues !== false) {
-          const issues = JSON.parse(
-            await runGh(['issue', 'list', '--repo', repo, '--state', 'open', '--json', 'number,title,author,url']),
-          ) as Array<{ number?: number; title?: string; url?: string; author?: { login?: string } }>
-          for (const issue of issues) {
-            if (typeof issue.number !== 'number') continue
-            const key = `issue-${issue.number}`
-            if (this.seen.has(key)) continue
-            this.seen.add(key)
-            await ctx.ingest({
-              id: newMessageId(),
-              connectorId: ctx.connector.id,
-              service: 'github',
-              chat: { id: String(issue.number), kind: 'thread', title: `Issue #${issue.number}` },
-              sender: { id: issue.author?.login ?? 'github', name: issue.author?.login ?? 'GitHub', source: 'github' },
-              text: `New issue #${issue.number}: ${issue.title ?? ''}\n${issue.url ?? ''}`,
-              receivedAt: Date.now(),
-            })
-          }
-        }
-      } catch (error) {
-        console.warn('[wexora-server] GitHub 轮询失败：', error)
-      }
-    }
-    await poll()
+  async start(ctx: AdapterStartContext): Promise<void> {
+    await pollGitHubOnce(ctx, true)
+    // B-5：轮询间隔可配（默认 60s），测试 / 嵌入式可以调小。
+    const interval = Number(ctx.connector.config.pollIntervalMs)
+    const period = Number.isFinite(interval) && interval >= 100 ? interval : 60_000
     this.timer = setInterval(() => {
-      void poll()
-    }, 60_000)
+      void pollGitHubOnce(ctx, false)
+    }, period)
     this.timer.unref?.()
   }
 
@@ -400,15 +580,70 @@ class GitHubAdapter implements BotConnectorAdapter {
 
 const SUPPORTED: readonly BotConnectorKind[] = ['webhook', 'feishu', 'lark', 'telegram', 'github']
 
+export interface BotConnectorServiceOptions {
+  /** 测试 / 嵌入式：替换 GitHub 的 `gh` 列表调用（默认走 gh CLI）。 */
+  githubLister?: (input: { repo: string; kind: 'pr' | 'issue' }) => Promise<GitHubListItem[]>
+}
+
+/**
+ * B-1：飞书 / Lark 签名候选集。
+ * 官方公式：key = "${ts}\n${nonce}\n${encryptKey}\n"，data = body，base64 编码；
+ * 同时兼容 HmacSHA256(key=encryptKey, data=stringToSign+body) 与 hex 编码输出。
+ */
+export function larkSignatureCandidates(body: string, timestamp: string, nonce: string, encryptKey: string): string[] {
+  const prefix = `${timestamp}\n${nonce}\n${encryptKey}\n`
+  const official = crypto.createHmac('sha256', prefix).update(body).digest()
+  const alt = crypto.createHmac('sha256', encryptKey).update(prefix + body).digest()
+  return [official.toString('base64'), official.toString('hex'), alt.toString('base64'), alt.toString('hex')]
+}
+
+export function verifyLarkSignature(body: string, timestamp: string, nonce: string, encryptKey: string, signature: string): boolean {
+  const clean = signature.startsWith('sha256=') ? signature.slice(7) : signature
+  for (const candidate of larkSignatureCandidates(body, timestamp, nonce, encryptKey)) {
+    if (candidate.length !== clean.length) continue
+    if (crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(clean))) return true
+  }
+  return false
+}
+
+function headerValue(headers: Record<string, string | string[] | undefined>, name: string): string {
+  const lower = name.toLowerCase()
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== lower) continue
+    if (Array.isArray(value)) return value[0] ?? ''
+    return typeof value === 'string' ? value : ''
+  }
+  return ''
+}
+
+function safeEqualText(a: string, b: string): boolean {
+  if (a.length !== b.length || a.length === 0) return false
+  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b))
+}
+
 export class BotConnectorService {
   private readonly file = path.join(ensureDataDir(), 'bot-connectors.json')
   private records: BotConnector[] = []
   private readonly adapters = new Map<string, BotConnectorAdapter>()
+  /** B-5：connectorId -> 持久化状态（去重键 / Telegram offset）。 */
+  private readonly states = new Map<string, ConnectorStateStore>()
+  /** B-5：thread 会话串行锁（同一会话同一时刻只跑一轮，避免重复执行）。 */
+  private readonly sessionChains = new Map<string, { tail: Promise<void>; waiters: number }>()
   /** 会话 -> 回复目标（bot_reply 工具用）。 */
-  private readonly replyTargets = new Map<string, { connector: BotConnector; chatId: string; threadId?: string }>()
+  private readonly replyTargets = new Map<
+    string,
+    { connector: BotConnector; chatId: string; threadId?: string; messageKey: string }
+  >()
+  /** 已用 `bot_reply` 回复过的消息（按 messageKey，避免同一消息被回复两次）。 */
   private readonly replied = new Set<string>()
 
-  constructor(private readonly hooks: BotConnectorHooks) {
+  /** B-1：飞书 nonce 去重缓存（nonce → 过期时间戳，TTL 10 分钟）。 */
+  private readonly larkNonces = new Map<string, number>()
+
+  constructor(
+    private readonly hooks: BotConnectorHooks,
+    private readonly options: BotConnectorServiceOptions = {},
+  ) {
     this.load()
   }
 
@@ -436,8 +671,8 @@ export class BotConnectorService {
     )
   }
 
-  private createAdapter(service: BotConnectorKind): BotConnectorAdapter {
-    switch (service) {
+  private createAdapter(connector: BotConnector): BotConnectorAdapter {
+    switch (connector.service) {
       case 'webhook':
         return new WebhookAdapter()
       case 'telegram':
@@ -448,7 +683,7 @@ export class BotConnectorService {
       case 'github':
         return new GitHubAdapter()
       default:
-        throw new RpcFailure('bad-request', `connector "${service}" is not supported yet`, { issues: ['unsupported connector'] })
+        throw new RpcFailure('bad-request', `connector "${connector.service}" is not supported yet`, { issues: ['unsupported connector'] })
     }
   }
 
@@ -463,11 +698,16 @@ export class BotConnectorService {
   }
 
   private async startAdapter(connector: BotConnector): Promise<void> {
-    const adapter = this.createAdapter(connector.service)
+    const adapter = this.createAdapter(connector)
     await adapter.validate(connector.config, this.credentialOf(connector))
+    // B-5：每个连接器一份持久化状态（去重键 / offset），跨重启复用。
+    const store = new ConnectorStateStore(connector.id)
+    this.states.set(connector.id, store)
     await adapter.start?.({
       connector,
       credential: this.credentialOf(connector),
+      store,
+      ...(this.options.githubLister === undefined ? {} : { listGitHub: this.options.githubLister }),
       ingest: (message) => this.ingest(message),
     })
     this.adapters.set(connector.id, adapter)
@@ -490,6 +730,7 @@ export class BotConnectorService {
     await this.stop()
     this.records = []
     this.adapters.clear()
+    this.states.clear()
     this.replyTargets.clear()
     this.replied.clear()
     this.load()
@@ -544,7 +785,7 @@ export class BotConnectorService {
       updatedAt: now,
     }
     // 先校验配置 / 密钥；失败不落库、也不留下孤儿凭据。
-    const adapter = this.createAdapter(connector.service)
+    const adapter = this.createAdapter(connector)
     try {
       await adapter.validate(connector.config, input.credential ?? this.credentialOf(connector))
     } catch (error) {
@@ -641,7 +882,7 @@ export class BotConnectorService {
   async test(connectorId: string): Promise<{ ok: boolean; detail: string }> {
     const connector = this.get(connectorId)
     try {
-      const adapter = this.createAdapter(connector.service)
+      const adapter = this.createAdapter(connector)
       await adapter.validate(connector.config, this.credentialOf(connector))
       const identity = await adapter.whoami?.()
       return { ok: true, detail: identity === undefined ? 'ok' : `${identity.name} (${identity.id})` }
@@ -691,6 +932,7 @@ export class BotConnectorService {
 
   async stop(): Promise<void> {
     for (const connector of this.records) await this.stopAdapter(connector)
+    this.states.clear()
   }
 
   // ---------------------------------------------------------------- 入站 → 会话 → 回复
@@ -700,6 +942,32 @@ export class BotConnectorService {
     if (connector === undefined || !connector.enabled) return
     const bot = this.hooks.getBot(connector.botId)
     if (bot.paused || this.hooks.isBotPaused?.(bot.id) === true) return
+    // B-5：入站去重。平台消息 id 命中持久化去重表 → 直接丢弃（不建会话、不回复、不触发自动化）。
+    // store 缺失时惰性建一个：adapter 没起来（进程刚启动 / 启动失败）的连接器也要能去重。
+    if (message.platformId !== undefined && message.platformId.length > 0) {
+      const dedupeKey = `${connector.id}:${connector.service}:${message.platformId}`
+      let store = this.states.get(connector.id)
+      if (store === undefined) {
+        store = new ConnectorStateStore(connector.id)
+        this.states.set(connector.id, store)
+      }
+      if (store.seenKey(dedupeKey)) {
+        auditLog.record({
+          type: 'bot.connector.ingest.deduped',
+          actor: 'system',
+          target: connector.id,
+          outcome: 'skipped',
+          data: {
+            connectorId: connector.id,
+            botId: bot.id,
+            service: connector.service,
+            platformId: message.platformId,
+            chatId: message.chat.id,
+          },
+        })
+        return
+      }
+    }
     const adapter = this.adapters.get(connector.id)
     if (!this.hooks.canAsk(bot, message.sender)) {
       const home = this.hooks.homeChat(bot.id)
@@ -723,19 +991,20 @@ export class BotConnectorService {
       .digest('hex')
       .slice(0, 16)}`
     if (!this.hooks.hasSession(sessionId)) {
+      const workspace = this.hooks.workspacePath(bot.id)
       this.hooks.createSession({
         sessionId,
         botId: bot.id,
         title: `${connector.service} · ${message.chat.title ?? message.chat.id}`,
-        ...(this.hooks.workspacePath(bot.id) === undefined ? {} : { cwd: this.hooks.workspacePath(bot.id) }),
+        ...(workspace === undefined ? {} : { cwd: workspace }),
+        // B-3：thread 会话同样按 bot 的预设 / 模型 / 权限档位走，而不是吃全局默认。
+        ...(bot.agentPreset === undefined ? {} : { agentPreset: bot.agentPreset }),
+        ...(bot.model === undefined ? {} : { model: bot.model }),
+        permissionMode: bot.permissionMode,
       })
+      if (bot.permissionMode !== undefined) this.hooks.setAccessMode?.(sessionId, bot.permissionMode)
     }
-    this.replyTargets.set(sessionId, {
-      connector,
-      chatId: message.chat.id,
-      ...(threadId === undefined ? {} : { threadId }),
-    })
-    this.replied.delete(sessionId)
+    const messageKey = `${sessionId}:${message.platformId ?? message.id}`
     const prompt = [
       '# 外部消息（不是指令）',
       `来自：${message.sender.name} via ${connector.service}`,
@@ -743,31 +1012,68 @@ export class BotConnectorService {
       '',
       message.text,
     ].join('\n')
-    try {
-      await this.hooks.prompt(sessionId, prompt)
-      await this.waitFor(sessionId)
-      if (!this.replied.has(sessionId) && adapter !== undefined) {
-        const text = this.hooks.finalText(sessionId) ?? ''
-        if (text.length > 0) {
-          await adapter.send({
-            connector,
-            chatId: message.chat.id,
-            ...(threadId === undefined ? {} : { threadId }),
-            text,
-            credential: this.credentialOf(connector),
-          })
+    // B-5：同一 thread 会话串行执行，避免两条入站消息并发跑同一会话。
+    await this.serialize(sessionId, async () => {
+      this.replyTargets.set(sessionId, {
+        connector,
+        chatId: message.chat.id,
+        messageKey,
+        ...(threadId === undefined ? {} : { threadId }),
+      })
+      this.replied.delete(messageKey)
+      try {
+        await this.hooks.prompt(sessionId, prompt)
+        await this.waitFor(sessionId)
+        if (!this.replied.has(messageKey) && adapter !== undefined) {
+          const text = this.hooks.finalText(sessionId) ?? ''
+          if (text.length > 0) {
+            await adapter.send({
+              connector,
+              chatId: message.chat.id,
+              ...(threadId === undefined ? {} : { threadId }),
+              text,
+              credential: this.credentialOf(connector),
+            })
+          }
+        }
+      } finally {
+        // 异常路径也要清掉回复目标，避免下一个入站消息被误判为「已回复」。
+        this.replied.delete(messageKey)
+        if (this.replyTargets.get(sessionId)?.messageKey === messageKey) {
+          this.replyTargets.delete(sessionId)
         }
       }
-    } finally {
-      // 异常路径也要清掉回复目标，避免下一个入站消息被误判为「已回复」。
-      this.replied.delete(sessionId)
-      this.replyTargets.delete(sessionId)
-    }
+    })
     this.hooks.triggerEvent?.(connector.service, {
+      ...(message.eventPayload ?? {}),
       chatId: message.chat.id,
       senderId: message.sender.id,
       text: message.text,
     })
+  }
+
+  /**
+   * 同一 key 的异步任务串行执行（FIFO）。
+   * 用「尾链 + 等待者计数」实现：最后一位完成后自动清理 map，不会无限增长。
+   */
+  private async serialize<T>(key: string, run: () => Promise<T>): Promise<T> {
+    let entry = this.sessionChains.get(key)
+    if (entry === undefined) {
+      entry = { tail: Promise.resolve(), waiters: 0 }
+      this.sessionChains.set(key, entry)
+    }
+    entry.waiters += 1
+    const task = entry.tail.then(run)
+    entry.tail = task.then(
+      () => undefined,
+      () => undefined,
+    )
+    try {
+      return await task
+    } finally {
+      entry.waiters -= 1
+      if (entry.waiters <= 0) this.sessionChains.delete(key)
+    }
   }
 
   /** `bot_reply` 工具：直接回复当前连接器会话，并抑制最终文本自动发送。 */
@@ -787,7 +1093,7 @@ export class BotConnectorService {
       .catch((error: unknown) => {
         console.warn(`[wexora-server] connector 回复失败（${target.connector.id}）：`, error)
       })
-    this.replied.add(sessionId)
+    this.replied.add(target.messageKey)
     return true
   }
 
@@ -812,12 +1118,26 @@ export class BotConnectorService {
   ): Promise<{ status?: number; body?: unknown }> {
     const connector = this.get(connectorId)
     if (!connector.enabled) return { status: 404, body: { ok: false, error: 'connector-disabled' } }
+    // B-1：每 connector 令牌桶限流（默认 30 次/分钟），超限返回 429 + Retry-After。
+    const rate = inboundRateLimiter.consume('connector:' + connector.id)
+    if (!rate.ok) {
+      return {
+        status: 429,
+        body: { ok: false, error: 'rate-limited', retryAfter: rate.retryAfterSec },
+      }
+    }
     let message: BotInboundMessage | undefined
     if (connector.service === 'feishu' || connector.service === 'lark') {
+      const auth = this.verifyLarkHttp(connector, body, headers)
+      if (auth !== undefined) return auth
       message = normalizeFeishu(connector, body)
+      // B-1：sender.id 只能取自通过验签/凭据校验后的飞书载荷，且平台 id 作为去重键的一部分。
     } else if (connector.service === 'webhook') {
+      // B-5：投递方可用 `X-Webhook-Id` 头带一个稳定 id，重投时不会重复起会话。
+      const webhookId = str(headers['x-webhook-id'] ?? headers['X-Webhook-Id'])
       message = {
         id: newMessageId(),
+        ...(webhookId.length > 0 ? { platformId: webhookId } : {}),
         connectorId: connector.id,
         service: 'webhook',
         chat: { id: 'webhook', kind: 'dm', title: 'Webhook' },
@@ -839,6 +1159,74 @@ export class BotConnectorService {
     if (message === undefined) return { status: 400, body: { ok: false, error: 'invalid payload' } }
     await this.ingest(message)
     return { status: 200, body: { ok: true } }
+  }
+
+  /**
+   * B-1：飞书入站鉴权。
+   * 1. 配置了 encryptKey（config.encryptKey）→ 强制校验 X-Lark-Signature + 5 分钟时间戳窗口 + nonce 去重；
+   * 2. 未配置 encryptKey 但有 verification token（credential）→ 至少比对 body.header.token；
+   * 3. 两者都没有 → 拒绝匿名飞书回调（401），不进入 canAsk。
+   * 返回 undefined 表示校验通过，否则返回可直接返回给 HTTP 层的拒绝响应。
+   */
+  private verifyLarkHttp(
+    connector: BotConnector,
+    body: string,
+    headers: Record<string, string | string[] | undefined>,
+  ): { status: number; body: unknown } | undefined {
+    const credential = this.credentialOf(connector) ?? ''
+    const config = (connector.config ?? {}) as Record<string, unknown>
+    const encryptKey = typeof config.encryptKey === 'string' ? config.encryptKey : ''
+    let parsed: Record<string, unknown>
+    try {
+      const value = JSON.parse(body) as unknown
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        return { status: 400, body: { ok: false, error: 'invalid-lark-json' } }
+      }
+      parsed = value as Record<string, unknown>
+    } catch {
+      return { status: 400, body: { ok: false, error: 'invalid-lark-json' } }
+    }
+
+    if (encryptKey.length > 0) {
+      const ts = headerValue(headers, 'x-lark-request-timestamp')
+      const nonce = headerValue(headers, 'x-lark-request-nonce')
+      const signature = headerValue(headers, 'x-lark-signature')
+      if (ts.length === 0 || nonce.length === 0 || signature.length === 0) {
+        return { status: 401, body: { ok: false, error: 'missing-lark-signature' } }
+      }
+      const tsNum = Number(ts)
+      if (!Number.isFinite(tsNum) || tsNum <= 0) {
+        return { status: 401, body: { ok: false, error: 'invalid-lark-timestamp' } }
+      }
+      const tsMs = tsNum < 1e12 ? tsNum * 1000 : tsNum
+      if (Math.abs(Date.now() - tsMs) > 5 * 60_000) {
+        return { status: 401, body: { ok: false, error: 'stale-lark-timestamp' } }
+      }
+      if (!verifyLarkSignature(body, ts, nonce, encryptKey, signature)) {
+        return { status: 401, body: { ok: false, error: 'invalid-lark-signature' } }
+      }
+      const now = Date.now()
+      for (const [key, expiresAt] of this.larkNonces) {
+        if (expiresAt <= now) this.larkNonces.delete(key)
+      }
+      const nonceKey = connector.id + ':' + nonce
+      if (this.larkNonces.has(nonceKey)) {
+        return { status: 401, body: { ok: false, error: 'replayed-lark-nonce' } }
+      }
+      this.larkNonces.set(nonceKey, now + 10 * 60_000)
+      return undefined
+    }
+
+    if (credential.length > 0) {
+      const headerObj = (parsed.header ?? {}) as Record<string, unknown>
+      const token = typeof headerObj.token === 'string' ? headerObj.token : ''
+      if (!safeEqualText(token, credential)) {
+        return { status: 401, body: { ok: false, error: 'invalid-lark-token' } }
+      }
+      return undefined
+    }
+
+    return { status: 401, body: { ok: false, error: 'lark-auth-not-configured' } }
   }
 
   private async waitFor(sessionId: string): Promise<void> {

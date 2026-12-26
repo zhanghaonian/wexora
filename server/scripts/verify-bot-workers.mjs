@@ -122,7 +122,7 @@ await test('start：git worktree + 分支 + worker 会话 cwd', async () => {
   assert.equal(worker.isolated, true)
   assert.ok(worker.worktree !== undefined)
   assert.equal(fs.existsSync(worker.worktree), true)
-  assert.match(worker.branch, /^bot\/bot-verify\/item-verify-1$/)
+  assert.match(worker.branch, /^bot\/bot-verify\/item-verify-worker-/)
   const session = sessions.find((item) => item.sessionId === worker.sessionId)
   assert.equal(session.cwd, worker.worktree)
   assert.equal(session.botChatKind, 'worker')
@@ -220,6 +220,60 @@ await test('RPC：bot.worker.* 注册与返回形状', async () => {
 
   const missing = await dispatch('bot.worker.stop', { workerId: 'nope' })
   assert.equal(missing.ok, false)
+})
+
+// ---------------------------------------------------------------- B-6 P1 增补
+
+await test('B-6：无 itemUid 的 worker 也隔离（adhoc ref）', async () => {
+  const before = sessions.length
+  const { worker } = workers.start({ botId: BOT, prompt: '无 item 的临时 worker' })
+  assert.equal(worker.isolated, true)
+  assert.ok(typeof worker.worktree === 'string' && worker.worktree.includes('adhoc-'), `worktree=${worker.worktree}`)
+  assert.ok(sessions[before].cwd === worker.worktree, 'worker 会话 cwd 应在隔离 worktree 里')
+  workers.stop(worker.id)
+  if (worker.worktree !== undefined) removeWorktree(repo, worker.worktree)
+})
+
+await test('B-6：同 ref 二次创建且有未提交改动时不删旧目录、返回新路径', async () => {
+  const first = createBotWorktree(repo, 'folder-dirty', 'same-ref')
+  assert.ok(first !== undefined)
+  fs.writeFileSync(path.join(first.path, 'uncommitted.txt'), 'do not lose me\n', 'utf8')
+  const second = createBotWorktree(repo, 'folder-dirty', 'same-ref')
+  assert.ok(second !== undefined)
+  assert.notEqual(second.path, first.path, '脏 worktree 冲突时必须换目录')
+  assert.equal(fs.existsSync(path.join(first.path, 'uncommitted.txt')), true, '旧目录及未提交文件必须保留')
+  assert.equal(fs.readFileSync(path.join(first.path, 'uncommitted.txt'), 'utf8'), 'do not lose me\n')
+  assert.ok(fs.existsSync(path.join(second.path, 'README.md')), '新 worktree 正常可用')
+  removeWorktree(repo, first.path)
+  removeWorktree(repo, second.path)
+})
+
+await test('B-6：waitFor 超时主动调用 cancel 再置 error', async () => {
+  const cancelledIds = []
+  const hangingHooks = {
+    ...hooks,
+    createWorktree: () => undefined,
+    async prompt() {
+      // 永不主动结束
+    },
+    isRunning: () => true,
+    cancel(sessionId) {
+      cancelledIds.push(sessionId)
+      hangingHooks.__running = false
+    },
+    __running: true,
+  }
+  // 让 isRunning 在 cancel 后返回 false，验证取消确实发生
+  hangingHooks.isRunning = () => hangingHooks.__running
+  const timeoutService = new BotWorkerService(hangingHooks, { waitTimeoutMs: 180 })
+  const { worker } = timeoutService.start({ botId: BOT, prompt: 'hang forever', worktree: false })
+  const deadline = Date.now() + 3_000
+  while (worker.status === 'running' && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  assert.equal(worker.status, 'error')
+  assert.ok(cancelledIds.includes(worker.sessionId), '超时后必须调用 hooks.cancel')
+  assert.ok((worker.error ?? '').includes('timed out'))
 })
 
 // ---------------------------------------------------------------- 汇总

@@ -26,19 +26,19 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 import net from 'node:net'
-import { lookup } from 'node:dns/promises'
+import { ToolError, allowPrivateHosts, assertPublicUrl, isPrivateHost } from '../services/urlGuard.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { SkillService } from '../services/skills.js'
 import type { McpService } from '../services/mcp.js'
 import type { JobService } from '../services/jobs.js'
 import type { WorkflowService } from '../services/workflows.js'
 import { dataDir } from '../store/paths.js'
-import { isHostAllowed } from '../services/networkPolicy.js'
+import { assertToolNetworkTarget, isHostAllowed } from '../services/networkPolicy.js'
 import { cacheGet, cacheKey, cacheSet, isCacheableTool } from '../services/toolCache.js'
 import { decodeConsoleOutput } from '../utils/console-output.js'
-import { sandboxArgvFor, shellSpawnCommand } from '../utils/shell.js'
+import { sandboxArgvFor, sandboxHelperArgs, shellSpawnCommand } from '../utils/shell.js'
 import { buildToolEnv, mergeToolEnv } from '../services/toolEnv.js'
-import { findSandboxHelper, toolSandboxEnabled } from '../sandbox/helper.js'
+import { requireSandboxHelper, sandboxWriteArgs, toolSandboxEnabled } from '../sandbox/helper.js'
 import {
   allowTool,
   checkExecutionGate,
@@ -46,9 +46,22 @@ import {
   currentToolSession,
   currentToolSignal,
   effectivePermissionOf,
+  getSessionAccessMode,
+  getSessionSandbox,
   isToolAllowed,
+  runWithToolDeadline,
   type PermissionCategory,
 } from '../services/toolPermissions.js'
+import {
+  assertFresh,
+  currentObservationSession,
+  observationEnabled,
+  recordAfterWrite,
+  recordObservation,
+  runWithObservationSession,
+} from '../services/fsObservation.js'
+import { isSpillPath, shouldSpillTool, spillText, spilledContent } from '../services/spill.js'
+import { runPostToolHooks, runPreToolHooks } from '../services/hooks.js'
 import { unifiedDiff } from '../utils/diff.js'
 import { applyChangesAtomically, applyOpToText, opsFromEdits, parsePatch } from './patch.js'
 import { validateToolArgs } from './schema.js'
@@ -75,6 +88,93 @@ export interface ToolDefinition {
   schemaVersion?: number
   /** 工具分组（P3-03）；缺省按名称推断。 */
   group?: string
+  /**
+   * G-4：单次调用的截止时间（ms）。到点后由 registry 返回 `TOOL_TIMEOUT`，
+   * 并向工具传入 `currentToolSignal()`（协作式：不硬杀线程）。
+   * 未声明时用内置默认表 `TOOL_TIMEOUTS`；两者都没有则不限时。
+   */
+  timeoutMs?: number
+}
+
+/**
+ * G-4：内置工具的默认截止时间（ms）。
+ *
+ * 内核（`dsh` 的 `bash`/`read`/`write`/`edit`）有意不给这些工具声明超时，
+ * 只让工具自己内部计时；Wexora 的做法是全部声明，形成完整覆盖（文档 §12
+ * G-4 的「可超越点」）。数值取「正常最快完成时间的 2~5 倍」，避免误伤慢机器。
+ */
+const TOOL_TIMEOUTS: Readonly<Record<string, number>> = {
+  read_file: 30_000,
+  stat: 30_000,
+  list_dir: 30_000,
+  view_image: 60_000,
+  write_file: 60_000,
+  edit_file: 60_000,
+  apply_patch: 120_000,
+  move_file: 60_000,
+  delete_file: 60_000,
+  glob: 120_000,
+  search_text: 120_000,
+  run_command: 300_000,
+  job_start: 30_000,
+  job_list: 30_000,
+  job_output: 60_000,
+  job_kill: 30_000,
+  web_fetch: 120_000,
+  web_search: 60_000,
+  wait_for_change: 300_000,
+  json_output: 30_000,
+  skill: 30_000,
+  workflow_list: 30_000,
+  workflow_run: 300_000,
+  workflow_status: 30_000,
+  office_write: 120_000,
+  chart_svg: 30_000,
+  image_svg: 30_000,
+  image_generate: 240_000,
+  design_render: 120_000,
+  browser_cdp: 90_000,
+  computer_use: 60_000,
+  screenshot: 45_000,
+  screen_record: 120_000,
+}
+
+/** 单个工具结果的内联上限（字节）。超过则 spill 到磁盘。 */
+const DEFAULT_TOOL_RESULT_INLINE_BYTES = 50_000
+
+/** 环境变量覆盖：`WEXORA_TOOL_RESULT_MAX_BYTES`（0 = 关闭 spill）。 */
+function toolResultInlineLimit(): number {
+  const raw = process.env.WEXORA_TOOL_RESULT_MAX_BYTES
+  if (raw === undefined || raw.trim().length === 0) return DEFAULT_TOOL_RESULT_INLINE_BYTES
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_TOOL_RESULT_INLINE_BYTES
+}
+
+/**
+ * G-2：把超限的工具结果替换成「有界预览 + 落盘全文 + 取回指引」。
+ *
+ * 只处理 `content` 文本；`output`（结构化）保持不变，但把 `spill_path`
+ * 塞进去，模型与前端都能看到全文在哪。跳过 `read_file` / `write_file` 等
+ * 会形成 `read → spill → read again` 循环的工具。
+ */
+function maybeSpill(name: string, args: Record<string, unknown>, result: ToolResult): ToolResult {
+  if (result.isError === true || result.content === undefined) return result
+  if (!shouldSpillTool(name)) return result
+  const limit = toolResultInlineLimit()
+  if (limit <= 0) return result
+  const bytes = Buffer.byteLength(result.content, 'utf8')
+  if (bytes <= limit) return result
+  const spill = spillText(currentToolSession(), name, result.content)
+  const output =
+    typeof result.output === 'object' && result.output !== null
+      ? { ...(result.output as Record<string, unknown>), spill_path: spill.path, spilled_bytes: spill.bytes }
+      : { spill_path: spill.path, spilled_bytes: spill.bytes }
+  return {
+    ...result,
+    output,
+    content: spilledContent(result.content, bytes, spill, name),
+    ...(args === undefined ? {} : {}),
+  }
 }
 
 export interface ToolRunner {
@@ -180,18 +280,6 @@ const IGNORE_DIRS = new Set([
   '_internal',
   'vendor',
 ])
-
-/** 工具级错误：带可识别 code 与 details。 */
-class ToolError extends Error {
-  constructor(
-    public readonly code: string,
-    message: string,
-    public readonly details?: Record<string, unknown>,
-  ) {
-    super(message)
-    this.name = 'ToolError'
-  }
-}
 
 function failure(code: string, message: string, details?: Record<string, unknown>): ToolResult {
   return {
@@ -447,6 +535,8 @@ function runShell(
   env: Record<string, string>,
   signal?: AbortSignal,
   shell: 'cmd' | 'bash' | 'powershell' = 'cmd',
+  sandboxWrite: string[] = [],
+  sandboxEnabledOverride?: boolean,
 ): Promise<ShellOutcome> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
@@ -511,7 +601,10 @@ function runShell(
     // 不再依赖 `shell: true` 的字符串拼接。
     const childEnv = mergeToolEnv(buildToolEnv(), env)
     const sandboxArgv = sandboxArgvFor(shell, command, tempFile)
-    const helper = sandboxArgv === undefined || !toolSandboxEnabled() ? undefined : findSandboxHelper()
+    const helper =
+      sandboxArgv === undefined || !(sandboxEnabledOverride ?? toolSandboxEnabled())
+        ? undefined
+        : requireSandboxHelper('run_command')
     const proc =
       helper === undefined || sandboxArgv === undefined
         ? spawn(spawnCommand, [], {
@@ -522,12 +615,16 @@ function runShell(
             env: childEnv,
             stdio: ['ignore', 'pipe', 'pipe'],
           })
-        : spawn(helper, ['--cwd', cwd, '--', ...sandboxArgv], {
-            cwd,
-            windowsHide: true,
-            env: childEnv,
-            stdio: ['ignore', 'pipe', 'pipe'],
-          })
+        : spawn(
+            helper,
+            sandboxHelperArgs(sandboxArgv, { cwd, writeArgs: sandboxWrite }),
+            {
+              cwd,
+              windowsHide: true,
+              env: childEnv,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            },
+          )
 
     const timer = setTimeout(() => {
       timedOut = true
@@ -626,65 +723,8 @@ function killTree(proc: ReturnType<typeof spawn>): void {
 
 // ---------------------------------------------------------------- 网络
 
-/** 是否为回环 / 内网 / 云元数据地址（SSRF 拦截）。 */
-function isPrivateHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[/, '').replace(/\]$/, '')
-  if (h === 'localhost' || h.endsWith('.localhost')) return true
-  return isPrivateIp(h)
-}
-
-/** IP 字面量是否落在内网 / 保留段（含 IPv4-mapped IPv6）。 */
-function isPrivateIp(ip: string): boolean {
-  const value = ip.toLowerCase().replace(/^\[/, '').replace(/\]$/, '')
-  if (value.length === 0) return true
-  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(value)
-  if (mapped !== null) return isPrivateIp(mapped[1]!)
-  if (value === '::1' || value === '::' || value === '0:0:0:0:0:0:0:1') return true
-  if (/^f[cd][0-9a-f]{2}:/.test(value)) return true // fc00::/7 唯一本地
-  if (value.startsWith('fe80')) return true // 链路本地
-  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(value)) return true // CGNAT
-  if (/^169\.254\./.test(value)) return true // 链路本地 / 云元数据
-  if (/^127\./.test(value)) return true
-  if (/^10\./.test(value)) return true
-  if (/^192\.168\./.test(value)) return true
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(value)) return true
-  if (/^0\./.test(value)) return true
-  return false
-}
-
-/**
- * 抓之前校验目标 URL：协议、字面量内网地址、以及 DNS 解析出的全部地址。
- * 只查字面量会被 `http://2130706433/`、`http://0x7f000001/`、
- * `http://[::ffff:127.0.0.1]/` 这类写法绕过；只查 URL 则会漏掉「公网域名
- * 解析到内网」的 rebinding。
- */
-async function assertPublicUrl(parsed: URL): Promise<void> {
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new ToolError('INVALID_ARGUMENTS', `只支持 http/https：${parsed.toString()}`)
-  }
-  if (allowPrivateHosts()) return
-  if (isPrivateHost(parsed.hostname)) {
-    throw new ToolError('NETWORK_BLOCKED', `拒绝访问内网 / 回环地址：${parsed.hostname}`, { host: parsed.hostname })
-  }
-  try {
-    const entries = await lookup(parsed.hostname, { all: true })
-    for (const entry of entries) {
-      if (isPrivateIp(entry.address)) {
-        throw new ToolError('NETWORK_BLOCKED', `拒绝访问内网 / 回环地址：${parsed.hostname}（${entry.address}）`, {
-          host: parsed.hostname,
-          address: entry.address,
-        })
-      }
-    }
-  } catch (error) {
-    if (error instanceof ToolError) throw error
-    /* DNS 解析失败：交给 fetch 去报错，不在这里误杀 */
-  }
-}
-
-function allowPrivateHosts(): boolean {
-  return process.env.WEXORA_TOOL_ALLOW_PRIVATE_HOSTS === '1'
-}
+// SSRF 守卫已搬到 `services/urlGuard.ts`：`fetch_url` / `fetch_rendered` 与
+// 内置浏览器必须共用同一套判定，各写一份必然漂移。这里只留 import。
 
 interface WebResult {
   url: string
@@ -756,8 +796,9 @@ async function fetchWeb(targetUrl: string, maxChars: number, timeoutMs: number):
         headers: { 'user-agent': 'Wexora-agent/0.1 (+local)', accept: 'text/html,application/xhtml+xml,text/plain,*/*' },
       })
     } catch (error) {
+      if (error instanceof ToolError) throw error
       const message = error instanceof Error ? error.message : String(error)
-      throw new ToolError('WEB_FETCH_FAILED', `抓取失败：${message}`, { url: targetUrl })
+      throw new ToolError('WEB_NETWORK_ERROR', `抓取失败（网络层）：${message}`, { url: targetUrl })
     }
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('location')
@@ -770,13 +811,13 @@ async function fetchWeb(targetUrl: string, maxChars: number, timeoutMs: number):
     break
   }
   if (response === undefined) {
-    throw new ToolError('WEB_FETCH_FAILED', `抓取重定向超过 ${MAX_WEB_REDIRECTS} 跳`, { url: targetUrl })
+    throw new ToolError('WEB_HTTP_ERROR', `抓取重定向超过 ${MAX_WEB_REDIRECTS} 跳`, { url: targetUrl })
   }
 
   const finalUrl = new URL(current)
   const contentType = response.headers.get('content-type') ?? ''
   if (!response.ok) {
-    throw new ToolError('WEB_FETCH_FAILED', `抓取返回 HTTP ${response.status}`, { url: finalUrl.toString(), status: response.status })
+    throw new ToolError('WEB_HTTP_ERROR', `抓取返回 HTTP ${response.status}`, { url: finalUrl.toString(), status: response.status })
   }
   const reader = (
     response.body as unknown as { getReader(): { read(): Promise<{ done: boolean; value?: Uint8Array }> } } | null
@@ -849,10 +890,9 @@ async function searchWeb(query: string, topK: number): Promise<{ provider: strin
     if (endpoint.trim().length === 0) {
       throw new ToolError('SEARCH_PROVIDER_UNCONFIGURED', 'WEXORA_WEB_SEARCH_PROVIDER=endpoint 但缺少 WEXORA_WEB_SEARCH_ENDPOINT')
     }
-    const url = new URL(endpoint)
-    if (!allowPrivateHosts() && isPrivateHost(url.hostname)) {
-      throw new ToolError('NETWORK_BLOCKED', `拒绝访问内网 / 回环地址：${url.hostname}`, { host: url.hostname })
-    }
+    const url = await assertToolNetworkTarget(endpoint, {
+      allowPrivate: allowPrivateHosts() || process.env.WEXORA_TOOL_ALLOW_PRIVATE_HOSTS === '1',
+    })
     url.searchParams.set('q', query)
     url.searchParams.set('top_k', String(topK))
     const response = await fetch(url.toString(), {
@@ -872,6 +912,8 @@ async function searchWeb(query: string, topK: number): Promise<{ provider: strin
     throw new ToolError('SEARCH_PROVIDER_UNCONFIGURED', `未知的搜索 provider：${provider}`)
   }
   const endpoint = process.env.WEXORA_WEB_SEARCH_URL ?? 'https://html.duckduckgo.com/html/'
+  // T-11：先校验搜索端点策略；allowlist / SSRF 拒绝是确定性策略错误，绝不回退 Bing 绕过。
+  await assertToolNetworkTarget(endpoint, { allowPrivate: process.env.WEXORA_TOOL_ALLOW_PRIVATE_HOSTS === '1' })
   try {
     const response = await fetch(endpoint, {
       method: 'POST',
@@ -883,8 +925,11 @@ async function searchWeb(query: string, topK: number): Promise<{ provider: strin
     const html = await response.text()
     return { provider: 'duckduckgo', results: parseDuckDuckGo(html, topK) }
   } catch (error) {
+    if (error instanceof ToolError && (error.code === 'NETWORK_BLOCKED' || error.code === 'NETWORK_NOT_ALLOWED')) {
+      throw error
+    }
     // DuckDuckGo 在国内常被墙 / 反爬；自动回退到 Bing HTML，保证研究类
-    // 任务至少有一条可用的检索路径。
+    // 任务至少有一条可用的检索路径。Bing 端点同样过 allowlist / SSRF 守卫。
     const fallback = await searchBing(query, topK)
     if (fallback.length > 0) return { provider: 'bing', results: fallback }
     if (error instanceof ToolError) throw error
@@ -894,7 +939,9 @@ async function searchWeb(query: string, topK: number): Promise<{ provider: strin
 
 /** Bing HTML 端点解析（DuckDuckGo 不可用时的回退）。 */
 async function searchBing(query: string, topK: number): Promise<SearchHit[]> {
-  const url = new URL('https://www.bing.com/search')
+  const url = await assertToolNetworkTarget('https://www.bing.com/search', {
+    allowPrivate: process.env.WEXORA_TOOL_ALLOW_PRIVATE_HOSTS === '1',
+  })
   url.searchParams.set('q', query)
   url.searchParams.set('count', String(Math.min(30, Math.max(5, topK * 2))))
   const response = await fetch(url.toString(), {
@@ -1133,7 +1180,7 @@ export class ToolRegistry implements ToolRunner {
     return this.tools.has(name)
   }
 
-  async run(name: string, args: Record<string, unknown>): Promise<ToolResult> {
+  async run(name: string, args: Record<string, unknown>, opts?: { sessionId?: string }): Promise<ToolResult> {
     const tool = this.tools.get(name)
     if (tool === undefined) {
       return failure('UNKNOWN_TOOL', `未知工具：${name}`, { tool: name })
@@ -1147,26 +1194,104 @@ export class ToolRegistry implements ToolRunner {
     if (invalid !== undefined) {
       return failure('INVALID_TOOL_ARGS', invalid, { tool: name })
     }
-    const gate = checkExecutionGate(name, undefined, args)
+    const gate = checkExecutionGate(name, opts?.sessionId, args)
     if (!gate.ok) {
       return failure(str(gate.code), str(gate.message), gate.details)
     }
     // 幂等读工具短 TTL 缓存；写 / 执行类不缓存。
+    // 命中缓存说明没有真正执行工具，因此跳过 Pre/Post 外部钩子。
     const key = isCacheableTool(name) ? cacheKey(name, args ?? {}) : undefined
     if (key !== undefined) {
       const cached = cacheGet<ToolResult>(key)
       if (cached !== undefined) return cached
     }
+    // PreToolUse 生命周期钩子：放在权限审批门禁（checkExecutionGate）之后、真实执行之前。
+    // 钩子拦截以 isError（HOOK_BLOCKED）回给模型调整，不炸回合；钩子自身超时/崩溃 fail-open。
+    const hookSessionId = opts?.sessionId ?? currentToolSession()
+    const hookCwd = this.effectiveRoot()
+    const preHook = await runPreToolHooks({
+      toolName: name,
+      args: args ?? {},
+      cwd: hookCwd,
+      ...(hookSessionId === undefined ? {} : { sessionId: hookSessionId }),
+    })
+    if (preHook.blocked) {
+      return failure('HOOK_BLOCKED', preHook.reason ?? '已被 PreToolUse 钩子拦截', { hook: true })
+    }
     try {
-      const result = await tool.run(args ?? {})
+      const result = await this.executeWithDeadline(name, tool, args ?? {})
       if (key !== undefined && result.isError !== true) cacheSet(key, result)
-      return result
+      const spilled = maybeSpill(name, args ?? {}, result)
+      // PostToolUse 生命周期钩子：仅工具成功时触发，把格式化 / lint 反馈附加给模型，
+      // 不改动 isError 与已写入的 TTL 缓存（缓存只存工具自身结果）。
+      if (result.isError !== true) {
+        const postHook = await runPostToolHooks({
+          toolName: name,
+          args: args ?? {},
+          cwd: hookCwd,
+          ...(hookSessionId === undefined ? {} : { sessionId: hookSessionId }),
+        })
+        if (postHook.feedback.length > 0) {
+          return { ...spilled, content: `${spilled.content ?? ''}${postHook.feedback}` }
+        }
+      }
+      return spilled
     } catch (error) {
       if (error instanceof ToolError) {
         return failure(error.code, error.message, error.details)
       }
       const message = error instanceof Error ? error.message : String(error)
       return failure('TOOL_FAILED', message)
+    }
+  }
+
+  /**
+   * G-4：在截止时间下执行单个工具。
+   *
+   * - 声明了 `tool.timeoutMs` 或命中内置 `TOOL_TIMEOUTS` 时才建定时器；
+   * - 到点 `controller.abort()`，`currentToolSignal()` 立即返回已中止的
+   *   signal（协作式：工具自己决定是否响应）；
+   * - 定时器触发但工具不响应时，`Promise.race` 仍然按截止时间返回
+   *   `TOOL_TIMEOUT`（不会一直等）。
+   */
+  private async executeWithDeadline(
+    name: string,
+    tool: ToolDefinition,
+    args: Record<string, unknown>,
+  ): Promise<ToolResult> {
+    const envRaw = process.env.WEXORA_TOOL_TIMEOUT_MS
+    const envCap = envRaw === undefined || envRaw.trim().length === 0 ? 0 : Number(envRaw)
+    const declared = tool.timeoutMs ?? TOOL_TIMEOUTS[name] ?? 0
+    // 环境变量是「上限」：只把声明值往下压，永不放大——否则「生产出问题 → 调大超时掩盖问题」
+    // 会成为一条合法路径。声明为 0/未声明时，env 会把「不限时」收紧成 envCap。
+    const timeoutMs =
+      Number.isFinite(envCap) && envCap > 0 ? Math.min(declared > 0 ? declared : envCap, envCap) : declared
+    if (!(timeoutMs > 0)) return tool.run(args)
+
+    const controller = new AbortController()
+    let expired = false
+    let timer: NodeJS.Timeout | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        expired = true
+        controller.abort()
+        reject(new ToolError('TOOL_TIMEOUT', `${name} 执行超过 ${timeoutMs}ms 截止时间`, { tool: name, timeoutMs }))
+      }, timeoutMs)
+      timer.unref?.()
+    })
+    try {
+      return await runWithToolDeadline(
+        { signal: controller.signal, timeoutMs, tool: name, expired: () => expired },
+        () => Promise.race([tool.run(args), deadline]),
+      )
+    } catch (error) {
+      if (error instanceof ToolError) throw error
+      if (expired) {
+        throw new ToolError('TOOL_TIMEOUT', `${name} 执行超过 ${timeoutMs}ms 截止时间`, { tool: name, timeoutMs })
+      }
+      throw error
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
     }
   }
 
@@ -1546,40 +1671,92 @@ export class ToolRegistry implements ToolRunner {
           start_line: { type: 'integer', description: '行号模式：从第几行开始读（1 起）', minimum: 1 },
           max_lines: { type: 'integer', description: '行号模式：最多读多少行，默认 2000', minimum: 1 },
           offset: { type: 'integer', description: '字节模式：从第几个字节开始读，默认 0', minimum: 0 },
-          max_bytes: { type: 'integer', description: '本次最多读多少字节，默认 200000', minimum: 1 },
+          max_bytes: { type: 'integer', description: '字节模式：本次最多读多少字节，默认 200000', minimum: 1 },
+          max_scan_bytes: { type: 'integer', description: '行号模式：最多扫描的字节数（默认 64MB，用于超大文件估算总行数）', minimum: 65536 },
         },
         required: ['path'],
         additionalProperties: false,
       },
       run: async (args) => {
-        const target = resolveWithin(this.effectiveRoot(), str(args.path))
-        if (!isFile(target)) throw new ToolError('FILE_NOT_FOUND', `文件不存在：${target}`, { path: str(args.path) })
+        const input = str(args.path)
+        // G-2：spill 文件落在 `<dataDir>/spill/`（工作区之外），允许读——
+        // 否则「超限结果 → 落盘 → 模型取回」这条链路会自相矛盾。
+        const target = isSpillPath(input) ? path.resolve(input) : resolveWithin(this.effectiveRoot(), input)
+        if (!isFile(target)) throw new ToolError('FILE_NOT_FOUND', `文件不存在：${target}`, { path: input })
         const size = fs.statSync(target).size
+        // G-5：读成功即记录观测（后续 write/edit 的新鲜度校验依据）。
+        recordObservation(target)
         const startLine = args.start_line === undefined ? undefined : Math.max(1, Math.floor(num(args.start_line, 1)))
         if (startLine !== undefined) {
-          // P2-28：行号模式。模型按行定位，字节 offset 既难用又会切断 UTF-8。
+          // T-15 / P2-28：行号模式按真实行号分块流式扫描，不再只读前 maxBytes 字节。
           const maxLines = clamp(num(args.max_lines, 2_000), 1, 20_000)
-          const maxBytes = clamp(num(args.max_bytes, MAX_READ_BYTES), 1, MAX_READ_BYTES)
-          const length = Math.min(size, maxBytes)
-          const buffer = Buffer.alloc(length)
+          const maxScanBytes = clamp(num(args.max_scan_bytes, 64 * 1024 * 1024), 65_536, 512 * 1024 * 1024)
+          const selected: Array<{ no: number; text: string }> = []
+          let tail = Buffer.alloc(0)
+          let lineNo = 1
+          let pos = 0
+          const chunk = Buffer.allocUnsafe(256 * 1024)
+          const consumeLine = (lineBuf: Buffer, no: number) => {
+            const clean = lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 13 ? lineBuf.subarray(0, lineBuf.length - 1) : lineBuf
+            if (no >= startLine && selected.length < maxLines) selected.push({ no, text: clean.toString('utf-8') })
+          }
           const handle = fs.openSync(target, 'r')
           try {
-            fs.readSync(handle, buffer, 0, length, 0)
+            for (;;) {
+              if (pos >= size || pos >= maxScanBytes) break
+              const toRead = Math.min(chunk.length, size - pos, maxScanBytes - pos)
+              const readBytes = fs.readSync(handle, chunk, 0, toRead, pos)
+              if (readBytes <= 0) break
+              const slice = chunk.subarray(0, readBytes)
+              if (slice.includes(0)) throw new ToolError('NOT_A_TEXT_FILE', '二进制文件无法按文本读取；图片请改用 view_image', { path: target })
+              pos += readBytes
+              const data = tail.length > 0 ? Buffer.concat([tail, slice]) : Buffer.from(slice)
+              let idx = 0
+              let nl = data.indexOf(10, idx)
+              while (nl !== -1) {
+                consumeLine(data.subarray(idx, nl), lineNo)
+                lineNo += 1
+                idx = nl + 1
+                nl = data.indexOf(10, idx)
+              }
+              tail = idx < data.length ? Buffer.from(data.subarray(idx)) : Buffer.alloc(0)
+              if (lineNo < startLine && tail.length > 1024 * 1024) tail = tail.subarray(tail.length - 1024)
+            }
           } finally {
             fs.closeSync(handle)
           }
-          if (buffer.includes(0)) throw new ToolError('NOT_A_TEXT_FILE', '二进制文件无法按文本读取；图片请改用 view_image', { path: target })
-          const lines = buffer.toString('utf-8').split(/\r?\n/)
-          const from = Math.min(startLine - 1, Math.max(0, lines.length - 1))
-          const to = Math.min(lines.length, from + maxLines)
-          const selected = lines.slice(from, to)
-          const numbered = selected.map((line, index) => `${from + index + 1}\t${line}`).join('\n')
-          const truncated = to < lines.length || length < size
-          const content = truncated
-            ? `${numbered}\n... (已读 ${from + 1}-${to} 行，共 ${lines.length} 行${length < size ? `；文件 ${size} 字节超过本次上限 ${maxBytes}` : ''}；用 start_line=${to + 1} 续读)`
-            : numbered
+          const scanComplete = pos >= size
+          if (scanComplete && tail.length > 0) {
+            consumeLine(tail, lineNo)
+            lineNo += 1
+          }
+          const totalLines = scanComplete ? (size === 0 ? 0 : lineNo - (tail.length === 0 ? 1 : 0)) : undefined
+          const fromLine = selected.length > 0 ? selected[0].no : startLine
+          const toLine = selected.length > 0 ? selected[selected.length - 1].no : startLine - 1
+          const hasMoreSelected = selected.length >= maxLines
+          const truncated = totalLines !== undefined ? toLine < totalLines : hasMoreSelected || pos < size
+          const numbered = selected.map((item) => `${item.no}\t${item.text}`).join('\n')
+          let content: string
+          if (selected.length === 0) {
+            content = totalLines !== undefined
+              ? `(无匹配行：起始行 ${startLine} 超出文件总行数 ${totalLines})`
+              : `(前 ${pos} 字节内未找到第 ${startLine} 行，已扫描 ${pos}/${size} 字节)`
+          } else if (truncated) {
+            const scope = totalLines !== undefined ? `共 ${totalLines} 行` : `已扫描 ${pos}/${size} 字节`
+            content = `${numbered}\n... (已读 ${fromLine}-${toLine} 行，${scope}；用 start_line=${toLine + 1} 续读)`
+          } else {
+            content = numbered
+          }
           return success(
-            { path: target, start_line: from + 1, end_line: to, total_lines: lines.length, truncated },
+            {
+              path: target,
+              start_line: fromLine,
+              end_line: toLine,
+              ...(totalLines !== undefined ? { total_lines: totalLines } : {}),
+              total_bytes: size,
+              scanned_bytes: pos,
+              truncated,
+            },
             content,
           )
         }
@@ -1630,6 +1807,7 @@ export class ToolRegistry implements ToolRunner {
           mtime: info.mtimeMs,
           ctime: info.ctimeMs,
         }
+        recordObservation(target)
         return success(
           output,
           `${output.type} ${target} · ${info.size} 字节 · 修改于 ${new Date(info.mtimeMs).toISOString()}`,
@@ -1775,6 +1953,12 @@ export class ToolRegistry implements ToolRunner {
         const target = resolveWithin(this.effectiveRoot(), str(args.path))
         assertWriteAllowed(target)
         assertNoConflict(target, args)
+        // G-5：写入前的新鲜度校验（read-before-write）。
+        assertFresh(target, {
+          allowCreate: true,
+          ...(typeof args.expected_hash === 'string' ? { expectedHash: args.expected_hash } : {}),
+          ...(typeof args.expected_mtime === 'number' ? { expectedMtime: args.expected_mtime } : {}),
+        })
         const content = str(args.content)
         const bytes = Buffer.byteLength(content, 'utf-8')
         if (bytes > MAX_WRITE_BYTES) {
@@ -1798,6 +1982,8 @@ export class ToolRegistry implements ToolRunner {
         } catch (error) {
           throw new ToolError('WRITE_FAILED', error instanceof Error ? error.message : String(error), { path: target })
         }
+        // G-5：写成功后刷新观测，否则同一会话里连着写同一文件会被自己拦住。
+        recordAfterWrite(target)
         return success(
           { path: target, bytes, chars: content.length, append, ...(diff === undefined ? {} : { diff }) },
           `已写入 ${target}（${content.length} 字符）${diff === undefined ? '' : `\n${diff}`}`,
@@ -1828,6 +2014,12 @@ export class ToolRegistry implements ToolRunner {
         assertWriteAllowed(target)
         if (!isFile(target)) throw new ToolError('FILE_NOT_FOUND', `文件不存在：${target}`, { path: str(args.path) })
         assertNoConflict(target, args)
+        // G-5：编辑同样要求先读过（旧字符串本身就是观测的间接证据，但显式
+        // 校验能抓住「读的是旧版本、文件已被别人改过」这种情形）。
+        assertFresh(target, {
+          ...(typeof args.expected_hash === 'string' ? { expectedHash: args.expected_hash } : {}),
+          ...(typeof args.expected_mtime === 'number' ? { expectedMtime: args.expected_mtime } : {}),
+        })
         const oldString = str(args.old_string)
         const newString = str(args.new_string)
         if (oldString.length === 0) throw new ToolError('INVALID_ARGUMENTS', 'old_string 不能为空')
@@ -1849,6 +2041,7 @@ export class ToolRegistry implements ToolRunner {
         } catch (error) {
           throw new ToolError('EDIT_FAILED', error instanceof Error ? error.message : String(error), { path: target })
         }
+        recordAfterWrite(target)
         const diff = text === updated ? undefined : unifiedDiff(text, updated).diff
         return success(
           {
@@ -1902,6 +2095,18 @@ export class ToolRegistry implements ToolRunner {
         if (ops.length > 200) {
           throw new ToolError('TOO_MANY_CHANGES', `一次最多 200 个变更，当前 ${ops.length}`, { count: ops.length })
         }
+        // G-5：逐文件校验观测新鲜度。`Add File`（目标还不存在）允许，
+        // 其余（Update / Delete / 覆盖写）都要求这个文件被读过。
+        for (const op of ops) {
+          const target = resolveWithin(root, op.path)
+          if (!fs.existsSync(target)) {
+            if (op.delete === true) {
+              throw new ToolError('FS_NOT_OBSERVED', `要删除的文件不存在：${target}`, { path: target })
+            }
+            continue
+          }
+          assertFresh(target, { allowCreate: false })
+        }
         // 逐条校验路径与写范围，全部通过才落盘。
         const resolve = (input: string): string => {
           const target = resolveWithin(root, input)
@@ -1910,6 +2115,9 @@ export class ToolRegistry implements ToolRunner {
         }
         try {
           const { changes } = applyChangesAtomically(root, ops, resolve)
+          for (const change of changes) {
+            if (change.op.delete !== true) recordAfterWrite(change.target)
+          }
           const diffs = changes
             .filter((change) => change.before !== change.after)
             .map((change) => unifiedDiff(change.before, change.after).diff)
@@ -2042,6 +2250,8 @@ export class ToolRegistry implements ToolRunner {
         const body = entries.length === 0
           ? '(空目录)'
           : entries.map((item) => `${item.name}${item.type === 'file' && item.size !== undefined ? ` (${item.size}B)` : ''}`).join('\n')
+        // G-5：列目录也是一次观测（模型据此判断「文件还不存在，可以新建」）。
+        recordObservation(target)
         return success({ path: target, entries, count: entries.length, truncated }, body)
       },
     })
@@ -2080,7 +2290,8 @@ export class ToolRegistry implements ToolRunner {
       description:
         '在工作区文件内容里搜索文本或正则，返回 `路径:行号` 与命中内容。' +
         '参数: pattern（必填）；path（可选）；glob（按文件名过滤）；regex（默认 false，按字面量）；' +
-        'case_sensitive（默认 false）；context_lines（0-10）；max_results（默认 100）；max_file_bytes（默认 2000000）。',
+        'case_sensitive（默认 false）；context_lines（0-10）；max_results（默认 100）；max_file_bytes（默认 2000000）；' +
+        'timeout_ms（默认 5000，上限 30000）。返回的 path 为相对 base 的 posix 路径，另附 abs_path。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2092,6 +2303,7 @@ export class ToolRegistry implements ToolRunner {
           context_lines: { type: 'integer', minimum: 0, maximum: 10 },
           max_results: { type: 'integer', default: 100, minimum: 1 },
           max_file_bytes: { type: 'integer', minimum: 1024 },
+          timeout_ms: { type: 'integer', minimum: 50, maximum: 30000, default: 5000 },
         },
         required: ['pattern'],
         additionalProperties: false,
@@ -2113,41 +2325,112 @@ export class ToolRegistry implements ToolRunner {
         const maxFileBytes = clamp(num(args.max_file_bytes, MAX_FILE_BYTES), 1024, MAX_FILE_BYTES)
         const contextLines = clamp(Math.floor(num(args.context_lines, 0)), 0, 10)
         const globPattern = str(args.glob).trim()
-        const walked = walkFiles(this.effectiveRoot(), base, {
-          glob: globPattern.length === 0 ? undefined : globPattern,
-          maxEntries: MAX_LIST_ENTRIES,
-          skipIgnoreDirs: true,
-        })
-        const results: Array<{ path: string; line: number; text: string }> = []
+        // T-16：path 支持指向单个文件，此时相对路径基准取其所在目录。
+        const singleFile = fs.statSync(base).isFile()
+        const searchBase = singleFile ? path.dirname(base) : base
+        const walked = singleFile
+          ? { files: [path.basename(base)], truncated: false }
+          : walkFiles(this.effectiveRoot(), searchBase, {
+              glob: globPattern.length === 0 ? undefined : globPattern,
+              maxEntries: MAX_LIST_ENTRIES,
+              skipIgnoreDirs: true,
+            })
+        const timeoutMs = clamp(num(args.timeout_ms, 5_000), 50, 30_000)
+        // T-16：正则匹配放到 worker_threads 执行，超时 terminate，避免 ReDoS 卡死主进程事件循环。
+        const workerSource = [
+          "const { parentPort, workerData } = require('node:worker_threads');",
+          'const re = new RegExp(workerData.source, workerData.flags);',
+          "parentPort.on('message', (msg) => {",
+          '  const out = [];',
+          '  let reachedLimit = false;',
+          '  for (const file of msg.files) {',
+          '    if (out.length >= msg.maxResults) { reachedLimit = true; break; }',
+          '    const lines = file.content.split(/\\r?\\n/);',
+          '    for (let i = 0; i < lines.length; i++) {',
+          '      if (out.length >= msg.maxResults) { reachedLimit = true; break; }',
+          '      re.lastIndex = 0;',
+          '      if (!re.test(lines[i])) continue;',
+          '      const s = Math.max(0, i - msg.contextLines);',
+          '      const e = Math.min(lines.length - 1, i + msg.contextLines);',
+          '      const text = lines.slice(s, e + 1).map((l, k) => (s + k + 1) + ": " + l).join("\\n");',
+          '      out.push({ path: file.path, line: i + 1, text });',
+          '    }',
+          '    if (out.length >= msg.maxResults) break;',
+          '  }',
+          '  parentPort.postMessage({ id: msg.id, matches: out, reachedLimit });',
+          '});',
+        ].join('\n')
+        const results: Array<{ path: string; abs_path: string; line: number; text: string }> = []
         let truncated = walked.truncated
+        const absByRel = new Map<string, string>()
         for (const rel of walked.files) {
-          if (results.length >= maxResults) {
-            truncated = true
-            break
+          const full = path.join(searchBase, rel)
+          absByRel.set(rel.split(path.sep).join('/'), full)
+        }
+        let batch: Array<{ path: string; content: string }> = []
+        let batchBytes = 0
+        const { Worker } = await import('node:worker_threads')
+        const worker = new Worker(workerSource, {
+          eval: true,
+          workerData: { source: expression.source, flags: caseSensitive ? '' : 'i' },
+        })
+        let nextId = 1
+        const pending = new Map<number, { resolve: (v: { matches: typeof results; reachedLimit: boolean }) => void; reject: (e: unknown) => void }>()
+        worker.on('message', (msg: { id: number; matches: typeof results; reachedLimit: boolean }) => {
+          const entry = pending.get(msg.id)
+          if (entry === undefined) return
+          pending.delete(msg.id)
+          entry.resolve({ matches: msg.matches, reachedLimit: msg.reachedLimit })
+        })
+        worker.on('error', (err) => {
+          for (const entry of pending.values()) entry.reject(new ToolError('SEARCH_FAILED', '搜索 worker 异常：' + err.message))
+          pending.clear()
+        })
+        let timedOut = false
+        const timer = setTimeout(() => {
+          timedOut = true
+          void worker.terminate()
+          for (const entry of pending.values()) {
+            entry.reject(new ToolError('TIMEOUT', `search_text 超过 ${timeoutMs}ms 已终止（疑似正则回溯爆炸）`))
           }
-          const full = path.join(base, rel)
-          let content: string
-          try {
-            if (fs.statSync(full).size > maxFileBytes) continue
-            content = fs.readFileSync(full, 'utf-8')
-          } catch {
-            continue
-          }
-          const lines = content.split(/\r?\n/)
-          for (let index = 0; index < lines.length; index += 1) {
-            if (results.length >= maxResults) {
-              truncated = true
+          pending.clear()
+        }, timeoutMs)
+        const flush = async (): Promise<void> => {
+          if (batch.length === 0 || results.length >= maxResults) return
+          const current = batch
+          batch = []
+          batchBytes = 0
+          const id = nextId++
+          const reply = await new Promise<{ matches: typeof results; reachedLimit: boolean }>((resolve, reject) => {
+            pending.set(id, { resolve, reject })
+            worker.postMessage({ id, files: current, maxResults: maxResults - results.length, contextLines })
+          })
+          for (const m of reply.matches) results.push({ ...m, abs_path: absByRel.get(m.path) ?? path.join(searchBase, m.path) })
+          if (reply.reachedLimit || results.length >= maxResults) truncated = true
+        }
+        try {
+          for (const rel of walked.files) {
+            if (results.length >= maxResults || timedOut) {
+              if (results.length >= maxResults) truncated = true
               break
             }
-            if (!expression.test(lines[index])) continue
-            const startLine = Math.max(0, index - contextLines)
-            const endLine = Math.min(lines.length - 1, index + contextLines)
-            const text = lines
-              .slice(startLine, endLine + 1)
-              .map((line, offset) => `${startLine + offset + 1}: ${line}`)
-              .join('\n')
-            results.push({ path: full, line: index + 1, text })
+            const full = path.join(searchBase, rel)
+            let content: string
+            try {
+              if (fs.statSync(full).size > maxFileBytes) continue
+              content = fs.readFileSync(full, 'utf-8')
+            } catch {
+              continue
+            }
+            const relPosix = rel.split(path.sep).join('/')
+            batch.push({ path: relPosix, content })
+            batchBytes += content.length
+            if (batch.length >= 32 || batchBytes >= 4 * 1024 * 1024) await flush()
           }
+          await flush()
+        } finally {
+          clearTimeout(timer)
+          void worker.terminate()
         }
         const body = results.map((item) => `${item.path}:${item.line}\n${item.text}`).join('\n\n')
         return success(
@@ -2200,6 +2483,8 @@ export class ToolRegistry implements ToolRunner {
           const job = this.jobs.start(command, cwd, {
             ...(args.timeout_ms === undefined ? {} : { timeoutMs: num(args.timeout_ms, 0) }),
             shell,
+            sessionId: currentToolSession() ?? '',
+            workspaceRoot: this.effectiveRoot(),
           })
           return success(
             { job_id: job.id, status: job.status, command, cwd },
@@ -2212,7 +2497,34 @@ export class ToolRegistry implements ToolRunner {
         if (args.env !== undefined && typeof args.env === 'object' && args.env !== null && !Array.isArray(args.env)) {
           for (const [key, value] of Object.entries(args.env as Record<string, unknown>)) env[key] = str(value)
         }
-        const outcome = await runShell(command, cwd, timeoutMs, maxOutput, env, currentToolSignal(), shell)
+        // G-1：按会话访问模式决定写入限制。`danger-full-access` 不加限制；
+        // `workspace-write` 只允许写工作区根（外加一个私有临时目录）；
+        // `read-only` 不允许写任何位置。辅助进程缺失 / 旧版本时
+        // `sandboxWriteArgs` 返回空数组，退化为今天的 Job-Object-only。
+        const sessionId = currentToolSession() ?? ''
+        const accessMode = getSessionAccessMode(sessionId)
+        const sessionSandbox = getSessionSandbox(sessionId)
+        const sandboxEnabledOverride =
+          sessionSandbox === 'none' ? false : sessionSandbox === 'full' ? true : undefined
+        const sandboxWrite =
+          accessMode === 'danger-full-access'
+            ? []
+            : sandboxWriteArgs({
+                mode: accessMode,
+                workspaceRoot: this.effectiveRoot(),
+                sessionId,
+              })
+        const outcome = await runShell(
+          command,
+          cwd,
+          timeoutMs,
+          maxOutput,
+          env,
+          currentToolSignal(),
+          shell,
+          sandboxWrite,
+          sandboxEnabledOverride,
+        )
         const isError = outcome.timedOut || outcome.exitCode !== 0
         const errorMessage = outcome.timedOut ? `命令超时（${timeoutMs}ms）` : `命令退出码 ${outcome.exitCode}`
         let content = [outcome.stdout, outcome.stderr].filter((part) => part.length > 0).join('\n')
@@ -2426,9 +2738,13 @@ export function normalizeMcpResult(result: unknown): {
 /** 工具分组（P3-03）：按名称前缀推断，插件/MCP 可显式覆盖。 */
 function groupOf(name: string): string {
   if (name.startsWith('mcp__')) return 'mcp'
-  if (name.startsWith('job_') || name === 'run_command') return 'shell'
+  if (name.startsWith('job_') || name === 'run_command' || name === 'run_interactive' || name.startsWith('job_')) return 'shell'
   if (name.startsWith('workflow_')) return 'automation'
   if (name.startsWith('web_')) return 'network'
+  if (name === 'design_render' || name === 'image_generate' || name === 'chart_svg' || name === 'image_svg') return 'design'
+  if (name.startsWith('browser_')) return 'browser'
+  if (name.startsWith('window_') || name.startsWith('mouse_') || name === 'type_text' || name === 'key_press' || name === 'screenshot' || name === 'screen_record' || name === 'computer_use') return 'computer'
+  if (name.startsWith('office_') || name === 'sheet_calc' || name === 'document_ingest') return 'office'
   if (name === 'read_file' || name === 'view_image' || name === 'write_file' || name === 'edit_file' || name === 'list_dir' || name === 'glob' || name === 'search_text') {
     return 'files'
   }
@@ -2443,7 +2759,7 @@ function slugToolName(value: string): string {
   return cleaned.length > 0 ? cleaned : 'unnamed'
 }
 
-/** P1-8?MCP ????????? server ?????????? */
+/** P1-8：MCP 工具名统一前缀，避免与内置工具重名 */
 export function mcpToolPrefix(server: string): string {
   return `mcp__${slugToolName(server)}__`
 }

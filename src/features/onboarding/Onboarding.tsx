@@ -13,6 +13,8 @@
  * 放在 #root 里的弹框会被一起变灰、点不动。
  */
 
+import { useT , translate } from '../i18n-bridge'
+import { WEXORA_ONBOARDING_NS } from './locales'
 import React, { useCallback, useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { BRAND_LOGO, BRAND_NAME_EN } from '@/brand'
@@ -21,34 +23,34 @@ import { primeAudio } from './sound'
 import './onboarding.css'
 
 const STEPS = [
-  { title: '选择界面语言', subtitle: '让问境用你熟悉的语言与你交流' },
-  { title: '选择智能体角色', subtitle: '选择一个最符合你工作方式的问境角色，之后可随时切换' },
-  { title: '选择问境的外观', subtitle: '让工作空间符合你的视觉偏好，可随时在设置中更改' },
-  { title: '选择提示音', subtitle: '问境完成任务或需要你确认时，用声音提醒你' },
-  { title: '设置默认称呼', subtitle: '让问境用你喜欢的方式称呼你，之后可随时修改' },
-  { title: '选择默认工作区', subtitle: '问境将在这个目录中读取文件、保存产物并执行任务' },
+  { title: 'chooseInterfaceLanguage', subtitle: 'useWexoraInTheLanguage' },
+  { title: 'chooseAgentPersona', subtitle: 'pickTheWexoraPersonaThat' },
+  { title: 'chooseWexoraAppearance', subtitle: 'chooseAWorkspaceLookYou' },
+  { title: 'chooseNotificationSound', subtitle: 'getASoundCueWhen' },
+  { title: 'setDefaultName', subtitle: 'letWexoraCallYouBy' },
+  { title: 'chooseDefaultWorkspace', subtitle: 'wexoraWillReadFilesSave' },
 ] as const
 
 const LANGUAGES: Array<{ id: string; label: string; desc: string; supported: boolean }> = [
-  { id: 'zh', label: '简体中文', desc: '中文界面与提示', supported: true },
-  { id: 'en', label: 'English', desc: '英文界面与提示', supported: true },
-  { id: 'ja', label: '日本語', desc: '日语界面与提示', supported: false },
-  { id: 'ko', label: '한국어', desc: '韩语界面与提示', supported: false },
-  { id: 'fr', label: 'Français', desc: '法语界面与提示', supported: false },
-  { id: 'de', label: 'Deutsch', desc: '德语界面与提示', supported: false },
+  { id: 'zh', label: '简体中文', desc: 'chineseInterfaceAndPrompts', supported: true },
+  { id: 'en', label: 'English', desc: 'englishInterfaceAndPrompts', supported: true },
+  { id: 'ja', label: '日本語', desc: 'japaneseInterfaceAndPrompts', supported: false },
+  { id: 'ko', label: '한국어', desc: 'koreanInterfaceAndPrompts', supported: false },
+  { id: 'fr', label: 'Français', desc: 'frenchInterfaceAndPrompts', supported: false },
+  { id: 'de', label: 'Deutsch', desc: 'germanInterfaceAndPrompts', supported: false },
 ]
 
 const ROLES: Array<{ id: string; name: string; desc: string }> = [
-  { id: 'planner', name: '规划顾问', desc: '拆解目标、制定方案、跟踪执行' },
-  { id: 'researcher', name: '研究助手', desc: '检索资料、归纳证据、整理结论' },
-  { id: 'engineer', name: '工程搭档', desc: '编写代码、排查问题、辅助调试' },
+  { id: 'planner', name: 'planningAdvisor', desc: 'breakDownGoalsPlanApproaches' },
+  { id: 'researcher', name: 'researchAssistant', desc: 'findSourcesSynthesizeEvidenceAnd' },
+  { id: 'engineer', name: 'engineeringPartner', desc: 'writeCodeInvestigateIssuesAnd' },
 ]
 
 const SOUNDS: Array<{ id: string; name: string; desc: string }> = [
-  { id: 'ethereal', name: '空灵提示', desc: '轻柔的蓝紫青氛围音，适合长时间专注工作' },
-  { id: 'soft', name: '轻触提示', desc: '短促而干净，提醒时不打断思路' },
-  { id: 'chord', name: '完成和弦', desc: '明亮的大三和弦，给完成一个收束感' },
-  { id: 'mute', name: '静音模式', desc: '不播放提示音，保持完全安静' },
+  { id: 'ethereal', name: 'etherealChime', desc: 'aGentleBlueVioletCyan' },
+  { id: 'soft', name: 'softTap', desc: 'shortAndCrispGentleReminders' },
+  { id: 'chord', name: 'completionChord', desc: 'aBrightMajorChordThat' },
+  { id: 'mute', name: 'silentMode', desc: 'playNoNotificationSoundsStay' },
 ]
 
 const ADDRESS_CHIPS = ['你', '老师', '工程师', '伙伴']
@@ -105,6 +107,7 @@ function markSeen(): void {
 }
 
 export function Onboarding(props: OnboardingProps): React.JSX.Element {
+  const tUi = useT(WEXORA_ONBOARDING_NS);
   const [step, setStep] = useState(0)
   const [state, setState] = useState<UiState>(INITIAL)
   const [busy, setBusy] = useState(false)
@@ -248,7 +251,7 @@ export function Onboarding(props: OnboardingProps): React.JSX.Element {
 
   return createPortal(
     <div className="wx-onb-overlay" role="presentation">
-      <div className="wx-onb-panel" role="dialog" aria-modal="true" aria-label="Wexora 首次设置">
+      <div className="wx-onb-panel" role="dialog" aria-modal="true" aria-label={tUi('wexoraInitialSetup')}>
         <header className="wx-onb-header">
           <div className="wx-onb-brand">
             <img src={BRAND_LOGO} alt="" />
@@ -270,8 +273,8 @@ export function Onboarding(props: OnboardingProps): React.JSX.Element {
         </div>
 
         <div className="wx-onb-body">
-          <h1 className="wx-onb-title">{STEPS[step].title}</h1>
-          <p className="wx-onb-subtitle">{STEPS[step].subtitle}</p>
+          <h1 className="wx-onb-title">{tUi(STEPS[step].title)}</h1>
+          <p className="wx-onb-subtitle">{tUi(STEPS[step].subtitle)}</p>
           <div className="wx-onb-content">
             {renderStep(step, state, setState, bridge, props)}
           </div>
@@ -282,8 +285,7 @@ export function Onboarding(props: OnboardingProps): React.JSX.Element {
 
         <footer className="wx-onb-footer">
           <button type="button" className="wx-onb-btn wx-onb-btn-ghost" onClick={skip}>
-            稍后设置
-          </button>
+            {tUi('setUpLater')}</button>
           <div className="wx-onb-footer-right">
             {step > 0 && (
               <button
@@ -293,8 +295,7 @@ export function Onboarding(props: OnboardingProps): React.JSX.Element {
                 disabled={busy}
               >
                 <ArrowLeftIcon />
-                返回
-              </button>
+                {tUi('back')}</button>
             )}
             <button
               type="button"
@@ -302,7 +303,7 @@ export function Onboarding(props: OnboardingProps): React.JSX.Element {
               onClick={() => void next()}
               disabled={busy || !loaded}
             >
-              {!loaded ? '加载中…' : busy ? '处理中…' : step === STEPS.length - 1 ? '完成设置' : '继续'}
+              {!loaded ? tUi('loading') : busy ? tUi('processing') : step === STEPS.length - 1 ? tUi('finishSetup') : tUi('continue')}
               <span className="wx-onb-kbd">Ctrl ↵</span>
             </button>
           </div>
@@ -341,6 +342,7 @@ function renderStep(
 /* -------------------------------------------------------------- language */
 
 function LanguageStep(props: { state: UiState; setState: SetState }): React.JSX.Element {
+  const tUi = useT(WEXORA_ONBOARDING_NS);
   return (
     <>
       <div className="wx-onb-grid-2">
@@ -357,14 +359,14 @@ function LanguageStep(props: { state: UiState; setState: SetState }): React.JSX.
             <span>
               <span className="wx-onb-lang-name">{language.label}</span>
               <span className="wx-onb-lang-desc">
-                {language.supported ? language.desc : '即将支持'}
+                {language.supported ? tUi(language.desc) : tUi('comingSoon')}
               </span>
             </span>
             <Radio on={props.state.locale === language.id} />
           </button>
         ))}
       </div>
-      <p className="wx-onb-note">更多语言正在支持中，当前可用的语言已标出。</p>
+      <p className="wx-onb-note">{tUi('moreLanguagesAreOnThe')}</p>
     </>
   )
 }
@@ -372,6 +374,7 @@ function LanguageStep(props: { state: UiState; setState: SetState }): React.JSX.
 /* ------------------------------------------------------------------ role */
 
 function RoleStep(props: { state: UiState; setState: SetState }): React.JSX.Element {
+  const tUi = useT(WEXORA_ONBOARDING_NS);
   return (
     <>
       <div className="wx-onb-grid-3">
@@ -387,14 +390,14 @@ function RoleStep(props: { state: UiState; setState: SetState }): React.JSX.Elem
               onClick={() => props.setState((prev) => ({ ...prev, role: role.id }))}
             >
               <img src={BRAND_LOGO} alt="" />
-              <span className="wx-onb-role-name">{preset?.name ?? role.name}</span>
-              <span className="wx-onb-role-desc">{preset?.description ?? role.desc}</span>
+              <span className="wx-onb-role-name">{preset?.name ?? tUi(role.name)}</span>
+              <span className="wx-onb-role-desc">{preset?.description ?? tUi(role.desc)}</span>
               <Radio on={props.state.role === role.id} />
             </button>
           )
         })}
       </div>
-      <p className="wx-onb-note">不同角色共享问境的记忆与工具能力</p>
+      <p className="wx-onb-note">{tUi('allPersonasShareWexoraS')}</p>
     </>
   )
 }
@@ -411,44 +414,42 @@ function AppearanceStep(props: {
   state: UiState
   setState: SetState
 }): React.JSX.Element {
+  const tUi = useT(WEXORA_ONBOARDING_NS);
   const setTheme = (id: string): void => {
     props.setState((prev) => ({ ...prev, theme: id }))
   }
   return (
     <>
       <div className="wx-onb-toolbar">
-        <div className="wx-onb-segmented" role="group" aria-label="外观偏好">
+        <div className="wx-onb-segmented" role="group" aria-label={tUi('appearancePreference')}>
           <button
             type="button"
             data-active={props.state.theme === 'system' ? '1' : '0'}
             onClick={() => setTheme('system')}
           >
-            系统
-          </button>
+            {tUi('system')}</button>
           <button
             type="button"
             data-active={props.state.theme === 'dark' ? '1' : '0'}
             onClick={() => setTheme('dark')}
           >
-            深色
-          </button>
+            {tUi('dark')}</button>
           <button
             type="button"
             data-active={props.state.theme === 'light' ? '1' : '0'}
             onClick={() => setTheme('light')}
           >
-            浅色
-          </button>
+            {tUi('light')}</button>
         </div>
         <div className="wx-onb-preview-switch">
-          <span>深色外观</span>
-          <button type="button" title="深色外观" onClick={() => setTheme('dark')}>
+          <span>{tUi('darkAppearance')}</span>
+          <button type="button" title={tUi('darkAppearance')} onClick={() => setTheme('dark')}>
             <MoonIcon />
           </button>
-          <button type="button" title="浅色外观" onClick={() => setTheme('light')}>
+          <button type="button" title={tUi('lightAppearance')} onClick={() => setTheme('light')}>
             <SunIcon />
           </button>
-          <span>浅色外观</span>
+          <span>{tUi('lightAppearance')}</span>
         </div>
       </div>
 
@@ -484,6 +485,7 @@ function SoundStep(props: {
   setState: SetState
   bridge: ReturnType<typeof getOnboardingBridge>
 }): React.JSX.Element {
+  const tUi = useT(WEXORA_ONBOARDING_NS);
   const select = (id: string): void => {
     props.setState((prev) => ({
       ...prev,
@@ -500,10 +502,9 @@ function SoundStep(props: {
         </span>
         <div>
           <div className="wx-onb-sound-title">
-            问境默认提示音
-            {props.state.soundEnabled && <span className="wx-onb-badge">已启用</span>}
+            {tUi('defaultNotificationSound')}{props.state.soundEnabled && <span className="wx-onb-badge">{tUi('enabled')}</span>}
           </div>
-          <div className="wx-onb-sound-desc">轻柔的蓝紫青氛围音，适合长时间专注工作</div>
+          <div className="wx-onb-sound-desc">{tUi('aGentleBlueVioletCyan')}</div>
         </div>
         <div className="wx-onb-sound-actions">
           <button
@@ -511,15 +512,13 @@ function SoundStep(props: {
             className="wx-onb-btn wx-onb-btn-secondary"
             onClick={() => props.bridge?.playSound(props.state.sound)}
           >
-            试听
-          </button>
+            {tUi('previewSound')}</button>
           <button
             type="button"
             className="wx-onb-btn wx-onb-btn-ghost"
             onClick={() => props.bridge?.playSound(props.state.sound)}
           >
-            重新播放
-          </button>
+            {tUi('replay')}</button>
         </div>
       </div>
 
@@ -537,15 +536,15 @@ function SoundStep(props: {
               <WaveIcon />
             </span>
             <img src={BRAND_LOGO} alt="" />
-            <span className="wx-onb-sound-name">{sound.name}</span>
-            <span className="wx-onb-role-desc">{sound.desc}</span>
+            <span className="wx-onb-sound-name">{tUi(sound.name)}</span>
+            <span className="wx-onb-role-desc">{tUi(sound.desc)}</span>
             <Radio on={props.state.sound === sound.id} />
           </button>
         ))}
       </div>
 
       <div className="wx-onb-toggle-row">
-        <span>任务完成时播放提示音</span>
+        <span>{tUi('playASoundWhenTasks')}</span>
         <Switch
           on={props.state.soundEnabled}
           disabled={props.state.sound === 'mute'}
@@ -553,7 +552,7 @@ function SoundStep(props: {
         />
       </div>
       {props.state.sound === 'mute' && (
-        <p className="wx-onb-note">静音模式下不会播放任何提示音。</p>
+        <p className="wx-onb-note">{tUi('noNotificationSoundsPlayIn')}</p>
       )}
     </>
   )
@@ -562,17 +561,18 @@ function SoundStep(props: {
 /* --------------------------------------------------------------- address */
 
 function AddressStep(props: { state: UiState; setState: SetState }): React.JSX.Element {
+  const tUi = useT(WEXORA_ONBOARDING_NS);
   const display = props.state.address.trim().length > 0 ? props.state.address.trim() : '你'
   return (
     <>
-      <div className="wx-onb-field-label">默认称呼</div>
-      <div className="wx-onb-field-hint">输入问境在对话中使用的称呼</div>
+      <div className="wx-onb-field-label">{tUi('defaultName')}</div>
+      <div className="wx-onb-field-hint">{tUi('enterTheNameWexoraUses')}</div>
       <div className="wx-onb-input">
         <input
           value={props.state.address}
           maxLength={12}
-          placeholder="你"
-          aria-label="默认称呼"
+          placeholder={tUi('you')}
+          aria-label={tUi('defaultName')}
           onChange={(event) =>
             props.setState((prev) => ({ ...prev, address: event.target.value }))
           }
@@ -581,7 +581,7 @@ function AddressStep(props: { state: UiState; setState: SetState }): React.JSX.E
           <button
             type="button"
             className="wx-onb-clear"
-            aria-label="清空"
+            aria-label={tUi('clear')}
             onClick={() => props.setState((prev) => ({ ...prev, address: '' }))}
           >
             ×
@@ -605,7 +605,7 @@ function AddressStep(props: { state: UiState; setState: SetState }): React.JSX.E
 
       <div className="wx-onb-preview">
         <img src={BRAND_LOGO} alt="" />
-        <div className="wx-onb-bubble">好的，{display}。我会继续帮你抵达未至之境。</div>
+        <div className="wx-onb-bubble">{tUi('gotIt')}{display}{tUi('letSKeepExploringTogether')}</div>
       </div>
     </>
   )
@@ -618,6 +618,7 @@ function WorkspaceStep(props: {
   setState: SetState
   bridge: ReturnType<typeof getOnboardingBridge>
 }): React.JSX.Element {
+  const tUi = useT(WEXORA_ONBOARDING_NS);
   const path =
     props.state.workspaceMode === 'current'
       ? props.state.currentWorkspace?.path ?? props.state.defaultWorkspacePath
@@ -625,7 +626,7 @@ function WorkspaceStep(props: {
         ? props.state.workspacePath.length > 0
           ? props.state.workspacePath
           : props.state.defaultWorkspacePath
-        : '稍后设置'
+        : translate(WEXORA_ONBOARDING_NS, 'setUpLater2')
 
   const changeDirectory = async (): Promise<void> => {
     const bridge = props.bridge
@@ -656,10 +657,10 @@ function WorkspaceStep(props: {
           <div className="wx-onb-path">{path}</div>
           <div className="wx-onb-path-desc">
             {props.state.workspaceMode === 'current'
-              ? '新任务将在这个目录中读取文件、保存产物并执行任务'
+              ? tUi('newTasksWillReadFiles')
               : props.state.workspaceMode === 'new'
-                ? '目录不存在时会自动创建'
-                : '新任务将使用默认工作区'}
+                ? tUi('directoryIsCreatedAutomaticallyIf')
+                : tUi('newTasksWillUseThe')}
           </div>
         </div>
         <button
@@ -667,8 +668,7 @@ function WorkspaceStep(props: {
           className="wx-onb-btn wx-onb-btn-secondary"
           onClick={() => void changeDirectory()}
         >
-          更改目录
-        </button>
+          {tUi('changeDirectory')}</button>
       </div>
 
       <div className="wx-onb-grid-3">
@@ -679,8 +679,8 @@ function WorkspaceStep(props: {
           name="当前项目目录"
           desc={
             props.state.currentWorkspace === undefined
-              ? '暂无当前项目目录'
-              : '沿用当前会话所在的目录'
+              ? tUi('noCurrentProjectDirectory')
+              : tUi('useTheCurrentSessionS')
           }
           onClick={() => props.setState((prev) => ({ ...prev, workspaceMode: 'current' }))}
         />
@@ -716,7 +716,7 @@ function WorkspaceStep(props: {
       </div>
 
       <div className="wx-onb-toggle-row">
-        <span>在新任务中记住此工作区</span>
+        <span>{tUi('rememberThisWorkspaceForNew')}</span>
         <Switch
           on={props.state.rememberWorkspace}
           disabled={props.state.workspaceMode === 'later'}
@@ -724,7 +724,7 @@ function WorkspaceStep(props: {
         />
       </div>
       {props.state.workspaceMode === 'later' && (
-        <p className="wx-onb-note">新任务将使用默认工作区，之后可在设置中更改。</p>
+        <p className="wx-onb-note">{tUi('newTasksWillUseThe2')}</p>
       )}
     </>
   )

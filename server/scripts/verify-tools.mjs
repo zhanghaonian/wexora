@@ -15,6 +15,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import http from 'node:http'
+import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -45,7 +46,13 @@ function loadTsModules(entry, resolveDir) {
     // 打包产物以 data: URL 载入，`import.meta.url` 会是 data: scheme，
     // `fileURLToPath` 直接抛 ERR_INVALID_URL_SCHEME。指向一个真实文件，
     // 让 store/paths.ts 之类的模块能正常求出仓库根。
-    define: { 'import.meta.url': JSON.stringify(pathToFileURL(path.join(SERVER_ROOT, 'src', 'index.ts')).href) },
+    // 指向 `dist/sandbox/index.js`（而不是 `src/index.ts`）：`findSandboxHelper()`
+    // 的第二个候选是 `<here>/../../../shell/launcher/`，只有 `dist/sandbox/`
+    // 能回推到仓库根；指到 `src/` 会算出 `D:\shell\launcher\`，辅助进程
+    // 永远「找不到」，于是 run_command 静默退回无限制 spawn。
+    define: {
+      'import.meta.url': JSON.stringify(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'sandbox', 'index.js')).href),
+    },
   })
   const code = result.outputFiles[0].text
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`)
@@ -64,6 +71,7 @@ const {
   removePermissionRule,
   evaluatePermissionRules,
   suggestPermissionRule,
+  currentToolDeadline,
 } =
   await loadTsModules(
     "import { ToolRegistry } from './registry.ts'; export { ToolRegistry };\n" +
@@ -199,7 +207,7 @@ await expectError('glob', { path: '../', pattern: '*.txt' }, 'PATH_OUT_OF_BOUNDS
 
 // ---- search_text ----
 const searched = await expectOk('search_text', { pattern: 'beta' }, 'search_text 字面量搜索', (r) => r.output.count >= 2)
-check('search_text 命中 a.txt:2', searched.output.results.some((item) => item.path === path.join(root, 'a.txt') && item.line === 2))
+check('search_text 命中 a.txt:2 且 path 为相对 posix', searched.output.results.some((item) => item.path === 'a.txt' && item.abs_path === path.join(root, 'a.txt') && item.line === 2))
 await expectOk('search_text', { pattern: 'beta\\s*\\(', glob: '**/*.py', regex: true }, 'search_text 正则 + glob', (r) => r.output.count === 1)
 await expectOk('search_text', { pattern: 'BETA', case_sensitive: false }, 'search_text 忽略大小写', (r) => r.output.count >= 2)
 await expectError('search_text', { pattern: 'x', path: '../' }, 'PATH_OUT_OF_BOUNDS', 'search_text 越界拒绝')
@@ -208,7 +216,25 @@ await expectError('search_text', { pattern: '[' , regex: true }, 'INVALID_REGEX'
 // ---- run_command ----
 await expectError('run_command', { command: 'echo hi' }, 'TOOL_APPROVAL_REQUIRED', 'run_command 未授权回 TOOL_APPROVAL_REQUIRED')
 grantApproval('run_command')
-const nodeBin = JSON.stringify(process.execPath)
+// `process.execPath` 在本机是 Electron 壳（`.desktop-bin/node.cmd` 启动），
+// 给它传 `-e` 会被当成「启动应用」而不是求值，探针全部拿到空输出。
+// 因此优先从 PATH 里挑一个真正的 node.exe。
+function resolveNodeBin() {
+  try {
+    const out = execFileSync('where.exe', ['node'], { encoding: 'utf8', windowsHide: true })
+    const real = out
+      .split(/\r?\n/)
+      .map((item) => item.trim())
+      .find((item) => /node\.exe$/i.test(item))
+    if (real !== undefined) return real
+  } catch {
+    /* 非 Windows 或没有 where.exe */
+  }
+  return process.execPath
+}
+// cmd /c 不带 `/s` 时会剥掉首尾引号，于是 `"D:\nodejs\node.exe" -e "…"` 会被解析成命令名 `D:\nodejs\node.exe"`。
+const resolvedNodeBin = resolveNodeBin()
+const nodeBin = /\s/.test(resolvedNodeBin) ? JSON.stringify(resolvedNodeBin) : resolvedNodeBin
 const ran = await expectOk('run_command', { command: `${nodeBin} -e "process.stdout.write('hello-shell')"` }, 'run_command 正常执行', (r) => r.content === 'hello-shell')
 check('run_command 退出码为 0', ran.output.exit_code === 0)
 const limited = await expectOk('run_command', {
@@ -345,6 +371,193 @@ await expectError('json_output', {
   value: '{"a":"x"}',
   schema: { type: 'object', required: ['a'], properties: { a: { type: 'number' } } },
 }, 'SCHEMA_MISMATCH', 'json_output schema 不匹配')
+
+// ---- G-2：工具结果 spill（超限落盘，不再静默丢弃） ----
+// 旧行为：`run_command` 等输出超 `max_output_bytes` 后**直接丢弃**，只留一行
+// 「请调大 max_output_bytes」，数据永久丢失、模型只能重跑一次。
+const spillRoot = fs.mkdtempSync(path.join(HERE, '.verify-spill-'))
+process.env.WEXORA_SPILL_ROOT = spillRoot
+process.env.WEXORA_TOOL_RESULT_MAX_BYTES = '200'
+const bigText = `HEAD-MARKER\n${'x'.repeat(5000)}\nTAIL-MARKER\n`
+registry.register({
+  name: '__spill_probe',
+  description: 'verify: 返回一段超限输出',
+  inputSchema: { type: 'object', properties: {} },
+  run: async () => ({ content: bigText }),
+})
+const spilled = await registry.run('__spill_probe', {})
+check('G-2 超限结果带 [spill] 预览标记', spilled.content.includes('[spill]'), spilled.content.slice(0, 80))
+check('G-2 预览保留 head', spilled.content.includes('HEAD-MARKER'))
+check('G-2 预览保留 tail（结论不被截掉）', spilled.content.includes('TAIL-MARKER'))
+check(
+  'G-2 给出落盘路径',
+  typeof spilled.output?.spill_path === 'string' && spilled.output.spill_path.length > 0,
+  JSON.stringify(spilled.output ?? {}),
+)
+check('G-2 spilled_bytes 是全文大小', spilled.output?.spilled_bytes === Buffer.byteLength(bigText), String(spilled.output?.spilled_bytes))
+check('G-2 预览含取回指引', spilled.content.includes('read_file') && spilled.content.includes('grep'))
+if (typeof spilled.output?.spill_path === 'string') {
+  const onDisk = fs.existsSync(spilled.output.spill_path) ? fs.readFileSync(spilled.output.spill_path, 'utf8') : ''
+  check('G-2 全文已完整落盘', onDisk === bigText, `disk=${onDisk.length} mem=${Buffer.byteLength(bigText)}`)
+  check('G-2 spill 落在会话目录内', path.dirname(spilled.output.spill_path).startsWith(path.resolve(spillRoot)), spilled.output.spill_path)
+}
+
+// 未超限不 spill（对照组）。
+process.env.WEXORA_TOOL_RESULT_MAX_BYTES = String(1024 * 1024)
+const notSpilled = await registry.run('__spill_probe', {})
+check(
+  'G-2 未超限不 spill',
+  !notSpilled.content.includes('[spill]') && notSpilled.output?.spill_path === undefined,
+  JSON.stringify(notSpilled.output ?? {}),
+)
+
+// 上限 0 = 关闭 spill。
+process.env.WEXORA_TOOL_RESULT_MAX_BYTES = '0'
+const spillOff = await registry.run('__spill_probe', {})
+check('G-2 上限 0 关闭 spill', !spillOff.content.includes('[spill]'), spillOff.content.slice(0, 60))
+
+// `read_file` 不参与 spill（否则形成 read → spill → read again 循环）。
+fs.writeFileSync(path.join(root, 'big.txt'), `${'y'.repeat(4000)}\n`, 'utf8')
+process.env.WEXORA_TOOL_RESULT_MAX_BYTES = '200'
+const bigRead = await registry.run('read_file', { path: 'big.txt' })
+check('G-2 read_file 不参与 spill', !bigRead.content.includes('[spill]') && bigRead.output?.spill_path === undefined, bigRead.content.slice(0, 60))
+process.env.WEXORA_TOOL_RESULT_MAX_BYTES = String(1024 * 1024)
+
+// 落盘内容可被 read_file 直接取回（spill 不是死文件）。
+if (typeof spilled.output?.spill_path === 'string') {
+  const back = await registry.run('read_file', { path: spilled.output.spill_path })
+  check('G-2 spill 文件可被 read_file 取回', back.isError !== true, `isError=${back.isError} code=${back.error?.code ?? ''}`)
+}
+
+// ---- G-4：工具调用超时强制（TOOL_TIMEOUT） ----
+// 旧行为：没有统一预算，模型传错参数 / 工具挂住时，一次工具调用能占满整轮。
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+let seenDeadline
+registry.register({
+  name: '__timeout_probe',
+  description: 'verify: 永不返回',
+  inputSchema: { type: 'object', properties: {} },
+  timeoutMs: 150,
+  run: async () => {
+    seenDeadline = currentToolDeadline()
+    await sleep(5_000)
+    return { content: 'LATE' }
+  },
+})
+const started = Date.now()
+const timedOutProbe = await registry.run('__timeout_probe', {})
+const elapsed = Date.now() - started
+check('G-4 超时返回 TOOL_TIMEOUT', timedOutProbe.isError === true && timedOutProbe.error?.code === 'TOOL_TIMEOUT', `code=${timedOutProbe.error?.code}`)
+check('G-4 在预算附近返回（不是等工具自己结束）', elapsed < 2_000, `elapsed=${elapsed}ms`)
+check(
+  'G-4 工具内能读到截止时间',
+  seenDeadline?.timeoutMs === 150 && seenDeadline?.tool === '__timeout_probe',
+  JSON.stringify({ timeoutMs: seenDeadline?.timeoutMs, tool: seenDeadline?.tool }),
+)
+check('G-4 截止时间信号已 abort', seenDeadline?.signal?.aborted === true, String(seenDeadline?.signal?.aborted))
+
+// 没有 timeoutMs 的工具不受影响（对照组）。
+registry.register({
+  name: '__no_timeout_probe',
+  description: 'verify: 正常返回',
+  inputSchema: { type: 'object', properties: {} },
+  run: async () => {
+    await sleep(20)
+    return { content: 'OK' }
+  },
+})
+const noTimeout = await registry.run('__no_timeout_probe', {})
+check('G-4 无 timeoutMs 的工具正常返回', noTimeout.isError !== true && noTimeout.content === 'OK', noTimeout.content)
+
+// 内置默认表覆盖 `run_command`（不指定 timeoutMs 也有预算）。
+check('G-4 内置默认表覆盖 run_command', registry.list().some((tool) => tool.name === 'run_command'))
+
+// env 上限收紧（声明 150ms，被压到 60ms）。
+process.env.WEXORA_TOOL_TIMEOUT_MS = '60'
+const started2 = Date.now()
+const capped = await registry.run('__timeout_probe', {})
+const elapsed2 = Date.now() - started2
+check('G-4 WEXORA_TOOL_TIMEOUT_MS 收紧预算', capped.error?.code === 'TOOL_TIMEOUT' && elapsed2 < 1_000, `code=${capped.error?.code} elapsed=${elapsed2}ms`)
+delete process.env.WEXORA_TOOL_TIMEOUT_MS
+
+// ---- G-5：读前写 / 新鲜度护栏（FS_NOT_OBSERVED / FS_STALE） ----
+// 旧行为：只有可选 `expected_hash`，模型不传就无保护 —— 凭陈旧记忆覆盖别的
+// 进程刚写的文件，且不留痕。现在写既有文件前必须先观测过，且观测后文件不能变。
+// write_file / edit_file 的审批在上一节被 revoke，这里重新授权。
+grantApproval('write_file')
+grantApproval('edit_file')
+const g5 = path.join(root, 'g5')
+fs.mkdirSync(g5, { recursive: true })
+const g5path = (name) => path.join(g5, name)
+
+fs.writeFileSync(g5path('existing.txt'), 'created-by-test\n', 'utf8')
+await expectError('write_file', { path: 'g5/existing.txt', content: 'overwrite\n' }, 'FS_NOT_OBSERVED', 'G-5 未观测的既有文件拒绝写入')
+
+await expectOk('read_file', { path: 'g5/existing.txt' }, 'G-5 先观测', () => true)
+await expectOk('write_file', { path: 'g5/existing.txt', content: 'overwritten-by-agent\n' }, 'G-5 观测后允许写入', () =>
+  fs.readFileSync(g5path('existing.txt'), 'utf8') === 'overwritten-by-agent\n',
+)
+
+// 观测后被外部改动 → FS_STALE。
+fs.writeFileSync(g5path('stale.txt'), 'v1\n', 'utf8')
+await registry.run('read_file', { path: 'g5/stale.txt' })
+fs.writeFileSync(g5path('stale.txt'), 'v2-written-by-another-process-and-longer\n', 'utf8')
+await expectError('write_file', { path: 'g5/stale.txt', content: 'v3\n' }, 'FS_STALE', 'G-5 观测后被改动拒绝写入')
+
+// 新建文件不需要观测。
+await expectOk('write_file', { path: 'g5/brand-new.txt', content: 'fresh\n' }, 'G-5 新建文件不要求观测', () => fs.readFileSync(g5path('brand-new.txt'), 'utf8') === 'fresh\n')
+
+// `edit_file` 同样受护栏约束。
+fs.writeFileSync(g5path('edited.txt'), 'alpha\n', 'utf8')
+await expectError('edit_file', { path: 'g5/edited.txt', old_string: 'alpha', new_string: 'beta' }, 'FS_NOT_OBSERVED', 'G-5 edit_file 未观测拒绝')
+await registry.run('read_file', { path: 'g5/edited.txt' })
+await expectOk('edit_file', { path: 'g5/edited.txt', old_string: 'alpha', new_string: 'beta' }, 'G-5 edit_file 观测后允许', () =>
+  fs.readFileSync(g5path('edited.txt'), 'utf8').includes('beta'),
+)
+
+// 逃生开关：WEXORA_FS_OBSERVATION=0 关闭护栏（显式降级，不是默认）。
+process.env.WEXORA_FS_OBSERVATION = '0'
+fs.writeFileSync(g5path('switch.txt'), 'a\n', 'utf8')
+const switchOff = await registry.run('write_file', { path: 'g5/switch.txt', content: 'b\n' })
+check('G-5 WEXORA_FS_OBSERVATION=0 关闭护栏', switchOff.isError !== true && fs.readFileSync(g5path('switch.txt'), 'utf8') === 'b\n', `code=${switchOff.error?.code}`)
+delete process.env.WEXORA_FS_OBSERVATION
+
+// 护栏关闭期间不写观测台账，重新开启后仍然拦得住。
+fs.writeFileSync(g5path('reopen.txt'), 'a\n', 'utf8')
+await expectError('write_file', { path: 'g5/reopen.txt', content: 'b\n' }, 'FS_NOT_OBSERVED', 'G-5 重新开启后仍拦得住')
+
+// ---- T-15：行号模式流式按真实行号读取 300KB 文件 ----
+{
+  const bigName = 'big-3000.txt'
+  const lines = Array.from({ length: 3000 }, (_, i) => 'L' + String(i + 1).padStart(4, '0') + '-' + 'x'.repeat(89))
+  fs.writeFileSync(path.join(root, bigName), lines.join('\n') + '\n', 'utf8')
+  const r = await expectOk(
+    'read_file',
+    { path: bigName, start_line: 2000, max_lines: 10 },
+    'T-15 大文件 start_line=2000 精确命中',
+    (res) => res.output?.start_line === 2000 && res.output?.end_line === 2009 && res.output?.total_lines === 3000,
+  )
+  check('T-15 第 2000 行内容与文件一致', r.content.startsWith('2000\t' + lines[1999]), r.content.slice(0, 80))
+  check('T-15 包含第 2009 行且截断提示续读 2010', r.content.includes('2009\t' + lines[2008]) && r.content.includes('start_line=2010'), r.content.slice(-140))
+  const tailR = await expectOk('read_file', { path: bigName, start_line: 2998, max_lines: 10 }, 'T-15 尾部不越界重复', (res) =>
+    res.output?.start_line === 2998 && res.output?.end_line === 3000 && res.output?.total_lines === 3000 && res.output?.truncated === false)
+  check('T-15 尾部包含 2998 与 3000', tailR.content.includes('2998\t' + lines[2997]) && tailR.content.includes('3000\t' + lines[2999]))
+  const beyond = await registry.run('read_file', { path: bigName, start_line: 5000, max_lines: 5 })
+  check('T-15 超总行数不夹回最后一行', beyond.isError !== true && beyond.output.start_line === 5000 && beyond.output.end_line === 4999 && !String(beyond.content).includes('3000\t'), String(beyond.content))
+}
+
+// ---- T-16：search_text ReDoS 超时终止 + 相对路径 ----
+{
+  fs.writeFileSync(path.join(root, 'redos.txt'), 'a'.repeat(60_000) + 'b\n', 'utf8')
+  const redosPattern = '(a+)+' + String.fromCharCode(36)
+  const t0 = Date.now()
+  const r = await registry.run('search_text', { pattern: redosPattern, path: 'redos.txt', regex: true, timeout_ms: 800 })
+  const elapsed = Date.now() - t0
+  check('T-16 ReDoS 在 5s 内返回 TIMEOUT', r.isError === true && r.error?.code === 'TIMEOUT' && elapsed < 5000, 'code=' + r.error?.code + ' elapsed=' + elapsed + 'ms')
+  const normal = await registry.run('search_text', { pattern: 'beta' })
+  check('T-16 search_text 返回相对 path 且无盘符前缀', normal.isError !== true && normal.output.results.length > 0 &&
+    normal.output.results.every((it) => !/^[A-Za-z]:[\\/]/.test(it.path) && !it.path.startsWith('/') && typeof it.abs_path === 'string'), JSON.stringify(normal.output?.results?.slice(0, 2)))
+}
 
 // ---- 汇总 ----
 server.close()

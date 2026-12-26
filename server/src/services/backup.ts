@@ -14,6 +14,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { dataDir, ensureDataDir } from '../store/paths.js'
 import { auditLog } from './audit.js'
+import { resetKeyCache } from './keyring.js'
+
+/** T-9：恢复后由主进程注入 CredentialsService.reload，避免 backup ↔ credentials 循环依赖。 */
+let credentialRestorer: (() => { failedRefs: string[] }) | undefined
+export function setBackupCredentialRestorer(fn: (() => { failedRefs: string[] }) | undefined): void {
+  credentialRestorer = fn
+}
 
 export interface BackupSummary {
   id: string
@@ -35,8 +42,11 @@ const DEFAULT_ENTRIES = [
   'settings',
   'credentials.json',
   '.credential-key',
+  '.credential-key.dpapi',
+  'custom-tools.json',
   'sessions.json',
   'sessions',
+  'index',
   'workspaces.json',
   'agent-presets.json',
   'memory.json',
@@ -60,7 +70,8 @@ const DEFAULT_ENTRIES = [
   'audit.jsonl',
 ] as const
 
-const SENSITIVE = new Set(['credentials.json', '.credential-key'])
+const SENSITIVE = new Set(['credentials.json', '.credential-key', '.credential-key.dpapi'])
+const CREDENTIAL_ENTRIES = new Set(['credentials.json', '.credential-key', '.credential-key.dpapi'])
 
 function timestampId(): string {
   const now = new Date()
@@ -130,13 +141,15 @@ export class BackupService {
   }
 
   /** 创建备份；返回摘要。 */
-  create(options: { label?: string; includePlugins?: boolean } = {}): BackupSummary {
+  create(options: { label?: string; includePlugins?: boolean; includeCredentials?: boolean } = {}): BackupSummary {
     const base = dataDir()
     const id = `${timestampId()}-${Math.random().toString(36).slice(2, 8)}`
     const target = path.join(this.root, id)
     fs.mkdirSync(target, { recursive: true })
 
-    const entries: string[] = [...DEFAULT_ENTRIES]
+    const entries: string[] = [...DEFAULT_ENTRIES].filter(
+      (name) => options.includeCredentials !== false || !CREDENTIAL_ENTRIES.has(name),
+    )
     if (options.includePlugins === true) entries.push('plugins')
 
     for (const name of entries) {
@@ -205,7 +218,7 @@ export class BackupService {
   }
 
   /** 恢复备份：先打「恢复前」快照，再覆盖数据目录。 */
-  restore(id: string, options: { includePlugins?: boolean } = {}): { restored: true; safety: BackupSummary } {
+  restore(id: string, options: { includePlugins?: boolean; includeCredentials?: boolean } = {}): { restored: true; safety: BackupSummary } {
     const backupId = safeId(id)
     const source = path.resolve(this.root, backupId)
     if (!source.startsWith(path.resolve(this.root) + path.sep)) {
@@ -217,7 +230,9 @@ export class BackupService {
     const safety = this.create({ label: `before-restore-${backupId}` })
 
     const base = dataDir()
-    const entries: string[] = [...DEFAULT_ENTRIES]
+    const entries: string[] = [...DEFAULT_ENTRIES].filter(
+      (name) => options.includeCredentials !== false || !CREDENTIAL_ENTRIES.has(name),
+    )
     if (options.includePlugins === true) entries.push('plugins')
 
     for (const name of entries) {
@@ -233,6 +248,21 @@ export class BackupService {
       }
     }
     restrictSensitive(base)
+    // T-9：恢复后清 keyring 缓存并重载凭据；解密失败显式报错（不再静默丢 Key）。
+    resetKeyCache()
+    if (credentialRestorer !== undefined) {
+      const { failedRefs } = credentialRestorer()
+      if (failedRefs.length > 0) {
+        auditLog.record({
+          type: 'backup.restore',
+          actor: 'user',
+          target: backupId,
+          outcome: 'error',
+          data: { safety: safety.id, failedRefs },
+        })
+        throw new Error(`备份恢复后 ${failedRefs.length} 项凭据解密失败：${failedRefs.join(', ')}（可能跨用户 / 跨机器恢复 DPAPI 信封）`)
+      }
+    }
     auditLog.record({
       type: 'backup.restore',
       actor: 'user',

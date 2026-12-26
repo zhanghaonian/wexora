@@ -22,9 +22,16 @@ try {
   process.exit(2)
 }
 
+import fs from 'node:fs'
+import os from 'node:os'
+import { pathToFileURL } from 'node:url'
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wexora-redact-'))
+process.env.WEXORA_SERVER_DATA = path.join(tmp, 'data')
+
 const result = esbuild.buildSync({
   stdin: {
-    contents: "export * from './utils/redact.ts'",
+    contents: "export * from './utils/redact.ts'\nexport { redactData } from './services/audit.ts'",
     resolveDir: path.join(SERVER_ROOT, 'src'),
     loader: 'ts',
     sourcefile: 'verify-redact-entry.ts',
@@ -37,9 +44,9 @@ const result = esbuild.buildSync({
   target: 'node20',
   logLevel: 'silent',
 })
-const { redactSecrets, redactValue } = await import(
-  `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`
-)
+const bundleFile = path.join(tmp, 'redact-bundle.mjs')
+fs.writeFileSync(bundleFile, result.outputFiles[0].text, 'utf8')
+const { redactSecrets, redactValue, redactData } = await import(pathToFileURL(bundleFile).href)
 
 const results = []
 function check(name, ok, detail = '') {
@@ -71,6 +78,20 @@ check(
     value.nested.apiKey === '[REDACTED]' &&
     value.nested.list[0] === '[REDACTED]' &&
     value.nested.list[1] === 'safe',
+)
+
+// T-8：审计脱敏引入值级规则（audit.ts 的 redactData），env / headers 下不敏感命名的键也不漏。
+const t8Env = redactData({ env: { MY_KEY: 'sk-abcdefghijklmnopqrstuvwxyz' } })
+check(
+  'T-8 audit env 内裸 sk- 值被脱敏',
+  !JSON.stringify(t8Env).includes('sk-abcdefghijklmnopqrstuvwxyz'),
+  JSON.stringify(t8Env),
+)
+const t8Header = redactData({ headers: { 'X-Auth': 'Bearer abcdefghijklmnop' } })
+check(
+  'T-8 audit 非敏感命名 header 的 Bearer 被脱敏',
+  !JSON.stringify(t8Header).includes('Bearer abcdefghijklmnop'),
+  JSON.stringify(t8Header),
 )
 
 let failed = 0

@@ -39,7 +39,7 @@ const ns = described.value.namespaces.find((row) => row.ns === 'llm-pi-ai')
 await call('settings.mutate', {
   ns: 'llm-pi-ai',
   ops: [
-    { op: 'set', path: ['providers', 'mock', 'baseURL'], value: 'http://127.0.0.1:9999' },
+    { op: 'set', path: ['providers', 'mock', 'baseURL'], value: process.env.WEXORA_MOCK_LLM_URL ?? 'http://127.0.0.1:9999' },
     { op: 'set', path: ['providers', 'mock', 'api'], value: 'openai-completions' },
     { op: 'set', path: ['providers', 'mock', 'apiKeyEnv'], value: 'MOCK_API_KEY' },
   ],

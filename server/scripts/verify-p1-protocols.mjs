@@ -131,9 +131,11 @@ try {
     const entry = seen.find((item) => item.url.includes(':streamGenerateContent'))
     return entry !== undefined && JSON.parse(entry.body).generationConfig?.thinkingConfig?.thinkingBudget === 4096
   })())
-  check('Gemini URL 带 key', (() => {
+  check('Gemini key 走 x-goog-api-key 头，不进 URL', (() => {
     const entry = seen.find((item) => item.url.includes(':streamGenerateContent'))
-    return entry !== undefined && entry.url.includes('key=k')
+    if (entry === undefined) return false
+    // L-7：原来拼在 `?key=` 上，会进网关访问日志与任何打印完整 URL 的地方。
+    return !/[?&]key=/.test(entry.url) && entry.headers['x-goog-api-key'] === 'k'
   })())
 
   // ---- 2. Azure ----
@@ -281,6 +283,73 @@ try {
     const assistant = (body.messages ?? []).find((message) => message.role === 'assistant')
     return assistant?.reasoning_content === '上一轮思考' && assistant?.reasoningSignature === undefined
   })(), JSON.stringify(seen[0]?.body?.slice(0, 300)))
+  // ---- 9. L-13：Azure / Gemini / Bedrock 模型发现 + 目录覆盖 + llm.health 接线 ----
+  {
+    const fsMod = await import('node:fs')
+    const osMod = await import('node:os')
+    const { discover, isListable } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'llm', 'protocols.js')).href)
+    const catalogTmp = fsMod.mkdtempSync(path.join(osMod.tmpdir(), 'wexora-l13-catalog-'))
+    const prevData = process.env.WEXORA_SERVER_DATA
+    process.env.WEXORA_SERVER_DATA = catalogTmp
+    const seenReqs = []
+    const listSrv = http.createServer((req, res) => {
+      seenReqs.push({ url: req.url, headers: req.headers })
+      res.setHeader('content-type', 'application/json')
+      if (req.url.startsWith('/openai/models')) {
+        res.end(JSON.stringify({ data: [{ id: 'gpt-4o-azure-test', object: 'model' }] }))
+      } else if (req.url.startsWith('/v1beta/models')) {
+        res.end(JSON.stringify({ models: [{ name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', inputTokenLimit: 1048576, outputTokenLimit: 65536 }] }))
+      } else if (req.url.startsWith('/model-summary')) {
+        res.end(JSON.stringify({ modelSummaries: [{ modelId: 'anthropic.claude-3-5-haiku-20241022-v1:0', modelName: 'Claude 3.5 Haiku' }] }))
+      } else {
+        res.statusCode = 404
+        res.end('{}')
+      }
+    })
+    await new Promise((resolve) => listSrv.listen(0, '127.0.0.1', resolve))
+    const lBase = 'http://127.0.0.1:' + listSrv.address().port
+    try {
+      const az = await discover({ settingsNs: 't', api: 'azure-openai', baseURL: lBase, apiKey: 'azure-key-1' })
+      const azReq = seenReqs.find((r) => r.url.startsWith('/openai/models'))
+      check('L-13 Azure discover 解析 /openai/models 且带 api-key 头',
+        az.ok && az.models.some((m) => m.id === 'gpt-4o-azure-test') && azReq?.headers['api-key'] === 'azure-key-1' && azReq?.url.includes('api-version='),
+        JSON.stringify({ ok: az.ok, err: az.error, azReq: azReq?.url }))
+
+      const gm = await discover({ settingsNs: 't', api: 'gemini-generateContent', baseURL: lBase, apiKey: 'gemini-key-1' })
+      check('L-13 Gemini discover 解析 /v1beta/models 去掉 models/ 前缀',
+        gm.ok && gm.models.some((m) => m.id === 'gemini-2.5-flash' && m.contextWindow === 1048576),
+        JSON.stringify({ ok: gm.ok, models: gm.models, err: gm.error }))
+
+      const bd = await discover({ settingsNs: 't', api: 'bedrock-converse', baseURL: lBase, apiKey: 'x' })
+      check('L-13 Bedrock discover 解析 /model-summary',
+        bd.ok && bd.models.some((m) => m.id === 'anthropic.claude-3-5-haiku-20241022-v1:0'),
+        JSON.stringify({ ok: bd.ok, models: bd.models, err: bd.error }))
+
+      check('L-13 三协议 isListable 均为 true',
+        isListable('azure-openai') && isListable('gemini-generateContent') && isListable('bedrock-converse') && isListable('openai-completions'))
+
+      const { saveProviderCatalogOverrides, allBuiltinProviders, builtinProvider } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'llm', 'catalog.js')).href)
+      const dsBefore = builtinProvider('deepseek')
+      saveProviderCatalogOverrides([
+        { ...dsBefore, name: 'DeepSeek Enterprise Mirror', baseUrl: 'https://ds-mirror.corp.example/v1' },
+      ])
+      check('L-13 provider-catalog.json 覆盖后 allBuiltinProviders / builtinProvider 合并生效',
+        builtinProvider('deepseek')?.baseUrl === 'https://ds-mirror.corp.example/v1' && builtinProvider('deepseek')?.models.length === dsBefore.models.length && allBuiltinProviders().length >= 12,
+        JSON.stringify({ base: builtinProvider('deepseek')?.baseUrl }))
+      saveProviderCatalogOverrides([])
+
+      const modelsTsx = fsMod.readFileSync(path.join(REPO_ROOT, 'src', 'features', 'models', 'ModelsSection.tsx'), 'utf8')
+      const connApiTs = fsMod.readFileSync(path.join(REPO_ROOT, 'src', 'features', 'models', 'connection-api.ts'), 'utf8')
+      check('L-13 前端模型设置页接入 llm.health 探针状态 chip',
+        modelsTsx.includes('llm.health') && modelsTsx.includes('data-health=') && connApiTs.includes("method('llm.health')"))
+    } finally {
+      void catalogTmp
+      await new Promise((resolve) => listSrv.close(resolve))
+      if (prevData === undefined) delete process.env.WEXORA_SERVER_DATA
+      else process.env.WEXORA_SERVER_DATA = prevData
+      try { fsMod.rmSync(catalogTmp, { recursive: true, force: true }) } catch {}
+    }
+  }
 } catch (error) {
   check('执行未抛异常', false, String(error))
 } finally {

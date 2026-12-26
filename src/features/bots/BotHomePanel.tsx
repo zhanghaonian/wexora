@@ -6,11 +6,14 @@
  * 样式统一走 `bots.css`（域入口注入一次）。
  */
 
+import { useT } from '../i18n-bridge'
+import { BOTS_NS , Translate } from './locales'
 import React from 'react'
 import type { BotItem, BotItemCounts, BotsHost } from './host'
-import type { Translate } from './locales'
 import { BotItemView } from './BotItemView'
 import { ensureBotsCss } from './styles'
+import { usePoll } from '@/features/shared/use-poll'
+import { sharedPollHub } from '@/features/shared/poll-hub'
 
 export interface BotHomePanelProps {
   botId: string
@@ -55,6 +58,7 @@ async function readQuestion(host: BotsHost, item: BotItem): Promise<string> {
 }
 
 export function BotHomePanel(props: BotHomePanelProps): React.JSX.Element {
+  const tUi = useT(BOTS_NS);
   const { botId, host, t } = props
   const [items, setItems] = React.useState<BotItem[]>([])
   const [counts, setCounts] = React.useState<BotItemCounts>({ needsYou: 0, working: 0, planned: 0, done: 0 })
@@ -69,42 +73,33 @@ export function BotHomePanel(props: BotHomePanelProps): React.JSX.Element {
     ensureBotsCss()
   }, [])
 
-  // 轮询竞态：后发结果覆盖先发会让列表回跳。
-  const refreshSeq = React.useRef(0)
+  // U-14：周期轮询收敛到共享中枢（同 botId 多订阅者共享一条请求）；
+  // 操作后的手动 refresh 拉完数据通过 publish 广播，不再各起定时器。
+  const homeKey = `bot-home:${botId}`
+  const loadHome = React.useCallback(
+    () => Promise.all([host.listItems(botId), host.itemCounts(botId)]),
+    [botId, host],
+  )
   const refresh = React.useCallback(async () => {
-    const seq = ++refreshSeq.current
     try {
-      const [list, nextCounts] = await Promise.all([
-        host.listItems(botId),
-        host.itemCounts(botId),
-      ])
-      if (seq !== refreshSeq.current) return
-      setItems(list.items)
-      setCounts(nextCounts)
-      setError(null)
+      const result = await loadHome()
+      sharedPollHub.publish(homeKey, result)
     } catch (reason) {
-      if (seq !== refreshSeq.current) return
       setError(reason instanceof Error ? reason.message : String(reason))
-    } finally {
-      if (seq === refreshSeq.current) setLoaded(true)
     }
-  }, [botId, host])
-
+  }, [homeKey, loadHome])
+  const homePoll = usePoll(homeKey, loadHome, 5_000)
   React.useEffect(() => {
-    void refresh()
-    const timer = window.setInterval(() => {
-      // 页面隐藏时不打后端，回到前台立即补一次。
-      if (document.visibilityState === 'visible') void refresh()
-    }, 5_000)
-    const onVisible = (): void => {
-      if (document.visibilityState === 'visible') void refresh()
+    if (homePoll.revision === 0) return
+    if (homePoll.data !== undefined) {
+      setItems(homePoll.data[0].items)
+      setCounts(homePoll.data[1])
+      setError(null)
+      setLoaded(true)
+    } else if (homePoll.error !== undefined) {
+      setError(homePoll.error instanceof Error ? homePoll.error.message : String(homePoll.error))
     }
-    document.addEventListener('visibilitychange', onVisible)
-    return () => {
-      window.clearInterval(timer)
-      document.removeEventListener('visibilitychange', onVisible)
-    }
-  }, [refresh])
+  }, [homePoll.revision, homePoll.data, homePoll.error])
 
   React.useEffect(() => {
     let alive = true
@@ -181,8 +176,7 @@ export function BotHomePanel(props: BotHomePanelProps): React.JSX.Element {
           <h2>{botName ?? props.botName ?? t('title')}</h2>
           <p>
             {counts.needsYou > 0 ? `${counts.needsYou} 项需要你 · ` : ''}
-            {counts.working} 进行中 · {counts.planned} 计划 · {counts.done} 完成
-          </p>
+            {counts.working} {tUi('inProgress2')}{' '}{counts.planned} {tUi('planned2')}{' '}{counts.done} {tUi('done2')}</p>
         </div>
         <button type="button" onClick={() => void refresh()} title="刷新" aria-label="刷新">
           ↻
@@ -193,8 +187,8 @@ export function BotHomePanel(props: BotHomePanelProps): React.JSX.Element {
         <input
           value={title}
           onChange={(event) => setTitle(event.target.value)}
-          placeholder="给 bot 加一个工作项…"
-          aria-label="工作项标题"
+          placeholder={tUi('addAWorkItemTo')}
+          aria-label={tUi('workItemTitle')}
           onKeyDown={(event) => {
             if (event.key === 'Enter') void create()
           }}
@@ -226,7 +220,7 @@ export function BotHomePanel(props: BotHomePanelProps): React.JSX.Element {
                 </button>
                 {item.status === 'needs_you' ? (
                   <div className="wx-bot-home-answer">
-                    <div className="wx-bot-home-question">{questions[item.uid] || '等待你的回答'}</div>
+                    <div className="wx-bot-home-question">{questions[item.uid] || tUi('waitingForYourAnswer')}</div>
                     <div className="wx-bot-home-quick">
                       {(item.questionOptions ?? []).map((option) => (
                         <button key={option} type="button" onClick={() => void answer(item, option)}>
@@ -234,7 +228,7 @@ export function BotHomePanel(props: BotHomePanelProps): React.JSX.Element {
                         </button>
                       ))}
                       <button type="button" onClick={() => void answer(item, '继续')}>继续</button>
-                      <button type="button" onClick={() => setSelected(item)}>回答…</button>
+                      <button type="button" onClick={() => setSelected(item)}>{tUi('answer2')}</button>
                     </div>
                   </div>
                 ) : null}

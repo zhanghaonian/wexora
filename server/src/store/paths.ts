@@ -23,13 +23,46 @@ const SERVER_ROOT = path.resolve(HERE, '..', '..')
  * 会话 / 预设 / 插件 / 审计 / SBOM / advisory 全量隔离；共享进程内的
  * 行级租户隔离仍未实现（如实标注）。
  */
+export const TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+
+export function isValidTenantId(id: string): boolean {
+  return TENANT_ID_RE.test(id) && id !== '.' && id !== '..'
+}
+
+export interface RootTenantConfig {
+  id?: string
+  limits?: { sessions?: number; storageBytes?: number }
+}
+
+/** C-13：根级租户配置文件（位于 <dataRoot>/tenant.json，不属于任何租户目录）。 */
+export function tenantConfigFile(): string {
+  return path.join(dataRoot(), 'tenant.json')
+}
+
+export function readTenantConfig(): RootTenantConfig {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(tenantConfigFile(), 'utf8')) as RootTenantConfig
+    return parsed !== null && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+export function writeTenantConfig(config: RootTenantConfig): void {
+  fs.mkdirSync(dataRoot(), { recursive: true })
+  const tmp = tenantConfigFile() + '.tmp'
+  fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + '\n', 'utf8')
+  fs.renameSync(tmp, tenantConfigFile())
+}
+
 export function tenantId(): string | undefined {
-  const raw = process.env.WEXORA_TENANT_ID
+  const rawEnv = process.env.WEXORA_TENANT_ID
+  const raw = rawEnv !== undefined && rawEnv.trim().length > 0 ? rawEnv.trim() : readTenantConfig().id
   if (raw === undefined) return undefined
-  const id = raw.trim()
+  const id = String(raw).trim()
   if (id.length === 0) return undefined
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id) || id === '.' || id === '..') {
-    throw new Error(`非法 WEXORA_TENANT_ID：${raw}（只允许字母 / 数字 / . _ -，最长 64）`)
+  if (!isValidTenantId(id)) {
+    throw new Error(`非法租户 ID：${raw}（只允许字母 / 数字 / . _ -，最长 64）`)
   }
   return id
 }

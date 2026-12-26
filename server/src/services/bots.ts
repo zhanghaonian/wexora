@@ -105,6 +105,12 @@ export interface BotSessionHooks {
     botId: string
     botChatKind: BotChatKind
     workspaceId?: string
+    /** B-3：bot 的 agent preset（会话创建时就要生效，不能只存在 bot 记录里）。 */
+    agentPreset?: string
+    /** B-3：bot 的模型选择（会话创建后由 index.ts 用 selectModel 落地）。 */
+    model?: { provider: string; model: string; reasoningEffort?: string }
+    /** B-3：bot 的权限档位（index.ts 用它 setAccessMode）。 */
+    permissionMode?: BotPermissionMode
   }): { sessionId: string }
   /** 当前进程内的全部会话摘要（用于 bot.chats / homeChat 有效性检查）。 */
   listSessions(): Array<{
@@ -251,6 +257,10 @@ function agentsMarkdown(bot: BotRecord): string {
 
 // ------------------------------------------------------------------ 服务
 
+function normalizeMemoryLine(line: string): string {
+  return line.trim().replace(/^-\s+/, '').trim().toLowerCase()
+}
+
 export class BotService {
   private readonly file = path.join(ensureDataDir(), 'bots.json')
   private records: BotRecord[] = []
@@ -373,6 +383,11 @@ export class BotService {
   /** 会话属于哪个 bot（prompt 注入 / 工具面过滤用）。 */
   botIdOfSession(sessionId: string): string | undefined {
     return this.hooks.botIdOf(sessionId)
+  }
+
+  /** B-4：会话的 botChatKind（bot_items create 推导 source.kind 用）。 */
+  botChatKindOfSession(sessionId: string): BotChatKind {
+    return this.hooks.listSessions().find((item) => item.sessionId === sessionId)?.botChatKind ?? 'home'
   }
 
   // ---------------------------------------------------------------- 写面
@@ -687,6 +702,10 @@ export class BotService {
       botId: bot.id,
       botChatKind: 'home',
       ...(bot.workspaceId === undefined ? {} : { workspaceId: bot.workspaceId }),
+      // B-3：模型与预设不是死字段——建会话时一并交给会话层。
+      ...(bot.agentPreset === undefined ? {} : { agentPreset: bot.agentPreset }),
+      ...(bot.model === undefined ? {} : { model: bot.model }),
+      permissionMode: bot.permissionMode,
     })
     this.hooks.setAccessMode?.(created.sessionId, bot.permissionMode)
     return created.sessionId
@@ -948,16 +967,26 @@ export class BotService {
     return { ok: true }
   }
 
-  /** 按行删除（工具与 RPC 共用）；返回删除的行数。 */
-  forget(botId: string, fact: string): { removed: number } {
+  /**
+   * 按行删除（工具与 RPC 共用）；返回删除的行数。
+   * B-3：默认整行精确匹配（忽略行首 "- " 前缀与大小写），避免 forget('会') 删光所有含「会」的行；
+   * 子串删除必须显式传 `{ fuzzy: true }`。
+   */
+  forget(botId: string, fact: string, options?: { fuzzy?: boolean }): { removed: number } {
     const bot = this.get(botId)
-    const needle = typeof fact === 'string' ? fact.trim().toLowerCase() : ''
+    const raw = typeof fact === 'string' ? fact.trim() : ''
+    const needle = normalizeMemoryLine(raw)
     if (needle.length === 0) return { removed: 0 }
+    const fuzzy = options?.fuzzy === true
     const current = this.readFile(bot, 'MEMORY.md')
     const kept: string[] = []
     let removed = 0
     for (const line of current.split('\n')) {
-      if (line.trim().length > 0 && line.toLowerCase().includes(needle)) {
+      const candidate = normalizeMemoryLine(line)
+      const matched =
+        candidate.length > 0 &&
+        (fuzzy ? line.trim().toLowerCase().includes(raw.toLowerCase()) : candidate === needle)
+      if (matched) {
         removed += 1
         continue
       }
@@ -977,7 +1006,11 @@ export class BotService {
     const line = typeof text === 'string' ? text.trim() : ''
     if (line.length === 0) return { ok: true, added: false }
     const current = this.readFile(bot, 'MEMORY.md')
-    if (current.toLowerCase().includes(line.toLowerCase())) return { ok: true, added: false }
+    // B-3：整行去重——「周会」不应因为已有「周会纪要」而被判为重复。
+    const target = normalizeMemoryLine(line)
+    if (current.split('\n').some((existing) => normalizeMemoryLine(existing) === target)) {
+      return { ok: true, added: false }
+    }
     const base = current.length === 0 || current.endsWith('\n') ? current : `${current}\n`
     const content = `${base}- ${line}\n`
     this.writeFile(bot, 'MEMORY.md', content)

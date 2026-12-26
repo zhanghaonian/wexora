@@ -9,12 +9,15 @@
  * 「在应用中打开」/「复制路径」，让预览面板读起来像一个真正的文件查看器。
  */
 
+import { useT } from '../i18n-bridge'
+import { WEXORA_PREVIEW_NS } from './locales'
 import React, { useEffect, useState } from 'react'
 import * as P from '@deepseek-ai/dsh-client-ui-primitives'
 import { openExternally } from './store'
 import { openDeliverablesTab } from './right-panel-store'
 import { callPreviewRpc } from './rpc'
 import { OfficePreview } from './OfficePreview'
+import { SortableTable } from './table-tools'
 import { KIND_LABELS, KindIcon, baseName, formatSize, kindOf } from './deliverable-meta'
 
 async function callRpc<T>(method: string, payload: unknown, signal?: AbortSignal): Promise<T> {
@@ -72,14 +75,13 @@ function extensionOf(path: string): string {
   return match === null ? '' : match[1].toLowerCase()
 }
 
-const CODE_LABELS = { copy: '复制', copied: '已复制' }
-
 export interface FilePreviewProps {
   path: string
   sessionId?: string
 }
 
 export function FilePreview({ path, sessionId }: FilePreviewProps): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const [stat, setStat] = useState<FileStat | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -100,31 +102,31 @@ export function FilePreview({ path, sessionId }: FilePreviewProps): React.JSX.El
   }, [path, sessionId])
 
   if (error !== null) {
-    return <Message title="无法预览" detail={error} path={path} />
+    return <Message title={tUi('cannotPreview')} detail={error} path={path} />
   }
   if (stat === null) {
     return (
       <div className="wxpv" data-wexora-preview="">
         <div className="wxpv-header wxpv-header--skeleton">
           <span className="wxpv-headerIcon" aria-hidden="true">
-            <P.StateDot size={18} />
+            <P.StateDot state="ongoing" size={18} />
           </span>
           <span className="wxpv-headerText">
             <span className="wxpv-headerName">{baseName(path)}</span>
-            <span className="wxpv-headerMeta">正在读取文件…</span>
+            <span className="wxpv-headerMeta">{tUi('loadingFile')}</span>
           </span>
         </div>
         <div className="wxpv-body">
           <div style={wrapStyle}>
-            <P.StateDot size={28} />
-            <div style={hintStyle}>正在读取文件…</div>
+            <P.StateDot state="ongoing" size={28} />
+            <div style={hintStyle}>{tUi('loadingFile')}</div>
           </div>
         </div>
       </div>
     )
   }
   if (stat.isDirectory) {
-    return <Message title="这是文件夹" detail={stat.path} path={path} />
+    return <Message title={tUi('thisIsAFolder')} detail={stat.path} path={path} />
   }
 
   const ext = extensionOf(stat.path)
@@ -155,7 +157,7 @@ export function FilePreview({ path, sessionId }: FilePreviewProps): React.JSX.El
         {TEXT_EXTENSIONS.has(ext) && <TextPreview path={path} sessionId={sessionId} stat={stat} />}
         {OFFICE_EXTENSIONS.has(ext) && <OfficePreview path={path} sessionId={sessionId} ext={ext} />}
         {!supported && (
-          <Message title="该格式暂不支持在线预览" detail={`${stat.name} · ${formatSize(stat.size)}`} path={path} />
+          <Message title={tUi('onlinePreviewIsNotSupported')} detail={`${stat.name} · ${formatSize(stat.size)}`} path={path} />
         )}
       </div>
     </div>
@@ -164,6 +166,7 @@ export function FilePreview({ path, sessionId }: FilePreviewProps): React.JSX.El
 
 /** 文件头：类型图标 + 文件名 + 大小 / 修改时间 + 操作。 */
 function PreviewHeader({ stat, sessionId }: { stat: FileStat; sessionId?: string }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const kind = kindOf(stat.path)
   const [copied, setCopied] = useState(false)
 
@@ -187,7 +190,7 @@ function PreviewHeader({ stat, sessionId }: { stat: FileStat; sessionId?: string
           {stat.name}
         </span>
         <span className="wxpv-headerMeta">
-          {KIND_LABELS[kind]}
+          {tUi(KIND_LABELS[kind])}
           {stat.size > 0 && <span className="wxpv-headerSep">·</span>}
           {stat.size > 0 && formatSize(stat.size)}
           {stat.mtime !== '' && <span className="wxpv-headerSep">·</span>}
@@ -198,22 +201,20 @@ function PreviewHeader({ stat, sessionId }: { stat: FileStat; sessionId?: string
         <button
           type="button"
           className="wxpv-headerButton"
-          title="返回交付物列表"
+          title={tUi('backToDeliverables')}
           onClick={() => openDeliverablesTab(sessionId)}
         >
-          交付物
-        </button>
-        <button type="button" className="wxpv-headerButton" title="复制路径" onClick={copyPath}>
-          {copied ? '已复制' : '复制路径'}
+          {tUi('deliverables')}</button>
+        <button type="button" className="wxpv-headerButton" title={tUi('copyPath')} onClick={copyPath}>
+          {copied ? tUi('copied') : tUi('copyPath')}
         </button>
         <button
           type="button"
           className="wxpv-headerButton"
-          title="在应用中打开"
+          title={tUi('openInApp')}
           onClick={() => void openExternally(stat.path)}
         >
-          在应用中打开
-        </button>
+          {tUi('openInApp')}</button>
       </span>
     </div>
   )
@@ -228,6 +229,7 @@ function formatMtime(iso: string): string {
 }
 
 function TextPreview({ path, sessionId, stat }: { path: string; sessionId?: string; stat: FileStat }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const [text, setText] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -266,22 +268,22 @@ function TextPreview({ path, sessionId, stat }: { path: string; sessionId?: stri
   if (loading) {
     return (
       <div style={wrapStyle}>
-        <P.StateDot size={28} />
-        <div style={hintStyle}>文档渲染中…</div>
+        <P.StateDot state="ongoing" size={28} />
+        <div style={hintStyle}>{tUi('renderingDocument')}</div>
       </div>
     )
   }
   if (error !== null) {
-    return <Message title="读取失败" detail={error} path={path} />
+    return <Message title={tUi('failedToLoad')} detail={error} path={path} />
   }
 
   const ext = extensionOf(stat.path)
   if (ext === 'md' || ext === 'markdown' || ext === 'mdx') {
-    return <div style={markdownStyle}><P.MarkdownText text={text} codeLabels={CODE_LABELS} /></div>
+    return <div style={markdownStyle}><P.MarkdownText text={text} codeLabels={{ copyLabel: tUi('copy'), copiedLabel: tUi('copied') }} /></div>
   }
   const lang = CODE_LANGUAGE[ext]
   if (lang !== undefined) {
-    return <P.CodeBlock code={text} lang={lang} copyLabel={CODE_LABELS.copy} copiedLabel={CODE_LABELS.copied} />
+    return <P.CodeBlock code={text} lang={lang} copyLabel={tUi('copy')} copiedLabel={tUi('copied')} />
   }
   return (
     <pre style={plainStyle}>
@@ -291,6 +293,7 @@ function TextPreview({ path, sessionId, stat }: { path: string; sessionId?: stri
 }
 
 function ImagePreview({ path, sessionId, stat }: { path: string; sessionId?: string; stat: FileStat }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const [url, setUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -316,12 +319,12 @@ function ImagePreview({ path, sessionId, stat }: { path: string; sessionId?: str
     }
   }, [path, sessionId, stat.mime])
 
-  if (error !== null) return <Message title="读取失败" detail={error} path={path} />
+  if (error !== null) return <Message title={tUi('failedToLoad')} detail={error} path={path} />
   if (url === null) {
     return (
       <div style={wrapStyle}>
-        <P.StateDot size={28} />
-        <div style={hintStyle}>正在读取图片…</div>
+        <P.StateDot state="ongoing" size={28} />
+        <div style={hintStyle}>{tUi('loadingImage')}</div>
       </div>
     )
   }
@@ -333,6 +336,7 @@ function ImagePreview({ path, sessionId, stat }: { path: string; sessionId?: str
 }
 
 function PdfPreview({ path, sessionId, stat }: { path: string; sessionId?: string; stat: FileStat }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const [url, setUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -357,12 +361,12 @@ function PdfPreview({ path, sessionId, stat }: { path: string; sessionId?: strin
     }
   }, [path, sessionId])
 
-  if (error !== null) return <Message title="读取失败" detail={error} path={path} />
+  if (error !== null) return <Message title={tUi('failedToLoad')} detail={error} path={path} />
   if (url === null) {
     return (
       <div style={wrapStyle}>
-        <P.StateDot size={28} />
-        <div style={hintStyle}>正在读取 PDF…</div>
+        <P.StateDot state="ongoing" size={28} />
+        <div style={hintStyle}>{tUi('loadingPdf')}</div>
       </div>
     )
   }
@@ -374,6 +378,7 @@ function PdfPreview({ path, sessionId, stat }: { path: string; sessionId?: strin
 }
 
 function HtmlPreview({ path, sessionId, stat }: { path: string; sessionId?: string; stat: FileStat }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const [text, setText] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -402,12 +407,12 @@ function HtmlPreview({ path, sessionId, stat }: { path: string; sessionId?: stri
     }
   }, [path, sessionId, stat.size])
 
-  if (error !== null) return <Message title="读取失败" detail={error} path={path} />
+  if (error !== null) return <Message title={tUi('failedToLoad')} detail={error} path={path} />
   if (text === null) {
     return (
       <div style={wrapStyle}>
-        <P.StateDot size={28} />
-        <div style={hintStyle}>正在读取页面…</div>
+        <P.StateDot state="ongoing" size={28} />
+        <div style={hintStyle}>{tUi('loadingPage')}</div>
       </div>
     )
   }
@@ -491,6 +496,7 @@ function rtfToText(rtf: string): string {
 }
 
 function DelimitedPreview({ path, sessionId, stat }: { path: string; sessionId?: string; stat: FileStat }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const [rows, setRows] = useState<string[][] | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -510,36 +516,32 @@ function DelimitedPreview({ path, sessionId, stat }: { path: string; sessionId?:
     }
   }, [path, sessionId, stat.size, stat.path])
 
-  if (error !== null) return <Message title="读取失败" detail={error} path={path} />
+  if (error !== null) return <Message title={tUi('failedToLoad')} detail={error} path={path} />
   if (rows === null) {
     return (
       <div style={wrapStyle}>
-        <P.StateDot size={28} />
-        <div style={hintStyle}>正在读取表格…</div>
+        <P.StateDot state="ongoing" size={28} />
+        <div style={hintStyle}>{tUi('loadingSpreadsheet')}</div>
       </div>
     )
   }
-  if (rows.length === 0) return <Message title="表格为空" detail={stat.name} path={path} />
+  if (rows.length === 0) return <Message title={tUi('spreadsheetIsEmpty')} detail={stat.name} path={path} />
 
   return (
-    <div style={tableWrapStyle}>
-      <table style={tableStyle}>
-        <tbody>
-          {rows.slice(0, 2000).map((row, rowIndex) => (
-            <tr key={rowIndex}>
-              {row.map((cell, cellIndex) => (
-                <td key={cellIndex} style={tableCellStyle}>{cell}</td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {rows.length > 2000 && <div style={tableMoreStyle}>仅显示前 2000 行</div>}
+    <div style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%', minHeight: 0, overflow: 'hidden' }}>
+      {/* P2-4：首行作 <th> 表头，支持排序 / 复制 / 导出 CSV / 2000 行分页（不再硬截断）。 */}
+      <SortableTable
+        rows={rows}
+        headerFirst
+        initialPageSize={2000}
+        exportName={stat.name.replace(/\.(?:csv|tsv)$/i, '')}
+      />
     </div>
   )
 }
 
 function RtfPreview({ path, sessionId, stat }: { path: string; sessionId?: string; stat: FileStat }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const [text, setText] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -559,12 +561,12 @@ function RtfPreview({ path, sessionId, stat }: { path: string; sessionId?: strin
     }
   }, [path, sessionId, stat.size])
 
-  if (error !== null) return <Message title="读取失败" detail={error} path={path} />
+  if (error !== null) return <Message title={tUi('failedToLoad')} detail={error} path={path} />
   if (text === null) {
     return (
       <div style={wrapStyle}>
-        <P.StateDot size={28} />
-        <div style={hintStyle}>正在读取文档…</div>
+        <P.StateDot state="ongoing" size={28} />
+        <div style={hintStyle}>{tUi('loadingDocument')}</div>
       </div>
     )
   }
@@ -572,6 +574,7 @@ function RtfPreview({ path, sessionId, stat }: { path: string; sessionId?: strin
 }
 
 function MediaPreview({ path, sessionId, stat, kind }: { path: string; sessionId?: string; stat: FileStat; kind: 'audio' | 'video' }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const [url, setUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -596,12 +599,12 @@ function MediaPreview({ path, sessionId, stat, kind }: { path: string; sessionId
     }
   }, [path, sessionId, stat.mime, kind])
 
-  if (error !== null) return <Message title="读取失败" detail={error} path={path} />
+  if (error !== null) return <Message title={tUi('failedToLoad')} detail={error} path={path} />
   if (url === null) {
     return (
       <div style={wrapStyle}>
-        <P.StateDot size={28} />
-        <div style={hintStyle}>正在读取媒体…</div>
+        <P.StateDot state="ongoing" size={28} />
+        <div style={hintStyle}>{tUi('loadingMedia')}</div>
       </div>
     )
   }
@@ -623,6 +626,7 @@ interface ZipEntry {
 }
 
 function ZipPreview({ path, sessionId }: { path: string; sessionId?: string }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const [entries, setEntries] = useState<ZipEntry[] | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -653,12 +657,12 @@ function ZipPreview({ path, sessionId }: { path: string; sessionId?: string }): 
     }
   }, [path, sessionId])
 
-  if (error !== null) return <Message title="读取失败" detail={error} path={path} />
+  if (error !== null) return <Message title={tUi('failedToLoad')} detail={error} path={path} />
   if (entries === null) {
     return (
       <div style={wrapStyle}>
-        <P.StateDot size={28} />
-        <div style={hintStyle}>正在读取压缩包…</div>
+        <P.StateDot state="ongoing" size={28} />
+        <div style={hintStyle}>{tUi('loadingArchive')}</div>
       </div>
     )
   }
@@ -679,6 +683,7 @@ function ZipPreview({ path, sessionId }: { path: string; sessionId?: string }): 
 }
 
 function Message(props: { title: string; detail: string; path: string }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   return (
     <div style={wrapStyle}>
       <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--wx-label-primary)' }}>{props.title}</div>
@@ -688,8 +693,7 @@ function Message(props: { title: string; detail: string; path: string }): React.
         style={linkButtonStyle}
         onClick={() => void openExternally(props.path)}
       >
-        在应用中打开
-      </button>
+        {tUi('openInApp')}</button>
     </div>
   )
 }

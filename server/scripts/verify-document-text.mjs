@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SERVER_ROOT = path.resolve(HERE, '..')
@@ -18,7 +18,7 @@ const require = createRequire(import.meta.url)
 const JSZip = require(require.resolve('jszip', { paths: [REPO_ROOT] }))
 
 const { extractDocumentFile } = await import(
-  path.join(SERVER_ROOT, 'dist', 'services', 'documentText.js')
+  pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'documentText.js')).href
 )
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wexora-document-text-'))

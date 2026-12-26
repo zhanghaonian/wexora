@@ -1,0 +1,9 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+    # 机器人只改 lockfile 做升级验证，避免顺手把精确钉版改回 ^ 范围
+    versioning-strategy: lockfile-only
+    open-pull-requests-limit: 5

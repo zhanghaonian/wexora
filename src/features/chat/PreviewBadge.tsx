@@ -30,10 +30,9 @@ export function HidePreviewBadge(): null {
       })
     })
     observer.observe(document.body, { childList: true, subtree: true })
-    const timer = window.setInterval(apply, 1500)
+    // U-14：去掉 1500ms 兜底轮询，只保留初始执行 + MutationObserver。
     return () => {
       observer.disconnect()
-      window.clearInterval(timer)
     }
   }, [])
 

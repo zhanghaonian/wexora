@@ -16,7 +16,7 @@ import { ensureDataDir } from '../store/paths.js'
 import { RpcFailure } from '../rpc/protocol.js'
 import { eventBus } from './events.js'
 import { auditLog } from './audit.js'
-import { loadOrCreateKey, storeKey } from './keyring.js'
+import { loadOrCreateKey, resetKeyCache, storeKey } from './keyring.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 
 export interface CredentialView {
@@ -72,21 +72,42 @@ export class CredentialsService {
     this.load()
   }
 
-  private load(): void {
+  /** 读取并解密落盘凭据；返回解密失败的 ref 列表（T-9 不再静默吞掉）。 */
+  private load(): string[] {
+    const failedRefs: string[] = []
     try {
       const raw = fs.readFileSync(this.file, 'utf8')
       const parsed = JSON.parse(raw) as { values?: Record<string, string>; sources?: Record<string, string> }
       const values = parsed.values ?? {}
       this.values = {}
+      this.sources = {}
       for (const [ref, payload] of Object.entries(values)) {
         const plain = decryptValue(typeof payload === 'string' ? payload : '', this.key)
         if (plain !== undefined) this.values[ref] = plain
+        else failedRefs.push(ref)
       }
       this.sources = parsed.sources ?? {}
     } catch {
       this.values = {}
       this.sources = {}
     }
+    if (failedRefs.length > 0) {
+      console.warn(`[wexora-server] ${failedRefs.length} 项凭据解密失败（主密钥可能不匹配）：${failedRefs.join(', ')}`)
+    }
+    return failedRefs
+  }
+
+  /**
+   * T-9：备份恢复后重载凭据。
+   * 清掉凭据服务与 keyring 两层主密钥缓存，从磁盘重新读 DPAPI 信封与密文；
+   * 返回 `failedRefs` 供备份服务显式报错。
+   */
+  reload(): { failedRefs: string[] } {
+    this.keyCache = undefined
+    resetKeyCache()
+    const failedRefs = this.load()
+    this.notifyReferenceUpdated()
+    return { failedRefs }
   }
 
   private persist(): void {

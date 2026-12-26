@@ -409,8 +409,10 @@ export interface BotsHost {
     enabled?: boolean
     lookAround?: boolean
     memoryUpkeep?: boolean
+    chatId?: string
+    reportTo?: { kind: 'chat' | 'connector'; id?: string }
   }): Promise<BotAutomation>
-  updateAutomation(automationId: string, patch: Partial<Pick<BotAutomation, 'name' | 'prompt' | 'enabled' | 'schedule' | 'lookAround' | 'memoryUpkeep'>>): Promise<BotAutomation>
+  updateAutomation(automationId: string, patch: Partial<Pick<BotAutomation, 'name' | 'prompt' | 'enabled' | 'schedule' | 'lookAround' | 'memoryUpkeep' | 'chatId' | 'reportTo'>>): Promise<BotAutomation>
   pauseAutomation(automationId: string): Promise<BotAutomation>
   resumeAutomation(automationId: string): Promise<BotAutomation>
   removeAutomation(automationId: string): Promise<void>

@@ -1,0 +1,13 @@
+{
+  "firstPaintMs": 3214,
+  "stages": {
+    "process:spawn": 0,
+    "process:start": 1,
+    "app:when-ready": 644,
+    "window:ready-to-show": 2454,
+    "renderer:first-paint": 3214
+  },
+  "target": "dist-pack\\win-unpacked\\Wexora-core.exe",
+  "at": "2026-12-25T06:45:11.971Z",
+  "tolerance": 1.25
+}

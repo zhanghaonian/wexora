@@ -165,7 +165,7 @@ export function moveCell(sessionId: string, cellId: string, toIndex: number): No
 export async function runCell(
   sessionId: string,
   cellId: string,
-  options?: { cwd?: string; timeoutMs?: number },
+  options?: { cwd?: string; timeoutMs?: number; workspaceRoot?: string },
 ): Promise<{ cell: NotebookCell; result: NotebookResult }> {
   const notebook = getNotebook(sessionId)
   if (notebook === undefined) throw new Error('notebook 不存在，先 open')
@@ -182,7 +182,9 @@ export async function runCell(
   const result = await runNotebook({
     language: notebook.language,
     code,
+    sessionId,
     ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+    ...(options?.workspaceRoot === undefined ? {} : { workspaceRoot: options.workspaceRoot }),
     ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
   })
   cell.stdout = result.stdout

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { resolvePolicy, type AccessMode } from './trustPolicy.js'
+import type { SandboxLevel } from './subagentCaps.js'
 
 /**
  * 工具权限：白名单 / 需审批集合 / 已授权账本。
@@ -33,8 +34,8 @@ export interface ToolPermission {
   reason: string
 }
 
-/** 内置工具权限表。键即工具名。 */
-export const TOOL_PERMISSIONS: Readonly<Record<string, ToolPermission>> = {
+/** 内置工具权限表（动态自定义工具也会登记进来；内置名集合见 BUILTIN_PERMISSION_NAMES）。 */
+export const TOOL_PERMISSIONS: Record<string, ToolPermission> = {
   // ---- 既有工具：保持不破坏（不引入新的拦截） ----
   skill: { category: 'meta', approval: 'never', reason: '读取技能说明' },
   job_start: { category: 'exec', approval: 'never', reason: '启动后台任务（既有行为，保持不拦）' },
@@ -65,8 +66,10 @@ export const TOOL_PERMISSIONS: Readonly<Record<string, ToolPermission>> = {
   json_mode: { category: 'meta', approval: 'never', reason: '切换 JSON 输出模式' },
   skill_capture: { category: 'meta', approval: 'never', reason: '把成功做法沉淀为技能' },
   document_ingest: { category: 'read', approval: 'never', reason: '读取文档并写入知识库' },
-  office_write: { category: 'write', approval: 'always', reason: '生成 DOCX / CSV / PPTX 等办公文件' },
+  office_write: { category: 'write', approval: 'always', reason: '生成 DOCX / CSV / XLSX / PPTX / PDF 办公文件' },
   chart_svg: { category: 'write', approval: 'always', reason: '生成 SVG 图表' },
+  design_render: { category: 'write', approval: 'always', reason: '渲染海报 / 信息图 / UI 稿等设计产物（PNG/JPEG/PDF）' },
+  computer_use: { category: 'exec', approval: 'always', reason: '观察屏幕并执行鼠标键盘或 UIAutomation 桌面操作' },
   notebook_exec: { category: 'exec', approval: 'always', reason: '在临时目录执行 Python / Node 代码' },
   notebook_open: { category: 'meta', approval: 'never', reason: '打开 notebook' },
   notebook_edit: { category: 'meta', approval: 'never', reason: '编辑 notebook 单元格' },
@@ -79,7 +82,7 @@ export const TOOL_PERMISSIONS: Readonly<Record<string, ToolPermission>> = {
   image_svg: { category: 'write', approval: 'always', reason: '生成 SVG 图片' },
   clipboard_read: { category: 'read', approval: 'never', reason: '读取剪贴板文本' },
   clipboard_write: { category: 'write', approval: 'always', reason: '写入剪贴板文本' },
-  screenshot: { category: 'read', approval: 'always', reason: '截取屏幕图像' },
+  screenshot: { category: 'read', approval: 'always', reason: '截取屏幕图像（保存到工作区）' },
   browser_open: { category: 'network', approval: 'always', reason: '用系统浏览器打开网页' },
   im_send: { category: 'network', approval: 'always', reason: '向 IM webhook 发送消息' },
   mouse_click: { category: 'exec', approval: 'always', reason: '控制鼠标点击' },
@@ -91,7 +94,7 @@ export const TOOL_PERMISSIONS: Readonly<Record<string, ToolPermission>> = {
   window_list: { category: 'read', approval: 'never', reason: '列出系统窗口' },
   window_click: { category: 'exec', approval: 'always', reason: '点击系统窗口' },
   screen_record: { category: 'read', approval: 'always', reason: '录制屏幕帧' },
-  image_generate: { category: 'network', approval: 'always', reason: '调用文生图 API' },
+  image_generate: { category: 'network', approval: 'always', reason: '调用文生图 / 图片编辑 API 并写入工作区' },
   ssh_tunnel: { category: 'network', approval: 'always', reason: '建立 SSH 端口转发' },
   write_file: { category: 'write', approval: 'always', reason: '写入工作区文件（会覆盖已有内容）' },
   edit_file: { category: 'write', approval: 'always', reason: '编辑工作区文件' },
@@ -112,6 +115,9 @@ export const TOOL_PERMISSIONS: Readonly<Record<string, ToolPermission>> = {
   // 之前这四个工具不在表里，`effectivePermissionOf` 回落成 meta/never：
   // 既不走写串行链，也不要求审批。子会话自己的工具仍按子会话的权限表审批。
   task: { category: 'exec', approval: 'never', reason: '派发子智能体任务（子会话工具面独立审批）' },
+  subagent: { category: 'exec', approval: 'never', reason: 'G-8 模型侧子智能体委派（spawn/fork，带深度与预算护栏）' },
+  send_message: { category: 'meta', approval: 'never', reason: 'G-8 向自己的后代子智能体追加指令' },
+  list_agents: { category: 'read', approval: 'never', reason: 'G-8 列出当前会话的后代子智能体' },
   task_parallel: { category: 'exec', approval: 'never', reason: '并行派发多个子智能体任务' },
   orchestrate: { category: 'exec', approval: 'never', reason: '多智能体角色轮转编排' },
 }
@@ -180,6 +186,9 @@ export interface PermissionRule {
  */
 let RULES: PermissionRule[] = []
 
+/** B2：会话级权限规则（用户在审批卡选「本会话允许同类」时写入，跨回合有效、随进程生命周期保留，不落全局文件）。 */
+const SESSION_RULES = new Map<string, PermissionRule[]>()
+
 function isPermissionRule(value: unknown): value is PermissionRule {
   if (value === null || typeof value !== 'object') return false
   const record = value as Record<string, unknown>
@@ -244,8 +253,40 @@ export function removePermissionRule(id: string): boolean {
   return RULES.length !== before
 }
 
+/** 新增一条会话级规则（同 pattern/field/tool 去重；单会话上限 200 条防止膨胀）。 */
+export function addSessionPermissionRule(
+  sessionId: string,
+  input: { tool: string; effect: PermissionRuleEffect; pattern: string; field?: PermissionRuleField; reason?: string },
+): PermissionRule {
+  const list = SESSION_RULES.get(sessionId) ?? []
+  const existing = list.find(
+    (r) => r.tool === input.tool && r.effect === input.effect && r.pattern === input.pattern && r.field === input.field,
+  )
+  if (existing !== undefined) return existing
+  const rule: PermissionRule = {
+    id: `s-rule-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    tool: input.tool,
+    effect: input.effect,
+    pattern: input.pattern,
+    ...(input.field === undefined ? {} : { field: input.field }),
+    ...(input.reason === undefined ? {} : { reason: input.reason }),
+    createdAt: Date.now(),
+  }
+  SESSION_RULES.set(sessionId, [...list, rule].slice(-200))
+  return rule
+}
+
+export function listSessionPermissionRules(sessionId: string): PermissionRule[] {
+  return [...(SESSION_RULES.get(sessionId) ?? [])]
+}
+
+export function clearSessionPermissionRules(sessionId?: string): void {
+  if (sessionId === undefined) SESSION_RULES.clear()
+  else SESSION_RULES.delete(sessionId)
+}
+
 /** 通配符 -> 正则（只支持 `*` / `?`，其余字符转义）。 */
-/** P1-8???? / ??????`*` / `?`?? */
+/** P1-8：工具名通配匹配，`*` / `?` 之外的字符按字面量处理。 */
 export function matchesToolPattern(name: string, pattern: string): boolean {
   const value = pattern.trim()
   if (value.length === 0) return false
@@ -388,13 +429,28 @@ function matchRule(rule: PermissionRule, name: string, args: Record<string, unkn
 export function evaluatePermissionRules(
   name: string,
   args: Record<string, unknown> | undefined,
+  sessionId?: string,
 ): { effect: PermissionRuleEffect; rule: PermissionRule } | undefined {
-  const matches = RULES.filter((rule) => {
+  const matchesRule = (rule: PermissionRule): boolean => {
     if (rule.tool !== '*' && rule.tool !== name) return false
     return matchRule(rule, name, args) !== undefined
-  })
-  for (const effect of ['deny', 'ask', 'allow'] as const) {
-    const hit = matches.find((rule) => rule.effect === effect)
+  }
+  const globalMatches = RULES.filter(matchesRule)
+  const sessionMatches = sessionId !== undefined ? (SESSION_RULES.get(sessionId) ?? []).filter(matchesRule) : []
+  const firstHit = (list: PermissionRule[], effect: PermissionRuleEffect): PermissionRule | undefined =>
+    list.find((rule) => rule.effect === effect)
+
+  // deny 永远最高优先（全局或会话显式禁止不被 allow 绕过）。
+  const globalDeny = firstHit(globalMatches, 'deny')
+  if (globalDeny !== undefined) return { effect: 'deny', rule: globalDeny }
+  const sessionDeny = firstHit(sessionMatches, 'deny')
+  if (sessionDeny !== undefined) return { effect: 'deny', rule: sessionDeny }
+  // 用户在本会话显式点的「允许同类」压过全局通用 ask 规则。
+  const sessionAllow = firstHit(sessionMatches, 'allow')
+  if (sessionAllow !== undefined) return { effect: 'allow', rule: sessionAllow }
+  // 其余保持原有 ask > allow 顺序。
+  for (const effect of ['ask', 'allow'] as const) {
+    const hit = firstHit(globalMatches, effect)
     if (hit !== undefined) return { effect, rule: hit }
   }
   return undefined
@@ -435,6 +491,34 @@ export function suggestPermissionRule(
     default:
       return { tool: name, effect, field: 'any', pattern: raw.slice(0, 200), reason: `参数 ${raw.slice(0, 80)}` }
   }
+}
+
+/** 内置权限表键名快照（用于拒绝自定义工具冒用内置工具名）。 */
+const BUILTIN_PERMISSION_NAMES = new Set<string>(Object.keys(TOOL_PERMISSIONS))
+
+/** 是否为内置权限条目（内置条目不允许被动态注册覆盖）。 */
+export function isBuiltinPermission(name: string): boolean {
+  return BUILTIN_PERMISSION_NAMES.has(name)
+}
+
+/**
+ * 登记 / 更新动态工具权限（T-10 自定义 HTTP 工具等）。
+ * 同时加入白名单，避免未登记工具默认 `meta/never` 绕过审批与只读模式。
+ */
+export function registerToolPermission(name: string, permission: ToolPermission): void {
+  if (BUILTIN_PERMISSION_NAMES.has(name)) throw new Error(`cannot override builtin tool permission: ${name}`)
+  TOOL_PERMISSIONS[name] = { ...permission }
+  ALLOWED.add(name)
+}
+
+/** 注销动态工具权限；内置工具返回 false 且不改动。 */
+export function unregisterToolPermission(name: string): boolean {
+  if (BUILTIN_PERMISSION_NAMES.has(name)) return false
+  if (!(name in TOOL_PERMISSIONS)) return false
+  delete TOOL_PERMISSIONS[name]
+  APPROVAL_OVERRIDES.delete(name)
+  ALLOWED.delete(name)
+  return true
 }
 
 /** 把工具加入白名单（registry.register 调用）。 */
@@ -538,14 +622,43 @@ export function currentToolSession(): string | undefined {
 /** 子智能体嵌套深度：防止 task 工具无限递归。 */
 const AGENT_DEPTH = new Map<string, number>()
 
+/**
+ * C-8：会话记录里的持久深度（`SessionRecord.delegationDepth`）的读取钩子。
+ *
+ * `toolPermissions` 不 import `sessions`（会成环），所以由 sessions 服务在
+ * 构造时注册。内存 Map 优先（同一进程内的最新值），没有时回落到落盘值——
+ * 这样服务端重启 / 会话从磁盘 load 回来后深度不会归零。
+ */
+let depthLookup: ((sessionId: string) => number | undefined) | undefined
+
+export function setAgentDepthLookup(fn: ((sessionId: string) => number | undefined) | undefined): void {
+  depthLookup = fn
+}
+
 export function setAgentDepth(sessionId: string, depth: number): void {
   if (sessionId.trim().length === 0) return
   AGENT_DEPTH.set(sessionId, Math.max(0, depth))
 }
 
+/**
+ * 读 agent 嵌套深度。
+ *
+ * C-8 的**单调**语义：取 `max(内存值, 持久值)`。会话可能被 fork 或被
+ * 多个执行路径同时推进，任一方向的值变旧都不应该让深度回落（回落 =
+ * 绕过 `maxAgentDepth`）。
+ */
 export function getAgentDepth(sessionId: string | undefined): number {
   if (sessionId === undefined) return 0
-  return AGENT_DEPTH.get(sessionId) ?? 0
+  const memory = AGENT_DEPTH.get(sessionId)
+  let persisted: number | undefined
+  try {
+    persisted = depthLookup?.(sessionId)
+  } catch {
+    persisted = undefined
+  }
+  const values = [memory, persisted].filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+  if (values.length === 0) return 0
+  return Math.max(...values)
 }
 
 /** JSON 输出模式：开启后 OpenAI 兼容协议会带 response_format=json_object。 */
@@ -671,7 +784,7 @@ function checkExecutionGateUncounted(
   name: string,
   sessionId?: string,
   args?: Record<string, unknown>,
-  /** P1-8?Agent ??? tools.requireApproval???????? allow ???? */
+  /** P1-8：Agent 预设的 `tools.requireApproval` 名单（优先级高于 allow 规则）。 */
   extra?: { requireApproval?: string[] },
 ): ToolGate {
   const effectiveSessionId = sessionId ?? ACCESS_MODE_SESSION.getStore()
@@ -679,7 +792,7 @@ function checkExecutionGateUncounted(
   // 信任层级（P0-05）：server 模式下把完全权限夹到工作区内修改，并强制审批。
   const trust = resolvePolicy((accessMode ?? DEFAULT_SESSION_ACCESS_MODE) as AccessMode)
   if (accessMode !== undefined) accessMode = trust.maxAccessMode
-  const rule = evaluatePermissionRules(name, args)
+  const rule = evaluatePermissionRules(name, args, effectiveSessionId)
   const commandRisk =
     name === 'run_command' || name === 'job_start'
       ? classifyCommand(typeof args?.command === 'string' ? args.command : '')
@@ -797,7 +910,7 @@ function checkExecutionGateUncounted(
       details: { tool: name, ruleId: rule.rule.id, effect: 'deny' },
     }
   }
-  // P1-8??????????????????????????????
+  // P1-8：预设要求审批的工具，即使命中 allow 规则也必须人工确认。
   if (
     extra?.requireApproval !== undefined &&
     extra.requireApproval.length > 0 &&
@@ -807,14 +920,20 @@ function checkExecutionGateUncounted(
     return {
       ok: false,
       code: 'TOOL_APPROVAL_REQUIRED',
-      message: `Agent ?????????${name}?`,
+      message: `Agent 预设要求人工审批工具「${name}」`,
       details: { tool: name, reason: 'preset-require-approval' },
     }
   }
-  if (rule?.effect === 'allow') {
+  // P0-4：`*` 通配 allow 规则只压制命令风险分级，不解除 approval:'always'。
+  // 否则一条全局放行规则（用户手写或从别处导入）会静默废掉整个审批模型：
+  // `any` 字段的 `wildcardToRegExp('*')` 是 `/^.*$/i`，命中一切参数。
+  // 审批 UI 的「总是允许」生成的是点名具体工具的规则（suggestPermissionRule），
+  // 走下面的 `!isWildcardAllow` 分支，行为不变。
+  const isWildcardAllow = rule?.effect === 'allow' && rule.rule.tool === '*'
+  if (rule?.effect === 'allow' && !isWildcardAllow) {
     return { ok: true }
   }
-  if (commandRisk !== undefined && commandRisk.risk !== 'low') {
+  if (!isWildcardAllow && commandRisk !== undefined && commandRisk.risk !== 'low') {
     return {
       ok: false,
       code: 'TOOL_APPROVAL_REQUIRED',
@@ -938,6 +1057,32 @@ export const SESSION_ACCESS_MODES: readonly SessionAccessMode[] = [
 /** sessionId → 当前访问模式。 */
 const SESSION_ACCESS = new Map<string, SessionAccessMode>()
 
+/** C-9：sessionId → 显式沙箱级别覆盖（未设置表示走全局默认）。 */
+const SESSION_SANDBOX = new Map<string, SandboxLevel>()
+
+export function normalizeSandboxLevel(value: unknown): SandboxLevel | undefined {
+  return value === 'none' || value === 'workspace' || value === 'full' ? value : undefined
+}
+
+/** 会话显式声明的沙箱级别（未声明返回 undefined，不与「默认 workspace」混淆）。 */
+export function sessionSandboxOverride(sessionId: string | undefined): SandboxLevel | undefined {
+  return sessionId === undefined ? undefined : SESSION_SANDBOX.get(sessionId)
+}
+
+/** 会话当前生效的沙箱级别（未显式设置时返回 'workspace'）。 */
+export function getSessionSandbox(sessionId: string | undefined): SandboxLevel {
+  return sessionSandboxOverride(sessionId) ?? 'workspace'
+}
+
+export function setSessionSandbox(sessionId: string, level: SandboxLevel): void {
+  if (sessionId.length === 0) return
+  SESSION_SANDBOX.set(sessionId, level)
+}
+
+export function sessionSandboxMap(): Record<string, SandboxLevel> {
+  return Object.fromEntries(SESSION_SANDBOX)
+}
+
 /**
  * 当前执行中的会话（AsyncLocalStorage）。`registry.run` 自身不知道 sessionId，
  * 但它在 `index.ts` 的 `tools.run(sessionId, …)` 里被调用；把 sessionId 放进
@@ -958,13 +1103,68 @@ export function runWithAccessModeSession<T>(sessionId: string, fn: () => T): T {
  * 中止底层工作，而不只是在工具之间检查。
  */
 const TOOL_SIGNAL = new AsyncLocalStorage<AbortSignal>()
+/** 当前工具调用的 callId：用于把本次调用派生的子智能体精确归属到具体委派卡。 */
+const TOOL_CALL_ID = new AsyncLocalStorage<string>()
 
-export function runWithToolSignal<T>(signal: AbortSignal, fn: () => T): T {
+export function runWithToolSignal<T>(signal: AbortSignal, fn: () => T, callId?: string): T {
+  if (callId !== undefined) {
+    return TOOL_CALL_ID.run(callId, () => TOOL_SIGNAL.run(signal, fn))
+  }
   return TOOL_SIGNAL.run(signal, fn)
 }
 
+export function currentToolCallId(): string | undefined {
+  return TOOL_CALL_ID.getStore()
+}
+
+/** C-11：跨 RPC → 会话回合 → 子智能体 → 工具审计的关联 ID 上下文。 */
+export interface ToolTraceContext {
+  rpcId?: string | number
+  turn?: number
+  runId?: string
+}
+
+const TOOL_TRACE = new AsyncLocalStorage<ToolTraceContext>()
+
+export function runWithToolTrace<T>(trace: ToolTraceContext, fn: () => T): T {
+  return TOOL_TRACE.run({ ...(TOOL_TRACE.getStore() ?? {}), ...trace }, fn)
+}
+
+export function currentToolTrace(): ToolTraceContext {
+  return TOOL_TRACE.getStore() ?? {}
+}
+
 export function currentToolSignal(): AbortSignal | undefined {
+  // G-4：工具有截止时间时，截止时间信号优先（它比回合信号更紧）。
+  const deadline = TOOL_DEADLINE.getStore()
+  if (deadline !== undefined) return deadline.signal
   return TOOL_SIGNAL.getStore()
+}
+
+/**
+ * G-4：当前工具调用的截止时间上下文。
+ *
+ * `registry.run()` 在 `tool.timeoutMs`（或内置默认表）> 0 时把
+ * `AbortController.signal` 放进来，工具实现可以读 `currentToolSignal()`
+ * 或 `currentToolDeadline()` 主动协作；到点后 registry 返回
+ * `TOOL_TIMEOUT`。
+ */
+export interface ToolDeadline {
+  signal: AbortSignal
+  timeoutMs: number
+  tool: string
+  /** 是否已经到点（同步读，避免工具再去比时间）。 */
+  expired: () => boolean
+}
+
+const TOOL_DEADLINE = new AsyncLocalStorage<ToolDeadline>()
+
+export function runWithToolDeadline<T>(deadline: ToolDeadline, fn: () => T): T {
+  return TOOL_DEADLINE.run(deadline, fn)
+}
+
+export function currentToolDeadline(): ToolDeadline | undefined {
+  return TOOL_DEADLINE.getStore()
 }
 
 /** 校验并归一一个访问模式值；非法返回 undefined。 */
@@ -996,6 +1196,13 @@ export function restoreSessionAccessModes(raw: string): void {
   for (const [sessionId, mode] of Object.entries(modes as Record<string, unknown>)) {
     const normalized = normalizeSessionAccessMode(mode)
     if (normalized !== undefined && sessionId.length > 0) SESSION_ACCESS.set(sessionId, normalized)
+  }
+  const sandboxes = (parsed as { sandbox?: unknown }).sandbox
+  if (typeof sandboxes === 'object' && sandboxes !== null && !Array.isArray(sandboxes)) {
+    for (const [sessionId, level] of Object.entries(sandboxes as Record<string, unknown>)) {
+      const normalizedLevel = normalizeSandboxLevel(level)
+      if (normalizedLevel !== undefined && sessionId.length > 0) SESSION_SANDBOX.set(sessionId, normalizedLevel)
+    }
   }
 }
 
@@ -1111,74 +1318,51 @@ export function resetToolPermission(name: string): ToolPermissionView {
   return setToolPermission(name, 'default')
 }
 
-/** 权限模板（P3-15）。 */
+/** 权限模板（P3-15 / T-13：按 category 对已知工具全量生成，不再手列 10 个）。 */
 export type PermissionTemplate = 'dev' | 'office' | 'readonly' | 'audit'
 
-const TEMPLATES: Readonly<Record<PermissionTemplate, Readonly<Record<string, ToolPermissionMode>>>> = {
-  dev: {
-    read_file: 'allow',
-    list_dir: 'allow',
-    glob: 'allow',
-    search_text: 'allow',
-    write_file: 'ask',
-    edit_file: 'ask',
-    run_command: 'ask',
-    web_fetch: 'ask',
-    web_search: 'ask',
-    job_start: 'ask',
-  },
-  office: {
-    read_file: 'allow',
-    list_dir: 'allow',
-    glob: 'allow',
-    search_text: 'allow',
-    write_file: 'ask',
-    edit_file: 'ask',
-    run_command: 'deny',
-    web_fetch: 'ask',
-    web_search: 'ask',
-    job_start: 'deny',
-  },
-  readonly: {
-    read_file: 'allow',
-    list_dir: 'allow',
-    glob: 'allow',
-    search_text: 'allow',
-    write_file: 'deny',
-    edit_file: 'deny',
-    run_command: 'deny',
-    web_fetch: 'deny',
-    web_search: 'deny',
-    job_start: 'deny',
-  },
-  audit: {
-    read_file: 'allow',
-    list_dir: 'allow',
-    glob: 'allow',
-    search_text: 'allow',
-    write_file: 'ask',
-    edit_file: 'ask',
-    run_command: 'ask',
-    web_fetch: 'ask',
-    web_search: 'ask',
-    job_start: 'ask',
-  },
+const PERMISSION_TEMPLATE_KEYS: readonly PermissionTemplate[] = ['dev', 'office', 'readonly', 'audit']
+
+function templateModeFor(template: PermissionTemplate, category: PermissionCategory): ToolPermissionMode {
+  switch (template) {
+    case 'readonly':
+      return category === 'read' || category === 'meta' ? 'allow' : 'deny'
+    case 'office':
+      // 办公档禁命令/联网；写文件仍需审批（'ask'），避免模板名与实际写入能力不符。
+      if (category === 'exec' || category === 'network') return 'deny'
+      return category === 'write' ? 'ask' : 'allow'
+    case 'dev':
+      return category === 'exec' || category === 'network' ? 'ask' : 'allow'
+    case 'audit':
+      return category === 'read' || category === 'meta' ? 'allow' : 'ask'
+  }
 }
 
-/** 应用权限模板；返回模板名与应用的工具数。 */
-export function applyPermissionTemplate(template: PermissionTemplate): { template: PermissionTemplate; applied: number } {
-  const table = TEMPLATES[template]
-  if (table === undefined) throw new Error(`unknown permission template: ${template}`)
+/**
+ * 应用权限模板：遍历全部已知工具按 category 生成覆盖，返回 applied 与 skipped。
+ * 模板只改 DENIED / APPROVAL_OVERRIDES；SESSION_ACCESS（read-only 会话模式）独立生效，
+ * 闸门同时检查两者，天然「取严」。
+ */
+export function applyPermissionTemplate(
+  template: PermissionTemplate,
+): { template: PermissionTemplate; applied: number; skipped: string[] } {
+  if (!PERMISSION_TEMPLATE_KEYS.includes(template)) throw new Error('unknown permission template: ' + template)
   let applied = 0
-  for (const [name, mode] of Object.entries(table)) {
-    setToolPermission(name, mode)
-    applied += 1
+  const skipped: string[] = []
+  for (const name of knownTools()) {
+    const category = permissionOf(name)?.category ?? 'meta'
+    try {
+      setToolPermission(name, templateModeFor(template, category))
+      applied += 1
+    } catch {
+      skipped.push(name)
+    }
   }
-  return { template, applied }
+  return { template, applied, skipped }
 }
 
 export function listPermissionTemplates(): PermissionTemplate[] {
-  return Object.keys(TEMPLATES) as PermissionTemplate[]
+  return [...PERMISSION_TEMPLATE_KEYS]
 }
 
 /** 序列化持久化体（停用名单 + 审批覆盖）。 */

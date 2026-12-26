@@ -1,15 +1,12 @@
 /**
  * 设置面板 · 上下文设置（P1-3 / P1-4）。
- *
- * 两个开关都直接影响模型行为，但都不该默认打开：
- *   - 保留推理链：把上一轮 thinking 回灌给模型。省得它重复推导，但多花 token。
- *     Anthropic 侧必须带签名，签名缺失时后端只回正文。
- *   - 推理预算：扩展思考的 token 上限。0 = 不启用。
+ * 布局与「系统」设置一致：行内左侧标题/说明，右侧 Switch 或横向胶囊选项。
  */
 
 import React from 'react'
 import type { AgentHost } from '../host'
-import { AGENT_CSS, AgentButton, ErrorText, Hint, StatusChip, messageOf, type Translate } from './shared'
+import { AGENT_CSS, ErrorText, Hint, messageOf, type Translate } from './shared'
+import '../../shared/settings-sections.css'
 
 export interface ContextSettingsSectionProps {
   host: AgentHost
@@ -65,49 +62,56 @@ export function ContextSettingsSection(props: ContextSettingsSectionProps): Reac
   }
 
   return (
-    <div className="wx-agent-card">
+    <div className="wx-settings-section">
       <style>{AGENT_CSS}</style>
-
-      <div className="wx-agent-row">
-        <div className="wx-agent-row-main">
-          <span className="wx-agent-row-title">{t('contextReasoningTitle')}</span>
-          <span className="wx-agent-row-meta">{t('contextReasoningHint')}</span>
-        </div>
-        <StatusChip
-          color={keepReasoning ? 'ok' : 'muted'}
-          label={keepReasoning ? t('contextOn') : t('contextOff')}
-        />
-      </div>
-      <div className="wx-agent-row" style={{ marginTop: 8 }}>
-        <div className="wx-agent-row-main">
-          <AgentButton
-            label={keepReasoning ? t('contextDisable') : t('contextEnable')}
-            disabled={busy || loading}
-            onClick={() => void save({ keepReasoning: !keepReasoning })}
-          />
-        </div>
+      <div className="wx-settings-section__head">
+        <h2 className="wx-settings-section__title">{t('contextSectionTitle')}</h2>
       </div>
 
-      <div className="wx-agent-row" style={{ marginTop: 16 }}>
-        <div className="wx-agent-row-main">
-          <span className="wx-agent-row-title">{t('contextBudgetTitle')}</span>
-          <span className="wx-agent-row-meta">{t('contextBudgetHint')}</span>
+      <div className="wx-settings-card wx-settings-card--flush">
+        <div className="wx-settings-row">
+          <div className="wx-settings-row__main">
+            <span className="wx-settings-row__title">{t('contextReasoningTitle')}</span>
+            <span className="wx-settings-row__desc">{t('contextReasoningHint')}</span>
+          </div>
+          <div className="wx-settings-row__aside">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={keepReasoning}
+              aria-label={t('contextReasoningTitle')}
+              className="wx-settings-switch"
+              data-on={keepReasoning ? 'true' : 'false'}
+              disabled={busy || loading}
+              onClick={() => void save({ keepReasoning: !keepReasoning })}
+            >
+              <span className="wx-settings-switch__dot" />
+            </button>
+          </div>
         </div>
-        <StatusChip
-          color={budget > 0 ? 'ok' : 'muted'}
-          label={budget > 0 ? `${budget}` : t('contextOff')}
-        />
-      </div>
-      <div className="wx-agent-row" style={{ marginTop: 8 }}>
-        <div className="wx-agent-row-main">
-          {BUDGET_PRESETS.map((value) => (
-            <AgentButton
-              key={value}
-              label={value === 0 ? t('contextBudgetOff') : `${value}`}
-              disabled={busy || loading || value === budget}
-              onClick={() => void save({ thinkingBudget: value })}
-            />
-          ))}
+
+        <div className="wx-settings-row">
+          <div className="wx-settings-row__main">
+            <span className="wx-settings-row__title">{t('contextBudgetTitle')}</span>
+            <span className="wx-settings-row__desc">{t('contextBudgetHint')}</span>
+          </div>
+          <div className="wx-settings-row__aside">
+            {BUDGET_PRESETS.map((value) => (
+              <button
+                key={value}
+                type="button"
+                className="wx-settings-pill"
+                data-active={value === budget ? 'true' : undefined}
+                aria-pressed={value === budget}
+                disabled={busy || loading}
+                onClick={() => {
+                  if (value !== budget) void save({ thinkingBudget: value })
+                }}
+              >
+                {value === 0 ? t('contextBudgetOff') : `${value}`}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 

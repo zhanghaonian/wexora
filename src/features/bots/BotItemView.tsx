@@ -2,9 +2,10 @@
  * 工作项详情（P1）：状态 / 评论 / 事件 / 链接 / 改派 / Needs you 回答。
  */
 
+import { translate , useT } from '../i18n-bridge'
+import { BOTS_NS , Translate } from './locales'
 import React from 'react'
 import type { BotItem, BotItemEvent, BotItemLink, BotItemStatus, BotsHost } from './host'
-import type { Translate } from './locales'
 import { ensureBotsCss } from './styles'
 
 export interface BotItemViewProps {
@@ -20,20 +21,20 @@ const STATUSES: BotItemStatus[] = ['planned', 'working', 'waiting', 'needs_you',
 const LINK_KINDS: Array<'dispatch' | 'pr' | 'url' | 'file' | 'automation'> = ['dispatch', 'pr', 'url', 'file', 'automation']
 
 const STATUS_LABEL: Record<BotItemStatus, string> = {
-  planned: '计划中',
-  working: '进行中',
-  waiting: '等待外部',
-  needs_you: '需要你',
-  done: '已完成',
-  canceled: '已取消',
+  planned: 'planned',
+  working: 'inProgress',
+  waiting: 'waitingOnExternal',
+  needs_you: 'needsYou2',
+  done: 'done',
+  canceled: 'canceled',
 }
 
 const LINK_LABEL: Record<BotItemLink['kind'], string> = {
   dispatch: 'worker',
   pr: 'PR',
-  url: '链接',
-  file: '文件',
-  automation: '自动化',
+  url: 'link',
+  file: 'file',
+  automation: 'automations',
 }
 
 /**
@@ -51,20 +52,21 @@ function safeHref(ref: string): string | undefined {
 
 function statusText(value: unknown): string {
   const key = String(value ?? '')
-  return STATUS_LABEL[key as BotItemStatus] ?? key
+  return STATUS_LABEL[key as BotItemStatus] ? translate(BOTS_NS, STATUS_LABEL[key as BotItemStatus]) : key
 }
 
 function eventLabel(event: BotItemEvent): string {
   const data = event.data
   if (event.kind === 'status') return `${statusText(data.from)} → ${statusText(data.to)}`
   if (event.kind === 'commented') return String(data.text ?? '')
-  if (event.kind === 'linked') return `${LINK_LABEL[data.kind as BotItemLink['kind']] ?? String(data.kind ?? '')}: ${String(data.ref ?? '')}`
+  if (event.kind === 'linked') return `${LINK_LABEL[data.kind as BotItemLink['kind']] ? translate(BOTS_NS, LINK_LABEL[data.kind as BotItemLink['kind']]) : String(data.kind ?? '')}: ${String(data.ref ?? '')}`
   if (event.kind === 'reassigned') return `→ ${typeof data.to === 'object' && data.to !== null ? JSON.stringify(data.to) : String(data.to ?? '')}`
   if (event.kind === 'snoozed') return `until ${String(data.until ?? '')}`
   return event.kind
 }
 
 export function BotItemView(props: BotItemViewProps): React.JSX.Element {
+  const tUi = useT(BOTS_NS);
   const { item, host, t } = props
   const [title, setTitle] = React.useState(item.title)
   const [description, setDescription] = React.useState(item.description ?? '')
@@ -82,13 +84,14 @@ export function BotItemView(props: BotItemViewProps): React.JSX.Element {
   }, [])
 
   // Esc 关闭：与 Modal 的行为一致。
+  const { onClose } = props
   React.useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') props.onClose()
+      if (event.key === 'Escape') onClose()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [props.onClose])
+  }, [onClose])
 
   const reload = React.useCallback(async () => {
     try {
@@ -122,11 +125,11 @@ export function BotItemView(props: BotItemViewProps): React.JSX.Element {
   }
 
   return (
-    <div className="wx-bot-item-view" role="dialog" aria-modal="true" aria-label={`工作项 #${item.number}`}>
+    <div className="wx-bot-item-view" role="dialog" aria-modal="true" aria-label={translate(BOTS_NS, 'workItemP0', { p0: (item.number) })}>
       <div className="wx-bot-item-head">
         <div>
           <span className="wx-bot-item-no">#{item.number}</span>
-          <span className="wx-bot-item-status" data-status={item.status}>{STATUS_LABEL[item.status]}</span>
+          <span className="wx-bot-item-status" data-status={item.status}>{tUi(STATUS_LABEL[item.status])}</span>
         </div>
         <button type="button" onClick={props.onClose} aria-label="关闭">×</button>
       </div>
@@ -174,7 +177,7 @@ export function BotItemView(props: BotItemViewProps): React.JSX.Element {
             disabled={busy}
             onClick={() => void run(() => host.setItemStatus(item.uid, status))}
           >
-            {STATUS_LABEL[status]}
+            {tUi(STATUS_LABEL[status])}
           </button>
         ))}
       </div>
@@ -250,10 +253,10 @@ export function BotItemView(props: BotItemViewProps): React.JSX.Element {
               return (
                 <li key={`${link.addedEvent}-${link.ref}`}>
                   {href === undefined ? (
-                    <span>{LINK_LABEL[link.kind]} · {link.ref}</span>
+                    <span>{tUi(LINK_LABEL[link.kind])} · {link.ref}</span>
                   ) : (
                     <a href={href} target="_blank" rel="noreferrer noopener">
-                      {LINK_LABEL[link.kind]} · {link.ref}
+                      {tUi(LINK_LABEL[link.kind])} · {link.ref}
                     </a>
                   )}
                 </li>
@@ -266,7 +269,7 @@ export function BotItemView(props: BotItemViewProps): React.JSX.Element {
       <div className="wx-bot-item-section">
         <div className="wx-bot-item-label">{t('assign')}</div>
         <div className="wx-bot-item-inline">
-          <input value={assignee} onChange={(event) => setAssignee(event.target.value)} placeholder="owner 或 bot id" />
+          <input value={assignee} onChange={(event) => setAssignee(event.target.value)} placeholder={translate(BOTS_NS, 'ownerOrBotId')} />
           <button
             type="button"
             disabled={busy || assignee.trim().length === 0}

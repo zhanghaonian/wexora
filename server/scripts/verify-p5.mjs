@@ -9,19 +9,19 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SERVER_ROOT = path.resolve(HERE, '..')
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wexora-p5-'))
 process.env.WEXORA_SERVER_DATA = tmp
 
-const { WorkflowEngine } = await import(path.join(SERVER_ROOT, 'dist', 'workflow', 'engine.js'))
-const { WorkflowService } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'workflows.js'))
-const { SchedulerService } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'scheduler.js'))
-const { TriggerService } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'triggers.js'))
+const { WorkflowEngine } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'workflow', 'engine.js')).href)
+const { WorkflowService } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'workflows.js')).href)
+const { SchedulerService } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'scheduler.js')).href)
+const { TriggerService } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'triggers.js')).href)
 const { listWorkflowTemplates, findWorkflowTemplate } = await import(
-  path.join(SERVER_ROOT, 'dist', 'services', 'workflowTemplates.js')
+  pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'workflowTemplates.js')).href
 )
 
 const results = []

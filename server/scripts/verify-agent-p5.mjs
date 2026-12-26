@@ -196,8 +196,11 @@ try {
       JSON.stringify(inherited),
     )
     check(
-      'P5-2 运行结果回传预算',
-      child.budget?.tokens === 100 && child.budget.exceeded === false,
+      // X-4：回合 token 必须按「输入 + 输出」计。fakeExecutor 发的是
+      // input_tokens: 10 / output_tokens: 100，所以这里是 110；
+      // 旧实现只累加 output，断言曾写成 100 —— 那是把缺陷当规格。
+      'P5-2 运行结果回传预算（含输入 token）',
+      child.budget?.tokens === 110 && child.budget.exceeded === false,
       JSON.stringify(child.budget),
     )
 
@@ -243,6 +246,70 @@ try {
       JSON.stringify({ budget: trace.budget, cost: trace.cost }),
     )
     subagents.dispose()
+  }
+
+  // ------------------------------------------------------------------ C-10 子智能体并发与配额
+  {
+    const timeline = []
+    const activeByParent = new Map()
+    let peakGlobal = 0
+    let peakA = 0
+    const slowExecutor = {
+      async *chatStream(req) {
+        const text = req.messages.map((m) => String(m.content)).join('\n')
+        const tag = ['T1', 'T2', 'A1', 'A2', 'B1'].find((k) => text.includes(`TASK-${k}`)) ?? text.slice(-12)
+        const parentKey = tag.startsWith('A') ? 'A' : tag.startsWith('B') ? 'B' : 'P'
+        const cur = (activeByParent.get(parentKey) ?? 0) + 1
+        activeByParent.set(parentKey, cur)
+        const sumActive = [...activeByParent.values()].reduce((a, b) => a + b, 0)
+        peakGlobal = Math.max(peakGlobal, sumActive)
+        if (parentKey === 'A') peakA = Math.max(peakA, cur)
+        timeline.push({ tag, phase: 'start', t: Date.now() })
+        await sleep(160)
+        timeline.push({ tag, phase: 'end', t: Date.now() })
+        activeByParent.set(parentKey, Math.max(0, (activeByParent.get(parentKey) ?? 1) - 1))
+        yield { type: 'text-delta', index: 0, text: `done-${tag}` }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      },
+    }
+    const ss = new SessionService(slowExecutor, enhancements())
+    const pA = ss.create({ title: 'parent-A' }).sessionId
+    const pB = ss.create({ title: 'parent-B' }).sessionId
+    const sub = new SubagentService(ss)
+    sub.setMaxConcurrent(1)
+    await Promise.all([
+      sub.runAndWait(pA, 'TASK-T1', { selection: { provider: 'openai', model: 'gpt-4o' }, timeoutMs: 10_000 }),
+      sub.runAndWait(pA, 'TASK-T2', { selection: { provider: 'openai', model: 'gpt-4o' }, timeoutMs: 10_000 }),
+    ])
+    const t1End = timeline.find((e) => e.tag === 'T1' && e.phase === 'end').t
+    const t2Start = timeline.find((e) => e.tag === 'T2' && e.phase === 'start').t
+    check('C-10 ① setMaxConcurrent(1) 后两个 runAndWait 串行（T2 startedAt >= T1 finishedAt）', t2Start >= t1End, JSON.stringify({ t1End, t2Start }))
+
+    sub.setMaxConcurrent(2)
+    sub.setParentMaxConcurrentResolver((pid) => (pid === pA ? 1 : undefined))
+    await Promise.all([
+      sub.runAndWait(pA, 'TASK-A1', { selection: { provider: 'openai', model: 'gpt-4o' }, timeoutMs: 10_000 }),
+      sub.runAndWait(pA, 'TASK-A2', { selection: { provider: 'openai', model: 'gpt-4o' }, timeoutMs: 10_000 }),
+      sub.runAndWait(pB, 'TASK-B1', { selection: { provider: 'openai', model: 'gpt-4o' }, timeoutMs: 10_000 }),
+    ])
+    check('C-10 ② 父会话 maxConcurrent:1 时 A 峰值 1 且全局仍允许 B 跑 1 个（峰值 2）', peakA === 1 && peakGlobal === 2, JSON.stringify({ peakA, peakGlobal }))
+    sub.dispose()
+
+    // ③ task / runAndWait maxCostUsd 配额超限返回 status:'error' 且 budget.exceeded === true
+    const ssCost = new SessionService(fakeExecutor(500), enhancements())
+    const pC = ssCost.create({ title: 'cost-parent' }).sessionId
+    const subCost = new SubagentService(ssCost)
+    const costLimit = await subCost.runAndWait(pC, 'TASK-COST', {
+      selection: { provider: 'openai', model: 'gpt-4o' },
+      timeoutMs: 10_000,
+      maxCostUsd: 0.0001,
+    })
+    subCost.dispose()
+    const indexSrc = fs.readFileSync(path.join(SERVER_ROOT, 'src', 'index.ts'), 'utf8')
+    check('C-10 ③ maxCostUsd=0.0001 返回 status:error 且 budget.exceeded=true',
+      costLimit.status === 'error' && costLimit.budget?.exceeded === true, JSON.stringify(costLimit.budget))
+    check('C-10 ③ task 工具 schema 暴露 maxCostUsd 并透传给 runAndWait',
+      indexSrc.includes('maxCostUsd: args.maxCostUsd') && indexSrc.includes('子智能体成本配额（USD）'))
   }
 
   // ------------------------------------------------------------------ P5-3

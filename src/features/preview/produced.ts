@@ -37,10 +37,17 @@ const WRITE_TOOLS = new Set([
   'edit',
   'office_write',
   'chart',
+  'chart_svg',
   'calendar',
+  'calendar_add',
   'mail',
+  'email_draft',
   'svg',
+  'image_svg',
   'image',
+  'image_generate',
+  'design_render',
+  'screenshot',
   'browser_screenshot',
 ])
 
@@ -105,6 +112,26 @@ interface HistoryResponse {
 
 /** 每个会话的按轮次产出文件。 */
 const cache = new Map<string, Map<number, string[]>>()
+
+/* 版本订阅：缓存重扫 / 精准失效时通知卡片重读，避免旧 useState 快照滞留。 */
+let producedVersion = 0
+const producedListeners = new Set<() => void>()
+
+export function getProducedVersion(): number {
+  return producedVersion
+}
+
+export function subscribeProduced(listener: () => void): () => void {
+  producedListeners.add(listener)
+  return () => {
+    producedListeners.delete(listener)
+  }
+}
+
+function bumpProduced(): void {
+  producedVersion += 1
+  for (const listener of [...producedListeners]) listener()
+}
 /** 每个会话已扫到的最远 seq（增量拉取的游标）。 */
 const cursor = new Map<string, number>()
 /** 进行中的扫描（并发调用共用同一次拉取）。 */
@@ -165,17 +192,15 @@ type ProduceMode = 'document' | 'media' | 'code'
  * 模式展示（只留文档与打包产物，脚本、图片、配置等过程文件全部隐藏）；
  * 否则若只产出了图片 / 音视频，则只展示媒体；都没有才按代码任务展示源码。
  */
-function modeOf(bySession: Map<number, string[]>): ProduceMode {
+function modeForPaths(paths: readonly string[]): ProduceMode {
   let document = false
   let bundle = false
   let media = false
-  for (const paths of bySession.values()) {
-    for (const path of paths) {
-      const ext = extOf(path)
-      if (DOCUMENT_EXTENSIONS.has(ext)) document = true
-      else if (BUNDLE_EXTENSIONS.has(ext)) bundle = true
-      else if (MEDIA_EXTENSIONS.has(ext)) media = true
-    }
+  for (const path of paths) {
+    const ext = extOf(path)
+    if (DOCUMENT_EXTENSIONS.has(ext)) document = true
+    else if (BUNDLE_EXTENSIONS.has(ext)) bundle = true
+    else if (MEDIA_EXTENSIONS.has(ext)) media = true
   }
   if (document || bundle) return 'document'
   if (media) return 'media'
@@ -211,24 +236,13 @@ function filterFinal(paths: string[], mode: ProduceMode): string[] {
   return cleaned
 }
 
-/** 同一个文件在多轮里被反复改写时，只算最后一轮，避免重复出现在多张卡片里。 */
-function latestTurns(bySession: Map<number, string[]>): Map<string, number> {
-  const latest = new Map<string, number>()
-  for (const [turn, paths] of bySession.entries()) {
-    for (const path of paths) {
-      const key = normalizePath(path)
-      const prev = latest.get(key)
-      if (prev === undefined || turn >= prev) latest.set(key, turn)
-    }
-  }
-  return latest
-}
-
+/**
+ * P1-5：单轮视图只按本轮自身产出的文件分类过滤，不再被后续轮次的模式
+ * （`modeOf` 全局 document 模式）或「文件后来又被改过」跨轮隐藏所漂移。
+ */
 function viewForTurn(bySession: Map<number, string[]>, turn: number): string[] {
-  const latest = latestTurns(bySession)
-  return filterFinal(bySession.get(turn) ?? [], modeOf(bySession)).filter(
-    (path) => (latest.get(normalizePath(path)) ?? turn) === turn,
-  )
+  const own = bySession.get(turn) ?? []
+  return filterFinal(own, modeForPaths(own))
 }
 
 export function producedForTurn(sessionId: string, turn: number): string[] | null {
@@ -237,18 +251,13 @@ export function producedForTurn(sessionId: string, turn: number): string[] | nul
   return viewForTurn(bySession, turn)
 }
 
-/** 本会话所有有最终交付物的轮次（升序），供交付物页汇总。 */
+/** 本会话所有有最终交付物的轮次（升序），与对话尾卡片口径完全一致。 */
 export function producedTurns(sessionId: string): Array<{ turn: number; paths: string[] }> {
   const bySession = cache.get(sessionId)
   if (bySession === undefined) return []
-  const mode = modeOf(bySession)
-  const latest = latestTurns(bySession)
-  return [...bySession.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([turn, paths]) => ({
-      turn,
-      paths: filterFinal(paths, mode).filter((path) => (latest.get(normalizePath(path)) ?? turn) === turn),
-    }))
+  return [...bySession.keys()]
+    .sort((a, b) => a - b)
+    .map((turn) => ({ turn, paths: viewForTurn(bySession, turn) }))
     .filter((group) => group.paths.length > 0)
 }
 
@@ -407,6 +416,7 @@ async function scanProduced(sessionId: string): Promise<void> {
     // 整个会话都没有 turn/end 事件时（历史被截断）游标不前进，最多多扫几遍，
     // 不会把运行中的回合漏掉。
     cursor.set(sessionId, endedSeq)
+    bumpProduced()
   } catch {
     /* 历史拉取失败：本轮不显示产出行 */
   }
@@ -421,6 +431,7 @@ export function invalidateProduced(sessionId?: string): void {
     cache.delete(sessionId)
     cursor.delete(sessionId)
   }
+  bumpProduced()
 }
 
 export function resetProduced(sessionId?: string): void {

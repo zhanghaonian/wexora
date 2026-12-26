@@ -145,6 +145,32 @@ await test('模板：12 个；create 应用 SOUL + 默认暂停的自动化', as
   assert.ok(rows.some((row) => row.kind === 'event'))
 })
 
+
+await test('A-3：模板事件自动化收到 pull_request.opened 真的触发，GitHub 轮询产出结构化事件载荷', async () => {
+  const { pollGitHubOnce } = await loadModule('services/botConnectors.js')
+  const created = await dispatch('bot.create', { name: 'ReviewerLive', templateId: 'pr-review' })
+  assert.equal(created.ok, true)
+  const botId = created.value.bot.id
+  const evAuto = automations.list(botId).automations.find((a) => a.kind === 'event' && a.event?.filter?.event === 'pull_request.opened')
+  assert.ok(evAuto !== undefined, '模板应创建 pull_request.opened 事件自动化')
+  automations.resume(evAuto.id)
+  const runs = await automations.triggerEvent('github', { event: 'pull_request.opened', number: 77, repo: 'o/r' })
+  const mine = runs.find((r) => r.automationId === evAuto.id)
+  assert.ok(mine !== undefined, '模板事件自动化应被触发')
+  assert.equal(mine.status, 'done')
+
+  const captured = []
+  await pollGitHubOnce({
+    connector: { id: 'gh-conn', service: 'github', config: { repo: 'o/r' } },
+    store: { seenKey: () => false },
+    listGitHub: async ({ kind }) => kind === 'pr' ? [{ number: 9, title: 'Add feature', url: 'https://example/pr/9', author: { login: 'octo' } }] : [],
+    ingest: async (message) => { captured.push(message) },
+  }, false)
+  assert.equal(captured.length, 1)
+  assert.equal(captured[0].eventPayload?.event, 'pull_request.opened')
+  assert.equal(captured[0].eventPayload?.repo, 'o/r')
+})
+
 // ---------------------------------------------------------------- 搜索
 
 await test('搜索：bot 名字 / item 标题', async () => {

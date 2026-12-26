@@ -14,7 +14,7 @@ import { ensureDataDir } from '../store/paths.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 import { RpcFailure } from '../rpc/protocol.js'
 
-export type TaskKind = 'turn' | 'workflow' | 'subagent' | 'schedule' | 'job'
+export type TaskKind = 'turn' | 'workflow' | 'subagent' | 'schedule' | 'job' | 'botItem' | 'plan' | 'botItem' | 'plan'
 export type TaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
 
 export interface TaskEntry {
@@ -53,6 +53,7 @@ const MAX_TASKS = 500
 export class TaskCenter {
   private readonly file = path.join(ensureDataDir(), 'task_center.json')
   private tasks: TaskEntry[] = []
+  private readonly externalSources = new Map<TaskKind, () => TaskEntry[]>()
 
   constructor() {
     this.load()
@@ -100,12 +101,29 @@ export class TaskCenter {
     return { ...entry }
   }
 
+  /** A-9：注册外部任务源（如 botItem / plan），只读镜像进统一视图，不写进 task_center.json。 */
+  registerSource(kind: TaskKind, provider: () => TaskEntry[]): void {
+    this.externalSources.set(kind, provider)
+  }
+
   /** 游标分页：按 createdAt 倒序，`cursor` 是上一页最后一条的 createdAt。 */
   list(query: TaskQuery = {}): TaskListView {
     const limit = Math.max(1, Math.min(200, query.limit ?? 50))
     const status = query.status === undefined ? undefined : new Set(query.status)
     const kinds = query.kind === undefined ? undefined : new Set(query.kind)
-    const filtered = this.tasks.filter((item) => {
+    const localIds = new Set(this.tasks.map((item) => item.id))
+    const external: TaskEntry[] = []
+    for (const [kind, provider] of this.externalSources) {
+      if (kinds !== undefined && !kinds.has(kind)) continue
+      try {
+        for (const item of provider()) {
+          if (item !== null && typeof item === 'object' && !localIds.has(item.id)) external.push(item)
+        }
+      } catch {
+        /* 外部源读取失败不阻断本地任务列表 */
+      }
+    }
+    const filtered = [...this.tasks, ...external].filter((item) => {
       if (status !== undefined && !status.has(item.status)) return false
       if (kinds !== undefined && !kinds.has(item.kind)) return false
       if (query.sessionId !== undefined && item.sessionId !== query.sessionId) return false

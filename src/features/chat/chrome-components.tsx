@@ -3,23 +3,21 @@
  *
  * 0.1.1-rc.2 的 `ConversationSessionHeader` 已经渲染标题（面包屑）、
  * `conversation.session.header.actions`（agent 预设 chip / 后台任务）与
- * `conversation.session.header.utilities`（右对齐的工具组），并在 View 多于
- * 一个时渲染 tabs。这里提供三个自绘组件：
+ * `conversation.session.header.utilities`（右对齐的工具组）。这里提供两个自绘组件：
  *
- *   - `AgentBridgeView`：`conversation.view` 的 Agent Bridge 占位视图；
  *   - `ModeChip`：`conversation.session.header.actions` 的预设 chip 兜底；
- *   - `HeaderUtilities`：`conversation.session.header.utilities` 的「布局
- *     控制组」—— 对齐 dsh 0.2.3「开始」页右上角的三钮组：左栏开关 /
- *     专注模式（全屏）/ 右侧面板开关。
+ *   - `HeaderUtilities`：`conversation.session.header.utilities` 的工具组 ——
+ *     开侧边支线聊天 / 专注模式（全屏）/ 右侧面板开关。
  *
- * 标题、预设 chip 与 tabs 仍由框架自己的头部渲染，避免重复实现面包屑与预设
- * 选择，也保留后台任务入口。
+ * 标题与预设 chip 仍由框架自己的头部渲染，避免重复实现面包屑与预设选择。
  */
 
+import { translate , useT } from '../i18n-bridge'
+import { WEXORA_CHAT_NS } from './locales'
 import React from 'react'
 import * as P from '@deepseek-ai/dsh-client-ui-primitives'
 import { getFocusMode, subscribeFocusMode } from '@/features/layout/focus-mode'
-import { toggleFocusMode, toggleLeftSidebar, toggleRightSidebar } from '@/features/layout/layout-controls'
+import { toggleFocusMode, toggleRightSidebar } from '@/features/layout/layout-controls'
 import {
   getRightPanel,
   getCurrentSession,
@@ -29,80 +27,7 @@ import {
   subscribeRightPanel,
   toggleFullscreen,
 } from '@/features/preview/right-panel-store'
-
-/**
- * Agent Bridge 视图（P3-15）。
- *
- * 之前是纯占位（「该视图尚未接入数据源」）。现在接真实数据：当前会话的
- * 上下文占用、累计用量、最近工具调用。数据走 `rpc-bridge`，与命令面板
- * 同一套出口。
- */
-export function AgentBridgeView(): React.JSX.Element {
-  const [state, setState] = React.useState<{
-    sessionId?: string
-    context?: { used?: number; window?: number; percent?: number }
-    usage?: { total?: number; byModel?: Array<{ model?: string; count?: number }> }
-    error?: string
-  }>({})
-
-  React.useEffect(() => {
-    let alive = true
-    const load = async (): Promise<void> => {
-      try {
-        const { callRpc } = await import('./rpc-bridge')
-        const sessionId = getCurrentSession()
-        const context = sessionId === undefined
-          ? undefined
-          : ((await callRpc('session.contextUsage', { sessionId })) as { usage?: { used?: number; window?: number; percent?: number } } | undefined)?.usage
-        const usage = (await callRpc('usage.summary', {})) as { total?: number; byModel?: Array<{ model?: string; count?: number }> } | undefined
-        if (!alive) return
-        setState({ ...(sessionId === undefined ? {} : { sessionId }), ...(context === undefined ? {} : { context }), ...(usage === undefined ? {} : { usage }) })
-      } catch (error) {
-        if (alive) setState({ error: error instanceof Error ? error.message : String(error) })
-      }
-    }
-    void load()
-    const timer = window.setInterval(() => void load(), 5_000)
-    return () => {
-      alive = false
-      window.clearInterval(timer)
-    }
-  }, [])
-
-  const percent = state.context?.percent ?? (state.context?.used !== undefined && state.context?.window !== undefined && state.context.window > 0
-    ? Math.round((state.context.used / state.context.window) * 100)
-    : undefined)
-
-  return (
-    <div className="wx-agent-bridge" data-agent-bridge-view="">
-      <div className="wx-agent-bridge__card">
-        <div className="wx-agent-bridge__title">会话概览</div>
-        {state.error !== undefined ? (
-          <div className="wx-agent-bridge__desc">{state.error}</div>
-        ) : (
-          <>
-            <div className="wx-agent-bridge__desc">
-              当前会话：{state.sessionId ?? '（未选择）'}
-            </div>
-            {percent !== undefined && (
-              <div className="wx-agent-bridge__desc">
-                上下文占用：{state.context?.used ?? 0} / {state.context?.window ?? 0} token（{percent}%）
-              </div>
-            )}
-            {state.usage?.total !== undefined && (
-              <div className="wx-agent-bridge__desc">累计调用：{state.usage.total} 次</div>
-            )}
-            {state.usage?.byModel !== undefined && state.usage.byModel.length > 0 && (
-              <div className="wx-agent-bridge__desc">
-                按模型：{state.usage.byModel.map((item) => `${item.model ?? '?'} ${item.count ?? 0}`).join(' · ')}
-              </div>
-            )}
-          </>
-        )}
-      </div>
-    </div>
-  )
-}
+import { forkIntoSideChat } from '@/features/preview/side-chat-actions'
 
 /** agent-preset 名册行（与 ui-agent-preset 的 presetOptions 同形）。 */
 interface AgentPresetOption {
@@ -185,15 +110,13 @@ export function ModeChip({ sessionId, api, t, useSessions }: ModeChipProps): Rea
 }
 
 /* ------------------------------------------------------------------ *
- * 会话头右上角：布局控制组（左栏 / 专注模式 / 右栏）
+ * 会话头右上角：支线聊天 / 专注模式 / 右栏开关
  *
- * 对齐 dsh 0.2.3「开始」页右上角的三钮组：
- *   ① 左栏开关（`IconPanelLeftOutline16` 形态）→ 框架 `layout.toggleSidebar`；
+ *   ① 开侧边支线聊天：从当前会话分叉侧边会话；
  *   ② 专注模式（四角括号）→ 隐藏左右栏、对话列占满窗口（`layout/focus-mode`）；
- *   ③ 右栏开关（① 的镜像）→ `preview` 的「开始」面板。
+ *   ③ 右栏开关 → `preview` 的「开始」面板。
  *
- * 三个钮始终成组渲染（不再分「收起态一个 / 展开态三个」），激活态用
- * `data-active` 表示：左栏展开 / 专注模式 / 面板展开。
+ * 激活态用 `data-active` 表示：专注模式 / 面板展开。
  *
  * 交互对齐框架：悬停出 Tooltip（bottom / 500ms），并支持
  * `Ctrl+Alt+B`（开关右栏）、`Ctrl+Alt+F`（专注模式）、
@@ -213,29 +136,6 @@ function useRightPanel(): ReturnType<typeof getRightPanel> {
 
 function useFocusMode(): ReturnType<typeof getFocusMode> {
   return React.useSyncExternalStore(subscribeFocusMode, getFocusMode, getFocusMode)
-}
-
-/** 左栏折叠态：读框架写在 frame 上的语义属性 `data-sidebar-collapsed`。 */
-function readSidebarCollapsed(): boolean {
-  return typeof document !== 'undefined' && document.querySelector('[data-sidebar-collapsed]') !== null
-}
-
-function useSidebarCollapsed(): boolean {
-  const [collapsed, setCollapsed] = React.useState<boolean>(readSidebarCollapsed)
-  React.useEffect(() => {
-    const sync = (): void => setCollapsed(readSidebarCollapsed())
-    sync()
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, {
-      attributes: true,
-      subtree: true,
-      attributeFilter: ['data-sidebar-collapsed'],
-    })
-    return () => {
-      observer.disconnect()
-    }
-  }, [])
-  return collapsed
 }
 
 /** 全局快捷键：右栏开关 / 专注模式 / 右栏全屏 / 浏览器 / 终端 / Esc 退出专注模式。 */
@@ -284,29 +184,33 @@ export function useLayoutShortcuts(): void {
 }
 
 export function HeaderUtilities(): React.JSX.Element {
+  const tUi = useT(WEXORA_CHAT_NS);
   const state = useRightPanel()
   const focus = useFocusMode()
-  const sidebarCollapsed = useSidebarCollapsed()
+  const [sideBusy, setSideBusy] = React.useState(false)
   // 快捷键在 `App` 里统一挂（见 App.tsx）：这里只在有会话时渲染，挂在这里
   // 会让空白态下的 Ctrl+T / Ctrl+` 失效。
 
-  const sidebarLabel = sidebarCollapsed ? '展开左栏' : '收起左栏'
-  const focusLabel = focus.focus ? '退出专注模式' : '专注模式（隐藏左右栏）'
-  const panelLabel = state.open ? '收起右侧面板' : '展开右侧面板（开始）'
+  const focusLabel = focus.focus ? translate(WEXORA_CHAT_NS, 'exitFocusMode') : translate(WEXORA_CHAT_NS, 'focusModeHideSidebars')
+  const panelLabel = state.open ? translate(WEXORA_CHAT_NS, 'collapseRightPanel') : translate(WEXORA_CHAT_NS, 'expandRightPanelStart')
 
   return (
     <div className="wx-hdr-layout" data-wexora-layout-controls="">
-      <P.Tooltip label={sidebarLabel} side="bottom" delayMs={500}>
+      <P.Tooltip label={tUi('branchASideChatFrom')} side="bottom" delayMs={500}>
         <button
           type="button"
           className="wx-hdr-layout__btn"
-          data-wexora-layout="sidebar"
-          data-active={sidebarCollapsed ? 'false' : 'true'}
-          aria-label={sidebarLabel}
-          aria-pressed={!sidebarCollapsed}
-          onClick={toggleLeftSidebar}
+          data-wexora-layout="side-chat"
+          aria-label={tUi('openSideChat')}
+          disabled={sideBusy}
+          onClick={() => {
+            const sid = getCurrentSession()
+            if (sid === undefined || sideBusy) return
+            setSideBusy(true)
+            forkIntoSideChat(sid).catch(() => {}).finally(() => setSideBusy(false))
+          }}
         >
-          <PanelLeftGlyph />
+          <P.IconNewChatOutline16 size={15} />
         </button>
       </P.Tooltip>
       <P.Tooltip label={focusLabel} side="bottom" delayMs={500}>
@@ -339,14 +243,6 @@ export function HeaderUtilities(): React.JSX.Element {
       </P.Tooltip>
     </div>
   )
-}
-
-/**
- * 左栏开关图标。直接复用框架自己的 `IconPanelLeftOutline16`，保证与 dsh
- * 侧栏折叠钮逐像素一致。
- */
-function PanelLeftGlyph(): React.JSX.Element {
-  return <P.IconPanelLeftOutline16 size={15} />
 }
 
 /** 右栏开关图标：左栏图标的水平镜像（分隔线落在右侧 1/3）。 */

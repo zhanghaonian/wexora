@@ -26,8 +26,14 @@ export const PAGE_TITLE: Record<PageId, string> = {
 
 type Listener = () => void
 
+export interface PageTabRequest {
+  tab: string
+  seq: number
+}
+
 interface PageState {
   current: PageId | null
+  tabRequest?: PageTabRequest
   listeners: Set<Listener>
 }
 
@@ -38,6 +44,10 @@ function ensureState(): PageState {
     globalRef.__wexoraPageState = { current: null, listeners: new Set<Listener>() }
   }
   return globalRef.__wexoraPageState
+}
+
+export function getPageTabRequest(): PageTabRequest | undefined {
+  return ensureState().tabRequest
 }
 
 export function getPage(): PageId | null {
@@ -52,10 +62,16 @@ export function subscribePage(listener: Listener): () => void {
   }
 }
 
-export function openPage(id: PageId): void {
+export function openPage(id: PageId, options?: { tab?: string }): void {
   const state = ensureState()
-  if (state.current === id) return
+  if (state.current === id && options?.tab === undefined) return
   state.current = id
+  if (options?.tab !== undefined) {
+    const seq = (state.tabRequest?.seq ?? 0) + 1
+    state.tabRequest = { tab: options.tab, seq }
+  } else {
+    state.tabRequest = undefined
+  }
   for (const listener of [...state.listeners]) listener()
 }
 

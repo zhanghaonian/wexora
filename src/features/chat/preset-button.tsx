@@ -6,6 +6,8 @@
  * 切换当前会话的预设。
  */
 
+import { useT } from '../i18n-bridge'
+import { WEXORA_CHAT_NS } from './locales'
 import React from 'react'
 import { createPortal } from 'react-dom'
 import type { Context } from '@deepseek-ai/cordis'
@@ -55,6 +57,7 @@ function callRpc<T>(method: string, payload: unknown): Promise<T | undefined> {
 }
 
 export function PresetButton({ session, connection }: PresetButtonProps): React.JSX.Element | null {
+  const tUi = useT(WEXORA_CHAT_NS);
   const [presets, setPresets] = React.useState<readonly PresetEntry[]>([])
   const [current, setCurrent] = React.useState<string>('')
   const [open, setOpen] = React.useState(false)
@@ -81,10 +84,14 @@ export function PresetButton({ session, connection }: PresetButtonProps): React.
   const currentName = presets.find((entry) => entry.id === current)?.name ?? current ?? '默认助手'
 
   const select = (id: string): void => {
+    const previous = current
     setCurrent(id)
     setOpen(false)
     if (session?.sessionId === undefined) return
-    void callRpc('agentPreset.select', { sessionId: session.sessionId, agentPreset: id })
+    void callRpc('agentPreset.select', { sessionId: session.sessionId, agentPreset: id }).catch(() => {
+      // 非空会话预设已锁定（agent-preset-locked）时后端会拒绝：回滚乐观 UI，保持与后端一致。
+      setCurrent(previous)
+    })
   }
 
   const toggle = (): void => {
@@ -105,7 +112,7 @@ export function PresetButton({ session, connection }: PresetButtonProps): React.
         className="wx-preset__trigger"
         aria-haspopup="menu"
         aria-expanded={open}
-        title="Agent 预设"
+        title={tUi('agentPreset')}
         onClick={toggle}
       >
         <P.IconAgentPresetOutline16 size={14} />

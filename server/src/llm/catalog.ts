@@ -6,6 +6,11 @@
  * 里自助登记（`settings.mutate` + `credentials.set`）。
  */
 
+import fs from 'node:fs'
+import path from 'node:path'
+import { ensureDataDir } from '../store/paths.js'
+import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
+
 export interface CatalogModel {
   id: string
   name: string
@@ -189,11 +194,87 @@ export const BUILTIN_PROVIDERS: readonly CatalogProvider[] = [
 
 const byId = new Map(BUILTIN_PROVIDERS.map((provider) => [provider.id, provider]))
 
-/** 取内置 route；用户自定义 route 不在此列。 */
+/** L-13：可运营的目录覆盖文件 `<dataDir>/provider-catalog.json`（逐字段覆盖 + 模型按 id 合并）。 */
+export function providerCatalogOverrideFile(): string {
+  return path.join(ensureDataDir(), 'provider-catalog.json')
+}
+
+let cachedOverrides: CatalogProvider[] = []
+let cachedMtime = Number.NaN
+
+function isValidOverrideProvider(value: unknown): value is CatalogProvider {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const rec = value as Record<string, unknown>
+  return (
+    typeof rec.id === 'string' && rec.id.trim().length > 0 &&
+    typeof rec.name === 'string' &&
+    typeof rec.baseUrl === 'string' &&
+    typeof rec.api === 'string' &&
+    Array.isArray(rec.models)
+  )
+}
+
+export function readProviderCatalogOverrides(): CatalogProvider[] {
+  const file = providerCatalogOverrideFile()
+  try {
+    const stat = fs.statSync(file)
+    if (stat.mtimeMs !== cachedMtime) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { providers?: unknown }
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed.providers) ? parsed.providers : []
+      cachedOverrides = list.filter(isValidOverrideProvider)
+      cachedMtime = stat.mtimeMs
+    }
+  } catch {
+    cachedOverrides = []
+    cachedMtime = Number.NaN
+  }
+  return cachedOverrides
+}
+
+export function saveProviderCatalogOverrides(providers: readonly CatalogProvider[]): void {
+  const clean = providers.filter(isValidOverrideProvider)
+  safeAtomicWriteFileSync(
+    providerCatalogOverrideFile(),
+    JSON.stringify({ version: 1, providers: clean }, null, 2),
+    'provider-catalog.json',
+  )
+  cachedMtime = Number.NaN
+}
+
+function mergeModelLists(base: CatalogModel[], patch: CatalogModel[]): CatalogModel[] {
+  const out = base.map((m) => ({ ...m }))
+  for (const item of patch) {
+    if (item === null || typeof item !== 'object' || typeof item.id !== 'string') continue
+    const idx = out.findIndex((m) => m.id === item.id)
+    if (idx >= 0) out[idx] = { ...out[idx], ...item }
+    else out.push({ ...item })
+  }
+  return out
+}
+
+export function mergedCatalog(overrides: readonly CatalogProvider[]): CatalogProvider[] {
+  if (overrides.length === 0) return [...BUILTIN_PROVIDERS]
+  const out = BUILTIN_PROVIDERS.map((p) => ({ ...p, models: [...p.models] }))
+  for (const override of overrides) {
+    const idx = out.findIndex((p) => p.id === override.id)
+    if (idx >= 0) {
+      const prev = out[idx]
+      out[idx] = { ...prev, ...override, models: mergeModelLists(prev.models, override.models) }
+    } else {
+      out.push({ ...override, models: override.models.map((m) => ({ ...m })) })
+    }
+  }
+  return out
+}
+
+/** 取内置 route（含用户/企业覆盖）；用户自定义 route 不在此列。 */
 export function builtinProvider(id: string): CatalogProvider | undefined {
-  return byId.get(id)
+  const overrides = readProviderCatalogOverrides()
+  if (overrides.length === 0) return byId.get(id)
+  return mergedCatalog(overrides).find((p) => p.id === id)
 }
 
 export function allBuiltinProviders(): readonly CatalogProvider[] {
-  return BUILTIN_PROVIDERS
+  const overrides = readProviderCatalogOverrides()
+  return overrides.length === 0 ? BUILTIN_PROVIDERS : mergedCatalog(overrides)
 }

@@ -15,7 +15,9 @@
  *   4. 超时 / 大输出有上限，避免 `git log` 把内存吃光。
  */
 import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { buildToolEnv } from './toolEnv.js'
 
@@ -25,6 +27,8 @@ export interface GitRunOptions {
   maxBuffer?: number
   /** 允许在仓库外执行（`init` 之类）；默认要求是仓库。 */
   allowOutsideRepo?: boolean
+  /** 追加/覆盖到子进程的环境变量（如临时索引 GIT_INDEX_FILE）。 */
+  env?: Record<string, string>
 }
 
 export interface GitRunResult {
@@ -47,7 +51,7 @@ export function runGit(args: string[], options: GitRunOptions): Promise<GitRunRe
         timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         maxBuffer: options.maxBuffer ?? DEFAULT_MAX_BUFFER,
         windowsHide: true,
-        env: buildToolEnv(),
+        env: options.env === undefined ? buildToolEnv() : { ...buildToolEnv(), ...options.env },
       },
       (error, stdout, stderr) => {
         if (error !== null) {
@@ -317,4 +321,208 @@ export function isDirectory(target: string): boolean {
   } catch {
     return false
   }
+}
+/* ------------------------------------------------------------------ *
+ * 工作区快照（A1）：捕获含未提交改动与未跟踪文件的真实工作区树。
+ *
+ * 全程使用临时 GIT_INDEX_FILE，绝不读写仓库真实 `.git/index`，也不移动 HEAD；
+ * 快照存成独立 commit 并挂在 `refs/wexora/checkpoints/<label>` 下，按回合保留多 ref。
+ * 恢复只按「快照树 vs 当前工作区树」的差集操作指定文件，不整仓覆盖。
+ * ------------------------------------------------------------------ */
+
+function toPosix(p: string): string {
+  return p.split(path.sep).join('/')
+}
+
+function assertLabel(label: string): void {
+  if (!/^[A-Za-z0-9][A-Za-z0-9/_-]{0,140}$/.test(label) || label.includes('..') || label.includes('//') || label.endsWith('/')) {
+    throw new GitError(1, `非法快照标签：${label}`)
+  }
+}
+
+async function withTempIndex<T>(fn: (env: Record<string, string>) => Promise<T>): Promise<T> {
+  const indexFile = path.join(os.tmpdir(), `wexora-git-index-${randomUUID()}.index`)
+  const env = { GIT_INDEX_FILE: indexFile }
+  try {
+    return await fn(env)
+  } finally {
+    for (const file of [indexFile, `${indexFile}.lock`]) {
+      try {
+        fs.rmSync(file, { force: true })
+      } catch {
+        /* 忽略清理失败 */
+      }
+    }
+  }
+}
+
+/** 用临时索引把 cwd 子树（含未跟踪文件，遵守 .gitignore）写成 git tree 对象。 */
+async function writeWorktreeTree(cwd: string): Promise<string> {
+  return withTempIndex(async (env) => {
+    try {
+      await runGit(['read-tree', 'HEAD'], { cwd, env })
+    } catch {
+      await runGit(['read-tree', '--empty'], { cwd, env })
+    }
+    await runGit(['add', '-A', '--', '.'], { cwd, env, timeoutMs: 60_000 })
+    const out = await runGit(['write-tree'], { cwd, env })
+    return out.stdout.trim()
+  })
+}
+
+export interface WorktreeSnapshotResult {
+  available: boolean
+  reason?: string
+  ref?: string
+  commit?: string
+  tree?: string
+}
+
+/** 打一份工作区快照并挂到 `refs/wexora/checkpoints/<label>`（不改动 HEAD 与索引）。 */
+export async function snapshotWorktree(cwd: string, label: string): Promise<WorktreeSnapshotResult> {
+  assertLabel(label)
+  if (!(await isGitRepo(cwd))) return { available: false, reason: 'NOT_A_GIT_REPO' }
+  const tree = await writeWorktreeTree(cwd)
+  const ref = `refs/wexora/checkpoints/${label}`
+  const parent = (await hasCommits(cwd)) ? ['-p', 'HEAD'] : []
+  const commitOut = await runGit(
+    ['-c', 'user.name=Wexora Checkpoint', '-c', 'user.email=checkpoint@wexora.local', 'commit-tree', tree, ...parent, '-m', `wexora snapshot ${label}`],
+    { cwd },
+  )
+  const commit = commitOut.stdout.trim()
+  await runGit(['update-ref', ref, commit], { cwd })
+  return { available: true, ref, commit, tree }
+}
+
+export interface SnapshotChangeEntry {
+  /** 相对会话 cwd 的路径（正斜杠）。 */
+  path: string
+  /** 相对于 baseTree：在 headTree 中新增 / 修改 / 删除。 */
+  status: 'added' | 'modified' | 'deleted'
+}
+
+/** 比较两棵树在 cwd 子目录范围内的文件差异（关闭 rename 检测，统一成 A/M/D）。 */
+export async function diffTrees(cwd: string, baseTree: string, headTree: string): Promise<SnapshotChangeEntry[]> {
+  if (baseTree === headTree) return []
+  const out = await runGit(['diff', '--name-status', '-z', '--no-renames', '--relative', baseTree, headTree, '--', '.'], {
+    cwd,
+    maxBuffer: 16 * 1024 * 1024,
+  })
+  const tokens = out.stdout.split('\0').filter((t) => t.length > 0)
+  const entries: SnapshotChangeEntry[] = []
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const code = tokens[i]!
+    const filePath = tokens[i + 1]!
+    if (filePath === '.git' || filePath.startsWith('.git/')) continue
+    const status: SnapshotChangeEntry['status'] =
+      code.startsWith('A') ? 'added' : code.startsWith('D') ? 'deleted' : 'modified'
+    entries.push({ path: filePath, status })
+  }
+  return entries
+}
+
+/** 读取某棵树里的文件文本（按会话 cwd 相对路径解析；二进制或不存在返回 null）。 */
+export async function readTreeFile(cwd: string, treeOrCommit: string, relPath: string): Promise<string | null> {
+  const root = (await repoRoot(cwd)) ?? cwd
+  const abs = path.resolve(cwd, relPath)
+  const relRepo = path.relative(root, abs)
+  if (relRepo.length === 0 || relRepo.startsWith('..') || path.isAbsolute(relRepo)) return null
+  try {
+    const out = await runGit(['show', `${treeOrCommit}:${toPosix(relRepo)}`], { cwd: root, maxBuffer: 16 * 1024 * 1024 })
+    if (out.stdout.slice(0, 8000).includes('\0')) return null
+    return out.stdout
+  } catch {
+    return null
+  }
+}
+
+/** 列出某会话前缀下的回合快照（`s-<sid>/t<turn>`），按回合号升序。 */
+export async function listTurnSnapshots(cwd: string, prefix: string): Promise<Array<{ turn: number; ref: string; commit: string }>> {
+  assertLabel(prefix)
+  try {
+    const out = await runGit(['for-each-ref', '--format=%(refname)%00%(objectname)', `refs/wexora/checkpoints/${prefix}`], { cwd })
+    const items: Array<{ turn: number; ref: string; commit: string }> = []
+    for (const line of out.stdout.split('\n')) {
+      const [ref, commit] = line.split('\u0000')
+      if (ref === undefined || commit === undefined) continue
+      const m = /\/t(\d+)$/.exec(ref)
+      if (m === null) continue
+      items.push({ turn: Number(m[1]), ref, commit })
+    }
+    return items.sort((a, b) => a.turn - b.turn)
+  } catch {
+    return []
+  }
+}
+
+/** 当前工作区（cwd 子树）的临时 tree hash（不写 ref、不碰真实 index）。 */
+export async function currentWorktreeTree(cwd: string): Promise<string | null> {
+  if (!(await isGitRepo(cwd))) return null
+  return writeWorktreeTree(cwd)
+}
+
+export interface RestoreSnapshotResult {
+  restored: string[]
+  deleted: string[]
+}
+
+/**
+ * 把 cwd 子树恢复到快照状态（只处理差集）：
+ *   - 快照里有、现在被改了或删了的文件 → 从快照恢复；
+ *   - 快照后新出现（快照里没有）的文件 → 删除文件本身，目录只在已空时非递归清理。
+ */
+export async function restoreWorktreeSnapshot(
+  cwd: string,
+  snapshotCommit: string,
+  snapshotTree: string,
+): Promise<RestoreSnapshotResult> {
+  const root = (await repoRoot(cwd)) ?? cwd
+  const curTree = await writeWorktreeTree(cwd)
+  const changes = await diffTrees(cwd, snapshotTree, curTree)
+  const cwdAbs = path.resolve(cwd)
+
+  const assertInsideCwd = (rel: string): string => {
+    const abs = path.resolve(cwdAbs, rel)
+    if (abs === cwdAbs || !abs.startsWith(`${cwdAbs}${path.sep}`)) {
+      throw new GitError(1, `快照包含越界路径，已中止：${rel}`)
+    }
+    return abs
+  }
+
+  // 先把快照里存在的文件恢复到工作区（分批避免 Windows 命令行长度上限）。
+  const toRestore = changes
+    .filter((c) => c.status === 'modified' || c.status === 'deleted')
+    .map((c) => {
+      const abs = assertInsideCwd(c.path)
+      return { rel: c.path, repoRel: toPosix(path.relative(root, abs)) }
+    })
+  const restored: string[] = []
+  for (let i = 0; i < toRestore.length; i += 80) {
+    const batch = toRestore.slice(i, i + 80)
+    await runGit(
+      ['restore', '--source', snapshotCommit, '--worktree', '--', ...batch.map((b) => b.repoRel)],
+      { cwd: root },
+    )
+    restored.push(...batch.map((b) => b.rel))
+  }
+
+  // 再删除快照之后新产生的文件（按路径深度倒序，先子后父）。
+  const toDelete = changes.filter((c) => c.status === 'added').map((c) => ({ rel: c.path, abs: assertInsideCwd(c.path) }))
+  toDelete.sort((a, b) => b.abs.length - a.abs.length)
+  const deleted: string[] = []
+  for (const item of toDelete) {
+    try {
+      const st = fs.lstatSync(item.abs)
+      if (st.isDirectory() && !st.isSymbolicLink()) {
+        fs.rmdirSync(item.abs)
+      } else {
+        fs.rmSync(item.abs, { force: true })
+      }
+      deleted.push(item.rel)
+    } catch {
+      /* 非空目录或已被外部移动：跳过，不强制递归删除 */
+    }
+  }
+
+  return { restored, deleted }
 }

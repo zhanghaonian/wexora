@@ -133,9 +133,18 @@ interface MemoryStore {
 
 export interface MemoryAuditEntry {
   at: number
-  action: 'create' | 'update' | 'forget' | 'merge' | 'split' | 'promote' | 'import'
+  action: 'create' | 'update' | 'forget' | 'merge' | 'split' | 'promote' | 'import' | 'prune'
   id: string
   detail?: string
+}
+
+/**
+ * 自动提取的记忆分流：个人称呼/语言/回复风格等偏好归全局，其余项目约定归当前工作区，
+ * 避免把「本项目用 pnpm」之类的约定污染到用户所有项目。
+ */
+export function classifyMemoryScope(text: string): 'global' | 'workspace' {
+  const personal = /喜欢|偏好|称呼|语气|口吻|简洁一点|详细一点|用中文|用英文|回复风格|回答风格|代码风格/u
+  return personal.test(text) ? 'global' : 'workspace'
 }
 
 export class MemoryService {
@@ -230,21 +239,21 @@ export class MemoryService {
         : Number.isFinite(input.weight) && (input.weight as number) > 1
           ? 0.7
           : 0.5
-    // 去重 / 合并：同作用域内语义高度相近的条目不再新增，更新原条目。
+    // X-9：去重改双判据——精确相同，或 cosine >= 0.94 且关键词重合度 >= 0.5。
+    // 256 维哈希向量碰撞（如「用户偏好 TypeScript 后端」vs「用户偏好 TypeScript 前端」）不再误判合并。
     const existing = this.store.facts.find(
       (item) =>
         item.scope === scope &&
         item.scopeId === scopeId &&
-        (item.text === text || cosine(item.embedding ?? hashEmbedding(item.text), embedding) >= 0.94),
+        (item.text === text ||
+          (cosine(item.embedding ?? hashEmbedding(item.text), embedding) >= 0.94 && overlap(item.text, text) >= 0.5)),
     )
     if (existing !== undefined) {
-      existing.text = text.slice(0, MAX_FACT_CHARS * 4)
+      // 合并只并 tags / 取 max(confidence, importance)，不覆盖原文、不替换向量。
       existing.tags = dedupe([...existing.tags, ...tags])
-      existing.source = input.source ?? existing.source
-      existing.untrusted = Boolean(input.untrusted)
-      existing.weight = Number.isFinite(input.weight) ? (input.weight as number) : existing.weight
+      existing.untrusted = Boolean(existing.untrusted && input.untrusted)
       existing.importance = Math.max(existing.importance ?? 0.5, importance)
-      existing.embedding = embedding
+      existing.confidence = Math.max(existing.confidence ?? 0.5, 0.5)
       existing.updated_at = now
       this.recordAudit('update', existing.id, 'dedup')
       this.persist()
@@ -452,20 +461,31 @@ export class MemoryService {
 
   // ------------------------------------------------------------------ 检索
 
-  /** 清理低重要性且长期未命中的记忆；返回删除条数。 */
-  prune(maxAgeDays = 30, minImportance = 0.3): { removed: number } {
+  /**
+   * X-9：清理记忆（条件由「与」放宽为「或」）：
+   * `(stale && importance <= 0.5) || (hit_count === 0 && age > 90d)`。
+   * 返回删除条数与被删 id 列表并记审计（id 列表上限 50 条，完整见返回值）。
+   */
+  prune(maxAgeDays = 30, minImportance = 0.3): { removed: number; removedIds: string[] } {
     const now = Date.now() / 1000
     const maxAge = Math.max(1, maxAgeDays) * 24 * 3600
-    const before = this.store.facts.length
+    const neverHitAge = 90 * 24 * 3600
+    const importanceCeiling = Math.max(0.5, minImportance)
+    const removedIds: string[] = []
     this.store.facts = this.store.facts.filter((fact) => {
       const age = now - fact.updated_at
-      const stale = age > maxAge && fact.hit_count === 0
-      const low = (fact.importance ?? 0.5) < minImportance
-      return !(stale && low)
+      const stale = age > maxAge
+      const drop =
+        (stale && (fact.importance ?? 0.5) <= importanceCeiling) ||
+        (fact.hit_count === 0 && age > neverHitAge)
+      if (drop) removedIds.push(fact.id)
+      return !drop
     })
-    const removed = before - this.store.facts.length
-    if (removed > 0) this.persist()
-    return { removed }
+    if (removedIds.length > 0) {
+      this.recordAudit('prune', `batch-${removedIds.length}`, removedIds.slice(0, 50).join(','))
+      this.persist()
+    }
+    return { removed: removedIds.length, removedIds }
   }
 
   /** 导出记忆（按作用域可选过滤）。 */
@@ -523,9 +543,13 @@ export class MemoryService {
    * 只挑带「记住 / 以后 / 偏好 / 决定 / 约定 / 注意」等信号的短句，
    * 标为 `source: 'auto'` / `untrusted: true`，避免把模型胡说固化成事实。
    */
-  extractFromTranscript(messages: Array<{ role: string; content: string }>): { extracted: string[] } {
+  extractFromTranscript(
+    messages: Array<{ role: string; content: string }>,
+    opts?: { workspaceId?: string },
+  ): { extracted: string[] } {
     const extracted: string[] = []
     const seen = new Set<string>()
+    const workspaceId = typeof opts?.workspaceId === 'string' && opts.workspaceId.trim().length > 0 ? opts.workspaceId.trim() : undefined
     for (const message of messages) {
       if (message.role !== 'user' && message.role !== 'assistant') continue
       for (const line of String(message.content ?? '').split(/\r?\n/)) {
@@ -536,9 +560,11 @@ export class MemoryService {
         if (seen.has(key)) continue
         seen.add(key)
         try {
+          const scope: MemoryScope = workspaceId === undefined ? 'global' : classifyMemoryScope(text)
           this.remember({
             text,
-            scope: 'global',
+            scope,
+            ...(scope === 'workspace' && workspaceId !== undefined ? { scopeId: workspaceId } : {}),
             tags: ['auto'],
             source: 'auto',
             untrusted: true,

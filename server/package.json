@@ -1,6 +1,6 @@
 {
   "name": "wexora-server",
-  "version": "0.1.0",
+  "version": "0.1.3",
   "private": true,
   "type": "module",
   "description": "Wexora 本地后端：RPC 服务（settings / credentials / llm / session / workspace …）",

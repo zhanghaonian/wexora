@@ -8,10 +8,14 @@
  * 全屏程序（vim / less）都正常——不是「一条命令一次结果」的简化版。
  */
 
+import { translate , useT } from '../i18n-bridge'
+import { WEXORA_PREVIEW_NS } from './locales'
 import { useEffect, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
+import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { callPreviewRpc } from './rpc'
+import { registerTerminalPrefillHandler } from './terminal-prefill'
 
 type ShellKind = 'cmd' | 'powershell' | 'pwsh' | 'bash'
 
@@ -27,6 +31,7 @@ const SHELL_LABEL: Record<ShellKind, string> = {
 }
 
 export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const [shell, setShell] = useState<ShellKind>('cmd')
   const [connected, setConnected] = useState(false)
   const [status, setStatus] = useState('正在连接…')
@@ -41,11 +46,14 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
   const wsRef = useRef<WebSocket | null>(null)
   const shellRef = useRef<ShellKind>('cmd')
   const sessionIdRef = useRef<string | undefined>(sessionId)
+  const fitRef = useRef<FitAddon | null>(null)
+  // 首次挂载 effect 通过 ref 调最新的 connect，避免闭包过期与 exhaustive-deps 冲突。
+  const connectRef = useRef<(kind: ShellKind) => void>(() => {})
 
   // 连接 / 重连。xterm 实例只建一次，重连只换 WS。
   const connect = (kind: ShellKind): void => {
     if (typeof WebSocket === 'undefined') {
-      setError('当前环境不支持 WebSocket')
+      setError(translate(WEXORA_PREVIEW_NS, 'websocketIsNotSupportedIn'))
       return
     }
     const term = termRef.current
@@ -54,7 +62,7 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
     setBusy(true)
     setError('')
     setNeedsApproval(false)
-    setStatus('正在连接…')
+    setStatus(translate(WEXORA_PREVIEW_NS, 'connecting'))
     shellRef.current = kind
 
     wsRef.current?.close()
@@ -65,7 +73,7 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
     ws.onopen = (): void => {
       setConnected(true)
       setBusy(false)
-      setStatus('已连接')
+      setStatus(translate(WEXORA_PREVIEW_NS, 'connected'))
       ws.send(JSON.stringify({ type: 'open', sessionId: sessionIdRef.current, shell: kind }))
     }
     ws.onmessage = (event: MessageEvent<string>): void => {
@@ -74,7 +82,7 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
         shell?: string
         cwd?: string
         data?: string
-        code?: number | null
+        code?: number | string | null
         message?: string
       }
       try {
@@ -92,22 +100,22 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
           ) {
             setShell(message.shell)
           }
-          setStatus(`就绪 · ${message.cwd ?? ''}`)
+          setStatus(translate(WEXORA_PREVIEW_NS, 'readyP0', { p0: (message.cwd ?? '') }))
           break
         case 'data':
           term.write(message.data ?? '')
           break
         case 'exit':
-          setStatus(`已退出（code ${message.code ?? '?'}）`)
+          setStatus(translate(WEXORA_PREVIEW_NS, 'exitedCodeP0', { p0: (message.code ?? '?') }))
           term.write(`\r\n\x1b[33m[进程已退出 code=${message.code ?? '?'}]\x1b[0m\r\n`)
           break
         case 'error': {
           const text = message.message ?? '终端出错'
           setError(text)
           setStatus('连接失败')
-          // 后端在「会话不是完全权限且 run_command 未授权」时拒绝 open。
-          // 之前这里只显示一行红字，用户没有任何按钮可点，终端就永久卡死。
-          setNeedsApproval(text.includes('授权') || text.includes('审批'))
+          // U-13：按结构化错误码判断（后端 open 拒绝时下发 code: 'needs-approval'），
+          // 不再靠中文文案 includes 匹配，后端改英文文案也照样出授权按钮。
+          setNeedsApproval(message.code === 'needs-approval')
           break
         }
         default:
@@ -115,7 +123,7 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
       }
     }
     ws.onerror = (): void => {
-      setError('终端连接失败')
+      setError(translate(WEXORA_PREVIEW_NS, 'terminalConnectionFailed'))
       setStatus('连接失败')
       setBusy(false)
     }
@@ -125,6 +133,10 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
       setStatus((current) => (current === '连接失败' ? current : '已断开'))
     }
   }
+
+  useEffect(() => {
+    connectRef.current = connect
+  })
 
   // 建 xterm 实例 + 首次连接；卸载时清理。
   useEffect(() => {
@@ -146,7 +158,20 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
       },
     })
     termRef.current = term
+    const fit = new FitAddon()
+    term.loadAddon(fit)
+    fitRef.current = fit
     term.open(host)
+    const safeFit = (): void => {
+      try {
+        if (host.clientWidth > 0 && host.clientHeight > 0) fit.fit()
+      } catch {
+        /* 容器尚未完成布局时 fit 可能抛错，下一次 ResizeObserver 再补 */
+      }
+    }
+    safeFit()
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(safeFit) : null
+    observer?.observe(host)
 
     // 键盘输入 → WS。xterm 的 onData 已经处理了回车 / 退格 / 方向键。
     const inputDisposable = term.onData((data: string) => {
@@ -162,9 +187,11 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
       ws.send(JSON.stringify({ type: 'resize', cols: size.cols, rows: size.rows }))
     })
 
-    connect('cmd')
+    connectRef.current('cmd')
 
     return () => {
+      observer?.disconnect()
+      fitRef.current = null
       inputDisposable.dispose()
       resizeDisposable.dispose()
       const ws = wsRef.current
@@ -176,12 +203,26 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
       term.dispose()
       termRef.current = null
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- connectRef 只挂载一次，后续会话切换由独立 effect 驱动
   }, [])
 
-  // 会话切换时重连（工作区变了）。
+  // P2-2：接收代码块「在终端运行（待确认）」预填的命令，写入 pty 输入行但不回车。
   useEffect(() => {
+    return registerTerminalPrefillHandler((text) => {
+      const ws = wsRef.current
+      if (ws === null || ws.readyState !== WebSocket.OPEN) return false
+      ws.send(JSON.stringify({ type: 'write', data: text }))
+      termRef.current?.focus()
+      return true
+    })
+  }, [])
+
+  // U-13：会话切换时真正重连（工作区 / cwd 变了），而不只是改 ref 里的 sessionId。
+  useEffect(() => {
+    if (sessionIdRef.current === sessionId) return
     sessionIdRef.current = sessionId
+    termRef.current?.clear()
+    connectRef.current(shellRef.current)
   }, [sessionId])
 
   const switchShell = (kind: ShellKind): void => {
@@ -214,7 +255,7 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
       connect(shellRef.current)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
-      setStatus('授权失败')
+      setStatus(translate(WEXORA_PREVIEW_NS, 'authorizationFailed'))
     } finally {
       setApproving(false)
     }
@@ -239,14 +280,11 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
         </div>
         <div className="wxrp-termActions">
           <button type="button" className="wxrp-termRun" disabled={!connected} onClick={interrupt}>
-            中断
-          </button>
+            {tUi('interrupt')}</button>
           <button type="button" className="wxrp-termRun" onClick={clearScreen}>
-            清屏
-          </button>
+            {tUi('clear')}</button>
           <button type="button" className="wxrp-termRun" disabled={busy} onClick={() => connect(shell)}>
-            重连
-          </button>
+            {tUi('reconnect')}</button>
         </div>
       </div>
 
@@ -268,7 +306,7 @@ export function TerminalTab({ sessionId }: TerminalProps): React.JSX.Element {
           disabled={approving}
           onClick={() => void approveAndRun()}
         >
-          {approving ? '授权中…' : '授权并运行'}
+          {approving ? tUi('authorizing') : tUi('authorizeAndRun')}
         </button>
       )}
 

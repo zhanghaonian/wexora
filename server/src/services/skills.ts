@@ -69,7 +69,7 @@ export interface SkillEntry {
 }
 
 /** 技能自带 allowed-tools 的解析结果（见 `SkillService.allowedToolsFor`）。 */
-/** P1-8?Agent ??????????include ???? / exclude ?? / allowedTools ???? */
+/** P1-8：Agent 预设的技能选择（include 优先 / exclude 次之 / allowedTools 限制工具面）。 */
 export interface SkillPresetSelection {
   include?: string[]
   exclude?: string[]
@@ -460,7 +460,7 @@ export class SkillService {
     return applyPresetToolSelection(this.constraintForHits(hits), selection?.allowedTools)
   }
 
-  /** ?????????????????????? */
+  /** 取「全部命中技能都声明了工具」时的交集约束。 */
   private constraintForHits(hits: SkillRecord[]): SkillToolConstraint {
     const declared = hits
       .map((skill) => ({ name: skill.name, tools: skillToolSet(skill) ?? [] }))
@@ -481,10 +481,10 @@ export class SkillService {
   // ------------------------------------------------------------------ 注入
   /** 把命中技能渲染成系统提示片段。 */
   /**
-   * P1-8?????????
-   *   - exclude ?????????
-   *   - include ???????????????????????????????
-   *   - ??????????????
+   * P1-8：预设选择规则
+   *   - exclude 命中的技能直接不参与
+   *   - include 非空时只保留命中的技能（未命中 include 的一律丢弃）
+   *   - 两者都为空时按相关度排序取前 N 个
    */
   selectFor(text: string, workspace?: string, selection?: SkillPresetSelection): SkillRecord[] {
     const hits = this.resolveFor(text, workspace)

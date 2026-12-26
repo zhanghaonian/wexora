@@ -105,9 +105,16 @@ export async function runReleaseGate(options = {}) {
     warn('sbom:advisories-missing', `未找到 ${path.relative(ROOT, advisoriesFile)}，扫描结果不能视为「无漏洞」`)
   } else {
     try {
-      advisories = parseAdvisories(readJson(advisoriesFile))
-      if (advisories.length === 0) warn('sbom:advisories-empty', 'advisory 库为空')
-      else pass('sbom:advisories-loaded', `${advisories.length} 条 advisory`)
+      const feed = readJson(advisoriesFile)
+      advisories = parseAdvisories(feed)
+      // 「扫过了、0 条」是证据，「库是空的」不是：靠采集脚本（scripts/prepare-release-evidence.mjs）
+      // 写进文件的 scan 块区分，避免空文件被当成「无漏洞」通过。
+      const scanned = feed !== null && typeof feed === 'object' && feed.scan !== undefined
+      if (advisories.length === 0 && scanned === false) {
+        warn('sbom:advisories-empty', 'advisory 库为空，且没有 scan 记录可以证明扫描范围')
+      } else {
+        pass('sbom:advisories-loaded', `${advisories.length} 条 advisory`)
+      }
     } catch (error) {
       fail('sbom:advisories-invalid', error instanceof Error ? error.message : String(error))
     }

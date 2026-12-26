@@ -41,7 +41,7 @@ import { startupProfiler } from './services/startupProfile.js'
 import { BackupService } from './services/backup.js'
 import type { SchedulerService } from './services/scheduler.js'
 import { AdvisorySyncService } from './services/advisorySync.js'
-import { tenantInfo } from './services/tenant.js'
+import { selectTenant, tenantInfo } from './services/tenant.js'
 import type { TriggerService, TriggerType } from './services/triggers.js'
 import { findWorkflowTemplate, listWorkflowTemplates } from './services/workflowTemplates.js'
 import { findSkillMarketEntry } from './services/skillMarket.js'
@@ -57,17 +57,25 @@ import {
 } from './services/marketCatalog.js'
 import { parseSkillMarkdown } from './services/skills.js'
 import { unifiedDiff } from './utils/diff.js'
-import { listUsage, usageSummary } from './services/usage.js'
+import { openPathWithSystem, revealPathWithSystem } from './utils/open-path.js'
+import { chatProtocolMethods } from './methods/chatProtocol.js'
+import { checkpointReviewMethods } from './methods/checkpointReview.js'
+import { needsMeMethods } from './methods/needsMe.js'
+import { listUsage, recordLlmCall, usageSummary } from './services/usage.js'
 import { metricsSnapshot } from './services/metrics.js'
+import { sessionProjections } from './services/sessionProjections.js'
 import { listEvalCases, runEval, saveEvalCases } from './services/eval.js'
 import { feedbackStats, listFeedback, recordFeedback } from './services/feedback.js'
-import { runModelCompare } from './services/modelCompare.js'
+import { runModelCompare, type CompareModelRef } from './services/modelCompare.js'
+import { estimateCost } from './llm/pricing.js'
+import { parseModelRoute } from './services/modelRouting.js'
 import { exportCrashes, listCrashes } from './services/crash.js'
 import { listTelemetry, recordTelemetry, setTelemetryEnabled, telemetryEnabled } from './services/telemetry.js'
 import { chat } from './llm/executor.js'
 import { normalizeBrowserUrl, openBrowser } from './services/browser.js'
 import { fetchPage, inspectUrl } from './services/browserFetch.js'
 import { runWithAccessModeSession, grantApproval } from './services/toolPermissions.js'
+import { eventBus } from './services/events.js'
 import { runWithToolRoot } from './tools/registry.js'
 import {
   DEFAULT_SESSION_ACCESS_MODE,
@@ -82,11 +90,13 @@ import {
   setConfiguredTier,
   type TrustTier,
 } from './services/trustPolicy.js'
+import semver from 'semver'
 import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
 
-export const HOST_VERSION = '0.1.0'
+import { HOST_VERSION } from './version.js'
+export { HOST_VERSION }
 
 let backupServiceInstance: BackupService | undefined
 
@@ -96,23 +106,58 @@ function backupService(): BackupService {
   return backupServiceInstance
 }
 
-/** 评估 / 模型对比用的单次 LLM 调用。 */
+/**
+ * 评估 / 模型对比用的单次 LLM 调用。
+ *
+ * L-9 / X-4：此前只从 `completion_tokens` 取 token（且几乎总是 undefined，
+ * 因为 OpenAI 系用 `output_tokens` 之外的命名），既没落账也没上限。
+ * 现在：传输出上限、按「输入 + 输出」计 token、并记进全局用量报表。
+ */
 async function runModel(
   llm: LlmService,
   provider: string,
   model: string,
   prompt: string,
-): Promise<{ text: string; tokens?: number }> {
+  purpose: 'eval' | 'compare' = 'compare',
+  opts?: { signal?: AbortSignal },
+): Promise<{ text: string; tokens?: number; usage?: Record<string, unknown>; cost?: number }> {
   const route = llm.resolveRoute(provider)
+  const startedAt = Date.now()
   const reply = await chat({
     provider,
     model,
     messages: [{ role: 'user', content: prompt }],
     route: { api: route.api, baseURL: route.baseURL, apiKey: route.apiKey },
+    ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
+    ...(route.defaultMaxTokens === undefined ? {} : { maxOutputTokens: route.defaultMaxTokens }),
   })
   const usage = reply.usage as Record<string, unknown> | undefined
-  const tokens = typeof usage?.completion_tokens === 'number' ? usage.completion_tokens : undefined
-  return { text: reply.text, ...(tokens === undefined ? {} : { tokens }) }
+  const num = (...keys: string[]): number => {
+    for (const key of keys) {
+      const value = usage?.[key]
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value
+    }
+    return 0
+  }
+  const output = num('output_tokens', 'completion_tokens', 'outputTokens', 'completionTokens')
+  const input = num('input_tokens', 'prompt_tokens', 'inputTokens', 'promptTokens')
+  const cacheRead = num('cache_read_input_tokens', 'cacheReadTokens', 'cached_tokens')
+  const cacheWrite = num('cache_creation_input_tokens', 'cacheWriteTokens')
+  const tokens = input + cacheRead + cacheWrite + output
+  recordLlmCall({
+    purpose,
+    provider,
+    model,
+    usage,
+    durationMs: Date.now() - startedAt,
+    ok: true,
+  })
+  return {
+    text: reply.text,
+    ...(tokens === 0 ? {} : { tokens }),
+    ...(usage === undefined ? {} : { usage }),
+    ...(usage !== undefined ? { cost: estimateCost(provider, model, usage).total } : {}),
+  }
 }
 
 /**
@@ -170,12 +215,23 @@ const DOMAIN_METHOD_MODULES: ReadonlyArray<{
   // subagent：模块内部自己 new SubagentService(sessions)，只需会话服务。
   { key: 'subagent', file: './methods/subagents.js', exportName: 'registerSubagentMethods', requires: [] },
   { key: 'memory', file: './methods/memory.js', exportName: 'registerMemoryMethods', requires: ['memory'] },
+  // rules：WEXORA.md / AGENTS.md 链 + .wexora/rules/*.md 三种生效方式的规则编辑（依赖会话 cwd 解析）。
+  { key: 'rules', file: './methods/rules.js', exportName: 'registerRulesMethods', requires: ['sessions'] },
+  // hooks：PreToolUse / PostToolUse 生命周期钩子配置读写、单次测试运行与执行审计。
+  { key: 'hooks', file: './methods/hooks.js', exportName: 'registerHooksMethods', requires: ['sessions', 'settings'] },
   // goal 读面 + plan / task / approval：一个模块注册三组。
   {
     key: 'agentExtras',
     file: './methods/agentExtras.js',
     exportName: 'registerAgentExtrasMethods',
     requires: ['goals', 'plans', 'tasks'],
+  },
+  // Plan 审批卡：Markdown 编辑回写提案 + 执行模式暂存 + 落盘 .wexora/plans。
+  {
+    key: 'planReview',
+    file: './methods/planReview.js',
+    exportName: 'registerPlanReviewMethods',
+    requires: ['plans', 'sessions'],
   },
   // tool / toolPermission：工具清单、启用停用与权限档位（读面 + 写面）。
   { key: 'tools', file: './methods/tools.js', exportName: 'registerToolMethods', requires: ['tools'] },
@@ -194,6 +250,163 @@ const DOMAIN_METHOD_MODULES: ReadonlyArray<{
   // bot 导入（P3）：只读 reader / plan / apply。
   { key: 'importer', file: './methods/botImport.js', exportName: 'registerBotImportMethods', requires: ['importer'] },
 ]
+
+/** 远程 A2A 任务的超时（C-1：与调用方 `AbortSignal.timeout` 默认值一致）。 */
+const REMOTE_TASK_TIMEOUT_MS = 10 * 60_000
+
+/**
+ * C-1：等一个会话的 `turn/end`（事件驱动）。
+ *
+ * 旧实现是 500ms 忙轮询 `sessions.list()`：跨机任务跑满 10 分钟就是 1200 次
+ * 全量会话列表扫描。这里订阅 mux 事件流，只认本 session 的 `turn/end`。
+ * `stop()` 用于 `prompt` 同步抛错时收掉定时器与订阅，避免进程被 10 分钟的
+ * 定时器吊住。
+ */
+function watchTurnEnd(
+  sessionId: string,
+  timeoutMs: number,
+): { done: Promise<'completed' | 'timeout'>; stop: () => void } {
+  let settled = false
+  let unsubscribe: (() => void) | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let resolveDone: (status: 'completed' | 'timeout') => void = () => undefined
+  const done = new Promise<'completed' | 'timeout'>((resolve) => {
+    resolveDone = resolve
+  })
+  const finish = (status: 'completed' | 'timeout'): void => {
+    if (settled) return
+    settled = true
+    if (timer !== undefined) clearTimeout(timer)
+    unsubscribe?.()
+    resolveDone(status)
+  }
+  unsubscribe = eventBus.subscribe('mux', (frame) => {
+    if (frame.method !== 'session/event') return
+    const payload = frame.payload as { type?: string; sessionId?: string; event?: { type?: string } } | undefined
+    if (payload?.type !== 'session/event' || payload.sessionId !== sessionId) return
+    if (payload.event?.type === 'turn/end') finish('completed')
+  })
+  timer = setTimeout(() => finish('timeout'), timeoutMs)
+  return { done, stop: () => finish('timeout') }
+}
+
+/** 一次 `agent.task` 的结果（幂等回放用）：成功带 value，失败带 RpcFailure 的 code/message。 */
+type RemoteTaskOutcome =
+  | { readonly kind: 'value'; readonly value: Record<string, unknown> }
+  | { readonly kind: 'error'; readonly code: string; readonly message: string }
+
+/**
+ * C-1：幂等键存储。
+ *
+ * TTL 取 10 分钟——与远端任务超时同量级：调用方重试的窗口就是「超时后重发」，
+ * 超过 10 分钟的键再回放也没有意义（远端任务本身也不跨进程重启续跑）。
+ * 内存态，进程重启即失效。
+ */
+const REMOTE_TASK_REPLAY_TTL_MS = 600_000
+/** 容量上限：超过就从最旧的键开始淘汰（Map 保插入序）。 */
+const REMOTE_TASK_REPLAY_LIMIT = 200
+const remoteTaskOutcomes = new Map<string, { readonly at: number; readonly outcome: Promise<RemoteTaskOutcome> }>()
+
+function readRemoteTaskOutcome(requestId: string): Promise<RemoteTaskOutcome> | undefined {
+  const entry = remoteTaskOutcomes.get(requestId)
+  if (entry === undefined) return undefined
+  if (Date.now() - entry.at >= REMOTE_TASK_REPLAY_TTL_MS) {
+    remoteTaskOutcomes.delete(requestId)
+    return undefined
+  }
+  return entry.outcome
+}
+
+function writeRemoteTaskOutcome(requestId: string, outcome: Promise<RemoteTaskOutcome>): void {
+  remoteTaskOutcomes.set(requestId, { at: Date.now(), outcome })
+  while (remoteTaskOutcomes.size > REMOTE_TASK_REPLAY_LIMIT) {
+    const oldest = remoteTaskOutcomes.keys().next()
+    if (oldest.done === true || oldest.value === undefined) break
+    remoteTaskOutcomes.delete(oldest.value)
+  }
+}
+
+/** 回放：成功原样返回（标 `replayed`），失败按原 code/message 抛回。 */
+function settleRemoteTaskOutcome(outcome: RemoteTaskOutcome): Record<string, unknown> {
+  if (outcome.kind === 'error') throw new RpcFailure(outcome.code, outcome.message)
+  return { ...outcome.value, replayed: true }
+}
+
+/**
+ * C-1：`agent.task` 的服务端实现。
+ *
+ * 一次性会话：建 → 跑 → 删（`finally`）。跨机任务不该在服务端留下会话，
+ * 否则每次 A2A 调用都在远端堆一个永不回收的会话。
+ */
+async function runRemoteAgentTask(payload: any, sessions: SessionService): Promise<unknown> {
+  const prompt = String(payload?.prompt ?? '').trim()
+  if (prompt.length === 0) {
+    throw new RpcFailure('bad-request', 'prompt is required', { issues: ['prompt is required'] })
+  }
+  const context = typeof payload?.context === 'string' ? payload.context : ''
+  const requestId = typeof payload?.requestId === 'string' ? payload.requestId.trim() : ''
+  const declaredTools = Array.isArray(payload?.tools)
+    ? payload.tools.filter((item: unknown): item is string => typeof item === 'string' && item.trim().length > 0)
+    : undefined
+  const budgetTokens = typeof payload?.budget?.budgetTokens === 'number' ? payload.budget.budgetTokens : undefined
+  const budgetCost = typeof payload?.budget?.budgetCost === 'number' ? payload.budget.budgetCost : undefined
+
+  const execute = async (): Promise<Record<string, unknown>> => {
+    const created = sessions.create({ title: `远程任务：${prompt.slice(0, 40)}` })
+    const sessionId = created.sessionId
+    try {
+      const selection = sessions.currentSelection(sessionId)
+      if (selection === undefined) {
+        throw new RpcFailure('no-model', '服务端没有选中模型，无法执行远程任务', { issues: ['no model'] })
+      }
+      // tools → 子会话工具白名单。sessions 侧的白名单只决定「模型能看见哪些
+      // 工具」；执行期仍由 toolPermissions 的 checkExecutionGate 兜底。
+      if (declaredTools !== undefined) sessions.setSubagentCaps(sessionId, { tools: declaredTools })
+      if (budgetTokens !== undefined || budgetCost !== undefined) {
+        sessions.setBudget(sessionId, budgetTokens, budgetCost)
+      }
+      // 先订阅再 prompt：否则「回合已结束才订阅」会永久等到超时。
+      const watcher = watchTurnEnd(sessionId, REMOTE_TASK_TIMEOUT_MS)
+      try {
+        await sessions.prompt(sessionId, {
+          content: [{ type: 'text', text: context.length === 0 ? prompt : `${context}\n\n---\n\n${prompt}` }],
+        })
+      } catch (error) {
+        watcher.stop()
+        throw error
+      }
+      const status = await watcher.done
+      return { sessionId, status, text: sessions.finalText(sessionId) ?? '' }
+    } finally {
+      sessions.remove(sessionId)
+    }
+  }
+
+  if (requestId.length === 0) return execute()
+  const replay = readRemoteTaskOutcome(requestId)
+  if (replay !== undefined) return settleRemoteTaskOutcome(await replay)
+  let settle: (outcome: RemoteTaskOutcome) => void = () => undefined
+  const outcome = new Promise<RemoteTaskOutcome>((resolve) => {
+    settle = resolve
+  })
+  writeRemoteTaskOutcome(requestId, outcome)
+  try {
+    const value = await execute()
+    settle({ kind: 'value', value })
+    return value
+  } catch (error) {
+    const failure: RemoteTaskOutcome =
+      error instanceof RpcFailure
+        ? { kind: 'error', code: error.code, message: error.message }
+        : {
+            kind: 'error',
+            code: 'internal',
+            message: error instanceof Error ? error.message : String(error),
+          }
+    settle(failure)
+    throw error
+  }
+}
 
 export async function registerAllMethods(deps: {
   settings: SettingsService
@@ -248,6 +461,11 @@ export async function registerAllMethods(deps: {
   }
 
   registerMethods({
+    // P1：宿主斜杠命令（/compact /fork /plan /permission /help）与 @ 文件/会话引用候选。
+    ...chatProtocolMethods({ sessions, ...(settings === undefined ? {} : { settings }) }),
+    ...checkpointReviewMethods({ sessions }),
+    // B3：Needs Me 收件箱聚合 + 非阻塞提问跳过/转后台。
+    ...needsMeMethods({ sessions, plans: plans as never }),
     // ---------------------------------------------------------- host
     'host.describe': async () => ({
       version: HOST_VERSION,
@@ -262,7 +480,24 @@ export async function registerAllMethods(deps: {
     'host.pickDirectory': async () => ({ path: null }),
     'host.listDirectory': async (payload) => listDirectory(payload?.path),
     'host.createDirectory': async (payload) => createDirectory(payload?.path, payload?.name),
-    'host.openPath': async () => ({ opened: true }),
+    'host.openPath': async (payload) => {
+      const target = typeof payload === 'string' ? payload : payload?.path
+      try {
+        openPathWithSystem(String(target ?? ''))
+        return { opened: true }
+      } catch (error) {
+        throw new RpcFailure('bad-request', error instanceof Error ? error.message : String(error))
+      }
+    },
+    'host.revealPath': async (payload) => {
+      const target = typeof payload === 'string' ? payload : payload?.path
+      try {
+        revealPathWithSystem(String(target ?? ''))
+        return { revealed: true }
+      } catch (error) {
+        throw new RpcFailure('bad-request', error instanceof Error ? error.message : String(error))
+      }
+    },
 
     // ---------------------------------------------------------- audit
     // 安全相关动作的追加式审计（审批 / 权限 / 凭据 / 插件 / MCP）。
@@ -270,7 +505,8 @@ export async function registerAllMethods(deps: {
     'audit.list': async (payload) => {
       const limit = typeof payload?.limit === 'number' ? Math.max(1, Math.min(2000, payload.limit)) : 200
       const type = typeof payload?.type === 'string' ? payload.type : undefined
-      return { entries: auditLog.list(limit, type) }
+      const runId = typeof payload?.runId === 'string' && payload.runId.length > 0 ? payload.runId : undefined
+      return { entries: auditLog.list(limit, type, runId) }
     },
     'audit.export': async () => auditLog.exportWithChain(),
     // P0-6：哈希链校验。返回 ok / checked / brokenAt / reason。
@@ -283,9 +519,19 @@ export async function registerAllMethods(deps: {
     // ---------------------------------------------------------- 可观测性 / 评估
     'usage.list': async (payload) => listUsage({
       ...(typeof payload?.sessionId === 'string' ? { sessionId: payload.sessionId } : {}),
+      ...(typeof payload?.purpose === 'string' ? { purpose: payload.purpose as NonNullable<Parameters<typeof listUsage>[0]>['purpose'] } : {}),
       ...(typeof payload?.limit === 'number' ? { limit: payload.limit } : {}),
     }),
-    'usage.summary': async () => usageSummary(),
+    // L-9：支持按会话 / bot / 用途 / 模型 / 时间窗切片。
+    // 此前只返回全局汇总 —— 想知道「标题生成这个月花了多少」做不到。
+    'usage.summary': async (payload) => usageSummary({
+      ...(typeof payload?.sessionId === 'string' ? { sessionId: payload.sessionId } : {}),
+      ...(typeof payload?.botId === 'string' ? { botId: payload.botId } : {}),
+      ...(typeof payload?.purpose === 'string' ? { purpose: payload.purpose as NonNullable<Parameters<typeof usageSummary>[0]>['purpose'] } : {}),
+      ...(typeof payload?.model === 'string' ? { model: payload.model } : {}),
+      ...(typeof payload?.since === 'number' ? { since: payload.since } : {}),
+      ...(typeof payload?.until === 'number' ? { until: payload.until } : {}),
+    }),
     'metrics.snapshot': async () => metricsSnapshot(),
     'eval.list': async () => listEvalCases(),
     'eval.save': async (payload) => saveEvalCases(Array.isArray(payload?.cases) ? payload.cases : []),
@@ -310,6 +556,17 @@ export async function registerAllMethods(deps: {
     'modelCompare.run': async (payload) => {
       const prompt = String(payload?.prompt ?? '')
       const models = Array.isArray(payload?.models) ? payload.models : []
+      const rawJudge = payload?.judge as Record<string, unknown> | undefined
+      let judge: { mode: 'expect' | 'llm'; rubric?: string; judgeModel?: CompareModelRef } | undefined
+      if (rawJudge !== null && typeof rawJudge === 'object' && (rawJudge.mode === 'llm' || rawJudge.mode === 'expect')) {
+        const routeJudge = parseModelRoute(rawJudge.judgeModel)
+          ?? parseModelRoute(settings.value<{ title?: unknown }>('agent-model-routing').title)
+        judge = {
+          mode: rawJudge.mode,
+          ...(typeof rawJudge.rubric === 'string' ? { rubric: rawJudge.rubric } : {}),
+          ...(routeJudge !== undefined ? { judgeModel: { provider: routeJudge.provider, model: routeJudge.model } } : {}),
+        }
+      }
       return runModelCompare({
         prompt,
         models: models
@@ -318,7 +575,11 @@ export async function registerAllMethods(deps: {
             const record = item as Record<string, unknown>
             return { provider: String(record.provider ?? ''), model: String(record.model ?? '') }
           }),
-        runner: (provider, model, text) => runModel(llm, provider, model, text),
+        ...(typeof payload?.expect === 'string' ? { expect: payload.expect } : {}),
+        ...(typeof payload?.repeats === 'number' ? { repeats: payload.repeats } : {}),
+        ...(typeof payload?.timeoutMs === 'number' ? { timeoutMs: payload.timeoutMs } : {}),
+        ...(judge !== undefined ? { judge } : {}),
+        runner: (provider, model, text, opts) => runModel(llm, provider, model, text, 'compare', opts),
       })
     },
     'crash.list': async (payload) => listCrashes(typeof payload?.limit === 'number' ? payload.limit : 100),
@@ -349,7 +610,13 @@ export async function registerAllMethods(deps: {
       return { ...downloaded, staged: updater.stage(downloaded) }
     },
     'update.stage': async () => updater.status(),
-    'update.apply': async () => ({ applied: updater.status().restartRequired === true, restartRequired: true }),
+    // 服务端只负责 sidecar 包的下载/校验/暂存；桌面安装包替换由壳侧 electron-updater 执行，
+    // 这里不伪造「已安装成功」。
+    'update.apply': async () => ({
+      applied: false,
+      restartRequired: updater.status().restartRequired === true,
+      requiresShellInstall: true,
+    }),
     'update.rollback': async () => updater.rollback(),
     'update.status': async () => updater.status(),
     // P3-2：资源回执台账（技能 / MCP / 插件 / 模板 / 工具）。
@@ -357,15 +624,37 @@ export async function registerAllMethods(deps: {
       typeof payload?.kind === 'string' ? (payload.kind as ResourceKind) : undefined,
     ),
     'resource.get': async (payload) => ({ receipt: resources.get(String(payload?.id ?? '')) }),
-    'resource.record': async (payload) => resources.record({
-      id: String(payload?.id ?? ''),
-      kind: (typeof payload?.kind === 'string' ? payload.kind : 'plugin') as ResourceKind,
-      version: String(payload?.version ?? ''),
-      contentHash: String(payload?.contentHash ?? ''),
-      source: String(payload?.source ?? ''),
-      ...(typeof payload?.backupPath === 'string' ? { backupPath: payload.backupPath } : {}),
-      ...(typeof payload?.minClientVersion === 'string' ? { minClientVersion: payload.minClientVersion } : {}),
-    }),
+    'resource.record': async (payload) => {
+      const minClientVersion = typeof payload?.minClientVersion === 'string' ? payload.minClientVersion.trim() : ''
+      if (minClientVersion.length > 0) {
+        const current = HOST_VERSION
+        const incompatible =
+          semver.valid(minClientVersion) === null ||
+          (semver.valid(current) !== null && semver.lt(current, minClientVersion))
+        if (incompatible) {
+          auditLog.record({
+            type: 'resource.incompatible',
+            actor: 'user',
+            target: String(payload?.id ?? ''),
+            outcome: 'blocked',
+            data: { minClientVersion, currentVersion: current, kind: payload?.kind ?? 'plugin' },
+          })
+          throw new RpcFailure('resource-incompatible', '需要客户端 >= ' + minClientVersion + '，当前版本 ' + current, {
+            minClientVersion,
+            currentVersion: current,
+          })
+        }
+      }
+      return resources.record({
+        id: String(payload?.id ?? ''),
+        kind: (typeof payload?.kind === 'string' ? payload.kind : 'plugin') as ResourceKind,
+        version: String(payload?.version ?? ''),
+        contentHash: String(payload?.contentHash ?? ''),
+        source: String(payload?.source ?? ''),
+        ...(typeof payload?.backupPath === 'string' ? { backupPath: payload.backupPath } : {}),
+        ...(typeof payload?.minClientVersion === 'string' ? { minClientVersion: payload.minClientVersion } : {}),
+      })
+    },
     'resource.rollback': async (payload) => resources.rollback(String(payload?.id ?? '')),
     'resource.remove': async (payload) => ({ removed: resources.remove(String(payload?.id ?? '')) }),
     'resource.prune': async (payload) => resources.prune(typeof payload?.keep === 'number' ? payload.keep : 200),
@@ -376,6 +665,7 @@ export async function registerAllMethods(deps: {
     'backup.create': async (payload) => backupService().create({
       ...(typeof payload?.label === 'string' ? { label: payload.label } : {}),
       ...(payload?.includePlugins === true ? { includePlugins: true } : {}),
+      ...(payload?.includeCredentials === false ? { includeCredentials: false } : {}),
     }),
     'backup.list': async () => backupService().list(),
     'backup.restore': async (payload) => {
@@ -385,6 +675,7 @@ export async function registerAllMethods(deps: {
       }
       const result = backupService().restore(id.trim(), {
         ...(payload?.includePlugins === true ? { includePlugins: true } : {}),
+        ...(payload?.includeCredentials === false ? { includeCredentials: false } : {}),
       })
       // 恢复后重建 bot 域内存索引（bots / items / automations / connectors / rooms / workers）。
       try {
@@ -433,6 +724,7 @@ export async function registerAllMethods(deps: {
     'llm.providers': async () => ({ providers: llm.providers() }),
     'llm.models': async () => llm.models(),
     'llm.health': async () => llm.health(),
+    'llm.catalog.import': async (payload) => llm.importCatalogFromUrl(String(payload?.url ?? '')),
     'llm.discoverModels': async (payload, signal) => {
       const request = {
         settingsNs: String(payload?.settingsNs ?? ''),
@@ -466,6 +758,26 @@ export async function registerAllMethods(deps: {
     // ---------------------------------------------------------- workspaceFiles（预览器）
     // 会话工作区内的文件读取：相对路径按会话 cwd 解析，绝对路径原样使用。
     'workspaceFiles.stat': async (payload) => workspaceFileStat(fileCwd(sessions, payload?.sessionId), payload?.path),
+    // P2-2：代码块「保存为文件」——仅允许工作区根目录内、非只读档位、≤512KB 文本。
+    'workspaceFiles.write': async (payload) => {
+      const sessionId = String(payload?.sessionId ?? '')
+      const cwd = fileCwd(sessions, sessionId)
+      if (getSessionAccessMode(sessionId) === 'read-only') {
+        throw new RpcFailure('forbidden', '当前会话为只读权限档位，不能写入文件')
+      }
+      const root = path.resolve(cwd.length > 0 ? cwd : process.cwd())
+      const { absolute } = resolveSessionFile(root, payload?.path)
+      if (absolute !== root && !absolute.startsWith(root + path.sep)) {
+        throw new RpcFailure('bad-request', '只能写入当前会话工作区内的路径')
+      }
+      const content = String(payload?.content ?? '')
+      if (Buffer.byteLength(content, 'utf8') > 512 * 1024) {
+        throw new RpcFailure('bad-request', '代码内容超过 512KB 上限')
+      }
+      fs.mkdirSync(path.dirname(absolute), { recursive: true })
+      fs.writeFileSync(absolute, content, 'utf8')
+      return { path: absolute, bytes: Buffer.byteLength(content, 'utf8') }
+    },
     'workspaceFiles.list': async (payload) => workspaceFileList(fileCwd(sessions, payload?.sessionId), payload?.path),
     'workspaceFiles.tree': async (payload) => workspaceFileTree(fileCwd(sessions, payload?.sessionId), payload?.path),
     'workspaceFiles.diff': async (payload) => {
@@ -590,7 +902,34 @@ export async function registerAllMethods(deps: {
 
     // ---------------------------------------------------------- session
     'session.list': async (payload) => sessions.list(payload),
-    'session.search': async (payload) => sessions.search(String(payload?.query ?? '')),
+    'session.search': async (payload) =>
+      sessions.search(String(payload?.query ?? ''), {
+        ...(payload?.scope === 'title' || payload?.scope === 'fulltext' ? { scope: payload.scope } : {}),
+        ...(typeof payload?.cursor === 'string' ? { cursor: payload.cursor } : {}),
+        ...(typeof payload?.limit === 'number' ? { limit: payload.limit } : {}),
+        ...(typeof payload?.workspaceId === 'string' ? { workspaceId: payload.workspaceId } : {}),
+      }),
+    // G-7：跨会话全文索引重建（异常退出 / 检查点回滚后手动触发）。
+    'session.index.rebuild': async (payload) =>
+      sessions.rebuildSearchIndex(typeof payload?.sessionId === 'string' && payload.sessionId.length > 0 ? payload.sessionId : undefined),
+    // G-6：统一投影注册表快照 + 逐 key opt-out。
+    'session.projections': async (payload) => ({
+      keys: sessionProjections.visibleKeysForSession(String(payload?.sessionId ?? '')),
+      values: sessionProjections.snapshotFor(
+        String(payload?.sessionId ?? ''),
+        Array.isArray(payload?.keys) ? payload.keys.map(String) : undefined,
+      ),
+    }),
+    'session.projections.subscribe': async (payload) => {
+      sessionProjections.setSubscribedKeys(
+        payload?.keys === null || payload?.keys === undefined
+          ? null
+          : Array.isArray(payload.keys)
+            ? payload.keys.map(String)
+            : [],
+      )
+      return { keys: sessionProjections.getSubscribedKeys() }
+    },
     'session.create': async (payload) => {
       const input = (payload ?? {}) as Record<string, unknown>
       // 首次引导里选的默认工作区 / 角色：只在调用方没显式指定时生效。
@@ -646,14 +985,59 @@ export async function registerAllMethods(deps: {
     'session.history': async (payload) => sessions.history(String(payload?.sessionId ?? ''), {
       ...(typeof payload?.limit === 'number' ? { limit: payload.limit } : {}),
       ...(typeof payload?.sinceSeq === 'number' ? { sinceSeq: payload.sinceSeq } : {}),
+      // 官方客户端 doOpen / loadOlder 传的是 maxMessages / beforeSeq（分页契约）。
+      ...(typeof payload?.maxMessages === 'number' ? { maxMessages: payload.maxMessages } : {}),
+      ...(typeof payload?.beforeSeq === 'number' ? { beforeSeq: payload.beforeSeq } : {}),
+      ...(Array.isArray(payload?.projectionKeys) ? { projectionKeys: payload.projectionKeys.map(String) } : {}),
     }),
+    // 官方赞踩 Remote（ctx.remote.messageFeedback → POST /api/messageFeedback/list 等）。
+    // dsh-api-gateway 的 invoke() 发的是 `{ args: { request: {...} } }`（args 是按 wire 名
+    // 组织的对象），不是数组；同时兼容位置数组与直接 request 便于脚本/测试调用。
+    'messageFeedback/list': async (payload) => {
+      const request = feedbackRemoteRequest(payload)
+      return sessions.messageFeedbackList(String(request.sessionId ?? ''))
+    },
+    'messageFeedback/put': async (payload) => {
+      const request = feedbackRemoteRequest(payload)
+      const rating = request.rating === 'negative' ? 'negative' : 'positive'
+      return sessions.messageFeedbackPut({
+        sessionId: String(request.sessionId ?? ''),
+        messageId: String(request.messageId ?? ''),
+        rating,
+        ...(typeof request.note === 'string' ? { note: request.note } : {}),
+        ifVersion: typeof request.ifVersion === 'string' ? request.ifVersion : null,
+      })
+    },
+    'messageFeedback/delete': async (payload) => {
+      const request = feedbackRemoteRequest(payload)
+      return sessions.messageFeedbackDelete({
+        sessionId: String(request.sessionId ?? ''),
+        messageId: String(request.messageId ?? ''),
+        ifVersion: String(request.ifVersion ?? ''),
+      })
+    },
     'session.models': async (payload) => {
       const sessionId = String(payload?.sessionId ?? '')
+      if (sessionId.length === 0) throw new RpcFailure('bad-request', 'sessionId is required', { issues: ['sessionId is required'] })
+      // E-4 / 契约对齐：官方 sessionModelsValueSchema 要求 current 为非空 {provider, model}（不接受 null），
+      // 不存在的会话返回 session-not-found 业务错误（sessions.meta 内部抛 RpcFailure('session-not-found')）。
+      sessions.meta(sessionId)
       const catalog = llm.models()
-      const current = sessions.currentSelection(sessionId)
-      // 未选择模型时给 null（框架的「未选择」态），不能给 undefined（会被序列化丢掉）。
-      const routable = current !== undefined && catalog.groups.some((group) => group.id === current.provider)
-      return { current: current ?? null, routable, groups: catalog.groups, failures: catalog.failures }
+      let current = sessions.currentSelection(sessionId)
+      if (current === undefined) {
+        for (const group of catalog.groups) {
+          const first = group.models[0] as { id?: string } | undefined
+          if (first?.id !== undefined && first.id.length > 0) {
+            current = { provider: group.id, model: first.id }
+            break
+          }
+        }
+      }
+      if (current === undefined) {
+        throw new RpcFailure('no-model', '没有已登记的可用模型，无法返回模型选择', { sessionId })
+      }
+      const routable = catalog.groups.some((group) => group.id === current.provider)
+      return { current, routable, groups: catalog.groups, failures: catalog.failures }
     },
     'session.selectModel': async (payload) => sessions.selectModel(
       String(payload?.sessionId ?? ''),
@@ -678,6 +1062,13 @@ export async function registerAllMethods(deps: {
       ),
     }),
     'session.export': async (payload) => {
+      if (payload?.format === 'zip' || payload?.includeDescendants === true) {
+        const bundle = sessions.exportBundle(String(payload?.sessionId ?? ''), {
+          includeDescendants: payload?.includeDescendants === true,
+          format: payload?.format === 'md' ? 'md' : 'zip',
+        })
+        return { filename: bundle.filename, contentType: bundle.contentType, base64: bundle.body.toString('base64') }
+      }
       const format = payload?.format === 'json' ? 'json' : 'markdown'
       return sessions.export(String(payload?.sessionId ?? ''), format)
     },
@@ -698,11 +1089,23 @@ export async function registerAllMethods(deps: {
     'session.traceTree': async (payload) =>
       sessions.traceTree(String(payload?.sessionId ?? ''), typeof payload?.limit === 'number' ? payload.limit : 2_000),
     // P2-9：最近一回合的分段耗时（模型 / 工具 / 总计）。
-    'session.turnTiming': async (payload) => ({ timing: sessions.turnTimingOf(String(payload?.sessionId ?? '')) }),
+    'session.turnTiming': async (payload) => ({
+      timing: sessions.turnTimingFor(
+        String(payload?.sessionId ?? ''),
+        typeof payload?.turn === 'number' ? payload.turn : undefined,
+      ),
+    }),
     'session.editMessage': async (payload) =>
-      sessions.editMessage(String(payload?.sessionId ?? ''), String(payload?.content ?? '')),
+      sessions.editMessage(String(payload?.sessionId ?? ''), String(payload?.content ?? ''), {
+        ...(typeof payload?.messageId === 'string' ? { messageId: payload.messageId } : {}),
+        ...(typeof payload?.seq === 'number' ? { seq: payload.seq } : {}),
+      }),
     'session.rollbackToMessage': async (payload) =>
-      sessions.rollbackToMessage(String(payload?.sessionId ?? ''), Number(payload?.seq ?? 0)),
+      sessions.rollbackToMessage(
+        String(payload?.sessionId ?? ''),
+        Number(payload?.seq ?? 0),
+        payload?.exclusive === true,
+      ),
     // P3-40：框架的消息「分支」按钮会带 atSeq；之前 RPC 忽略它，永远整会话
     // 克隆。带上 atSeq 时走 forkAt，从该条消息处真正分叉。
     'session.fork': async (payload) => {
@@ -893,6 +1296,11 @@ export async function registerAllMethods(deps: {
     ),
     // P5-7：租户信息（进程级隔离；共享进程租户隔离未实现）。
     'tenant.info': async () => tenantInfo(),
+    'tenant.select': async (payload) =>
+      selectTenant({
+        ...(typeof payload?.id === 'string' ? { id: payload.id } : {}),
+        ...(payload?.limits !== null && typeof payload?.limits === 'object' ? { limits: payload.limits } : {}),
+      }),
     // P5-9：advisory 漏洞库同步 / 状态。未配置镜像时返回 no-source，不伪造成功。
     'advisory.sync': async (payload) => {
       const service = advisorySync ?? new AdvisorySyncService()
@@ -908,10 +1316,15 @@ export async function registerAllMethods(deps: {
     'session.checkpoints': async (payload) => sessions.checkpoints(String(payload?.sessionId ?? '')),
     'session.attachment': async (payload) => {
       const sessionId = String(payload?.sessionId ?? '')
+      // 官方 readAttachment 用 `{ sessionId, attachmentId }` 读图；写分支用 `data` 上传。
+      // 客户端 UNARY_VALUE_SCHEMAS 对两种调用都要求 sessionAttachmentValueSchema。
+      if (typeof payload?.attachmentId === 'string' && payload.attachmentId.length > 0 && payload.data === undefined) {
+        return sessions.readAttachment(sessionId, payload.attachmentId)
+      }
       const data = typeof payload?.data === 'string' ? payload.data : ''
       const name = typeof payload?.name === 'string' ? payload.name : undefined
       const mimeType = typeof payload?.mimeType === 'string' ? payload.mimeType : undefined
-      return sessions.attachment(sessionId, { data, ...(name === undefined ? {} : { name }), ...(mimeType === undefined ? {} : { mimeType }) })
+      return sessions.uploadAttachmentValue(sessionId, { data, ...(name === undefined ? {} : { name }), ...(mimeType === undefined ? {} : { mimeType }) })
     },
     'session.updateQueue': async (payload) => {
       // P0-3：框架的 QueueDock 通过这个 RPC 做编辑 / 撤回 / 逐条插话。之前是
@@ -1279,7 +1692,10 @@ export async function registerAllMethods(deps: {
     },
     'workflow.runs': async (payload) => workflows.listRuns(payload?.id === undefined ? undefined : String(payload.id)),
     'workflow.runGet': async (payload) => workflows.getRun(String(payload?.runId ?? '')),
-    'workflow.resume': async (payload) => workflows.resume(String(payload?.runId ?? '')),
+    'workflow.resume': async (payload) =>
+      payload?.decision !== undefined
+        ? workflows.resumeWithDecision(String(payload?.runId ?? ''), String(payload.decision))
+        : workflows.resume(String(payload?.runId ?? '')),
     'workflow.history': async (payload) => workflows.history(String(payload?.id ?? '')),
     'workflow.rollback': async (payload) =>
       workflows.rollback(String(payload?.id ?? ''), String(payload?.version ?? '')),
@@ -1310,36 +1726,11 @@ export async function registerAllMethods(deps: {
     }),
     'schedule.runNow': async (payload) => (scheduler as SchedulerService).runNow(String(payload?.id ?? '')),
 
-    // ---------------------------------------------------------- 远程 A2A（P4-8）
-    // 远端 agent 的任务入口：建一次性会话 → 跑完 → 返回最终文本。
-    // 协议故意做小（一个方法 / 一个 JSON 体 / bearer token），不做流式与取消。
-    'agent.task': async (payload) => {
-      const prompt = String(payload?.prompt ?? '').trim()
-      if (prompt.length === 0) {
-        throw new RpcFailure('bad-request', 'prompt is required', { issues: ['prompt is required'] })
-      }
-      const context = typeof payload?.context === 'string' ? payload.context : ''
-      const created = sessions.create({ title: `远程任务：${prompt.slice(0, 40)}` })
-      const sessionId = created.sessionId
-      const selection = sessions.currentSelection(sessionId)
-      if (selection === undefined) {
-        throw new RpcFailure('no-model', '服务端没有选中模型，无法执行远程任务', { issues: ['no model'] })
-      }
-      await sessions.prompt(sessionId, {
-        content: [{ type: 'text', text: context.length === 0 ? prompt : `${context}\n\n---\n\n${prompt}` }],
-      })
-      // 轮询等回合结束（最多 10 分钟）。
-      const deadline = Date.now() + 10 * 60_000
-      for (;;) {
-        const running = sessions.list().items.find((item) => item.sessionId === sessionId)?.running === true
-        if (!running) break
-        if (Date.now() >= deadline) {
-          return { sessionId, status: 'timeout', text: sessions.finalText(sessionId) ?? '' }
-        }
-        await new Promise((resolve) => setTimeout(resolve, 500))
-      }
-      return { sessionId, status: 'completed', text: sessions.finalText(sessionId) ?? '' }
-    },
+    // ---------------------------------------------------------- 远程 A2A（P4-8 / C-1）
+    // 远端 agent 的任务入口：建一次性会话 → 跑完 → 删会话 → 返回最终文本。
+    // 协议是 ClientRequest 信封（`{type:'client-request', rpcId, method, payload}`），
+    // 消费 `tools`（子会话工具白名单）、`budget`（预算）与 `requestId`（幂等键）。
+    'agent.task': async (payload) => runRemoteAgentTask(payload, sessions),
 
     // ---------------------------------------------------------- git 安全网（P0-3）
     // 工具面（git_status / git_diff / …）是给 agent 用的；这里给 UI 一份读面，
@@ -1965,6 +2356,22 @@ function workspaceFileStat(cwd: string, target: unknown): Record<string, unknown
 }
 
 /** 列目录（右侧面板「工作区文件」页用）。目录不存在回空列表，不报错。 */
+/** 兼容 dsh-api-gateway 的 `{ args: { request } }` wire 对象、位置数组与直接对象。 */
+function feedbackRemoteRequest(payload: any): Record<string, unknown> {
+  const args = payload?.args
+  if (args !== null && typeof args === 'object' && !Array.isArray(args)) {
+    const req = (args as Record<string, unknown>).request
+    if (req !== null && typeof req === 'object') return req as Record<string, unknown>
+  }
+  if (Array.isArray(args) && args[0] !== null && typeof args[0] === 'object') {
+    return args[0] as Record<string, unknown>
+  }
+  if (payload?.request !== null && typeof payload?.request === 'object') {
+    return payload.request as Record<string, unknown>
+  }
+  return (payload ?? {}) as Record<string, unknown>
+}
+
 function workspaceFileTree(cwd: string, target: unknown): Record<string, unknown> {
   const { absolute } = resolveSessionFile(cwd, target)
   const root = path.resolve(absolute)

@@ -27,14 +27,31 @@ function leaf(text: string): Element | undefined {
   )
 }
 
+function firstLeaf(labels: readonly string[]): Element | undefined {
+  for (const label of labels) {
+    const found = leaf(label)
+    if (found !== undefined) return found
+  }
+  return undefined
+}
+
+function sectionLabels(section: string): string[] {
+  const normalized = section.trim().toLowerCase()
+  if (normalized === 'system' || section === '系统') return ['系统', 'System']
+  if (normalized === 'model' || normalized === 'models' || section === '模型') return ['模型', 'Model', 'Models']
+  return [section]
+}
+
 export function openWexoraSettings(section?: string): void {
-  if (leaf('设置') === undefined) return
-  fire(leaf('设置'), {})
-  if (section === undefined) return
-  // 设置面板是异步打开的，轮询等目标分区出现再点。
+  const trigger = firstLeaf(['设置', 'Settings'])
+  if (trigger === undefined) return
+  fire(trigger, {})
+  if (section === undefined || section.trim() === '') return
+  const labels = sectionLabels(section)
+  // 设置面板是异步打开的，轮询等目标分区出现再点；兼容中英文界面与 'system' 语义键。
   const deadline = Date.now() + 4000
   const tick = (): void => {
-    const target = leaf(section)
+    const target = firstLeaf(labels)
     if (target !== undefined) {
       fire(target, {})
       return

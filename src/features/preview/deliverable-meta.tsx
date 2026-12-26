@@ -5,6 +5,7 @@
  * 「是什么类型的文件、该显示什么图标、多大」集中在一处，避免两处渲染各写一套。
  */
 
+import { WEXORA_PREVIEW_NS } from './locales'
 import * as P from '@deepseek-ai/dsh-client-ui-primitives'
 
 /** 交付物大类：决定图标与标签。 */
@@ -44,13 +45,13 @@ export function kindOf(path: string): DeliverableKind {
 
 /** 大类 → 中文标签（卡片右上角的类型标签）。 */
 export const KIND_LABELS: Record<DeliverableKind, string> = {
-  image: '图片',
-  document: '文档',
-  code: '代码',
-  sheet: '表格',
-  slides: '演示',
+  image: 'image',
+  document: 'document',
+  code: 'code',
+  sheet: 'spreadsheet',
+  slides: 'slides',
   pdf: 'PDF',
-  other: '文件',
+  other: 'file',
 }
 
 /** 大类 → 图标（未指定时用通用的编辑图标）。 */

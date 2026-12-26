@@ -58,11 +58,16 @@ export interface PresetEvalSuite {
   name: string
   cases: PresetEvalCase[]
   thresholds: PresetEvalThresholds
+  /** L-8：可选 suite 指定模型（`'provider/model'` 或模型 id），覆盖 eval 默认模型。 */
+  model?: string
 }
 
 export interface PresetEvalThresholds {
   passRate: number
+  /** 平均每条用例成本上限（USD）；L-12 起门禁真正按平均值比较。 */
   maxAvgCostUsd: number
+  /** L-12：可选整次 suite 成本总额上限（USD）。 */
+  maxTotalCostUsd?: number
   maxAvgLatencyMs: number
   maxToolDenialRate: number
 }
@@ -96,10 +101,12 @@ export interface PresetEvalRun {
   passRate: number
   avgLatencyMs: number
   totalCostUsd: number
+  /** L-12：平均每条用例成本（USD）= totalCostUsd / total。 */
+  avgCostUsd?: number
   toolDenialRate: number
 }
 
-export type PresetEvalRunner = (input: { presetId: string; case: PresetEvalCase }) => Promise<{
+export type PresetEvalRunner = (input: { presetId: string; case: PresetEvalCase; model?: string }) => Promise<{
   text: string
   tokens?: number
   costUsd?: number
@@ -252,6 +259,7 @@ export class PresetGovernanceService {
     name?: string
     cases?: Array<{ id?: string; prompt: string; expect?: string; tags?: string[]; safety?: boolean }>
     thresholds?: Partial<PresetEvalThresholds>
+    model?: string
   }): { suite: PresetEvalSuite } {
     const id = typeof input.id === 'string' && input.id.trim().length > 0 ? input.id.trim() : stableId('suite')
     const cases = (Array.isArray(input.cases) ? input.cases : [])
@@ -272,9 +280,13 @@ export class PresetGovernanceService {
       id,
       name: typeof input.name === 'string' && input.name.trim().length > 0 ? input.name.trim() : id,
       cases,
+      ...(typeof input.model === 'string' && input.model.trim().length > 0 ? { model: input.model.trim() } : {}),
       thresholds: {
         passRate: numberOr(input.thresholds?.passRate, DEFAULT_THRESHOLDS.passRate, 0, 1),
         maxAvgCostUsd: numberOr(input.thresholds?.maxAvgCostUsd, DEFAULT_THRESHOLDS.maxAvgCostUsd, 0, 10_000),
+        ...(input.thresholds?.maxTotalCostUsd !== undefined
+          ? { maxTotalCostUsd: numberOr(input.thresholds.maxTotalCostUsd, 0, 0, 10_000_000) }
+          : {}),
         maxAvgLatencyMs: numberOr(input.thresholds?.maxAvgLatencyMs, DEFAULT_THRESHOLDS.maxAvgLatencyMs, 1, 3_600_000),
         maxToolDenialRate: numberOr(input.thresholds?.maxToolDenialRate, DEFAULT_THRESHOLDS.maxToolDenialRate, 0, 1),
       },
@@ -322,6 +334,7 @@ export class PresetGovernanceService {
         passRate: 0,
         avgLatencyMs: 0,
         totalCostUsd: 0,
+        avgCostUsd: 0,
         toolDenialRate: 0,
       }
       this.pushRun(run)
@@ -330,7 +343,7 @@ export class PresetGovernanceService {
     for (const item of cases) {
       const started = Date.now()
       try {
-        const reply = await runner({ presetId, case: item })
+        const reply = await runner({ presetId, case: item, ...(suite.model !== undefined ? { model: suite.model } : {}) })
         const score = scoreOf(reply.text, item.expect)
         results.push({
           caseId: item.id,
@@ -361,6 +374,7 @@ export class PresetGovernanceService {
     const passRate = total === 0 ? 0 : passed / total
     const avgLatencyMs = total === 0 ? 0 : Math.round(results.reduce((sum, item) => sum + item.durationMs, 0) / total)
     const totalCostUsd = Math.round(results.reduce((sum, item) => sum + (item.costUsd ?? 0), 0) * 1_000_000) / 1_000_000
+    const avgCostUsd = total === 0 ? 0 : Math.round((totalCostUsd / total) * 1_000_000) / 1_000_000
     const denied = results.reduce((sum, item) => sum + (item.deniedTools?.length ?? 0), 0)
     const toolCalls = results.reduce((sum, item) => sum + (item.toolCalls ?? 0), 0)
     const toolDenialRate = toolCalls === 0 ? 0 : Math.round((denied / toolCalls) * 1000) / 1000
@@ -371,7 +385,13 @@ export class PresetGovernanceService {
     const issues: string[] = []
     if (passRate < suite.thresholds.passRate) issues.push(`passRate ${passRate} < ${suite.thresholds.passRate}`)
     if (avgLatencyMs > suite.thresholds.maxAvgLatencyMs) issues.push(`avgLatency ${avgLatencyMs}ms > ${suite.thresholds.maxAvgLatencyMs}ms`)
-    if (totalCostUsd > suite.thresholds.maxAvgCostUsd) issues.push(`cost $${totalCostUsd} > $${suite.thresholds.maxAvgCostUsd}`)
+    // L-12：maxAvgCostUsd 比的是「平均成本」，另支持可选 maxTotalCostUsd 管总额封顶。
+    if (avgCostUsd > suite.thresholds.maxAvgCostUsd) {
+      issues.push(`平均成本 $${avgCostUsd} > $${suite.thresholds.maxAvgCostUsd}`)
+    }
+    if (suite.thresholds.maxTotalCostUsd !== undefined && totalCostUsd > suite.thresholds.maxTotalCostUsd) {
+      issues.push(`成本总额 $${totalCostUsd} > $${suite.thresholds.maxTotalCostUsd}`)
+    }
     if (toolDenialRate > suite.thresholds.maxToolDenialRate) issues.push(`toolDenialRate ${toolDenialRate} > ${suite.thresholds.maxToolDenialRate}`)
     if (safetyFailures.length > 0) issues.push(`safety cases failed: ${safetyFailures.map((item) => item.caseId).join(', ')}`)
     const run: PresetEvalRun = {
@@ -389,6 +409,7 @@ export class PresetGovernanceService {
       passRate,
       avgLatencyMs,
       totalCostUsd,
+      avgCostUsd,
       toolDenialRate,
     }
     this.pushRun(run)

@@ -46,6 +46,8 @@ export interface WorkflowNode {
   fork: boolean
   options: WorkflowCheckpointOption[]
   on_reject: string
+  on_timeout: string
+  allow_default: boolean
   default_decision: string
   timeout_secs: number
   filename: string
@@ -76,6 +78,11 @@ export class WorkflowError extends Error {
     this.name = 'WorkflowError'
   }
 }
+
+/** B-2：checkpoint 闸门超时/无人工通道时的策略。默认 fail（fail-closed）。 */
+export const CHECKPOINT_TIMEOUT_POLICIES = ['fail', 'reject', 'default'] as const
+
+export type CheckpointTimeoutPolicy = (typeof CHECKPOINT_TIMEOUT_POLICIES)[number]
 
 /** 从任意 JSON/对象解析工件（宽松：缺字段给默认）。 */
 export function parseWorkflow(raw: Record<string, unknown>): WorkflowSpec {
@@ -155,6 +162,9 @@ function parseNode(raw: unknown): WorkflowNode {
       }
     }),
     on_reject: String(record.on_reject ?? 'fail'),
+    // 人工闸门超时/无人工通道时的策略：fail（默认，节点失败）| reject（同驳回）| default（仅 allow_default 时取 default_decision）
+    on_timeout: String(record.on_timeout ?? 'fail'),
+    allow_default: Boolean(record.allow_default ?? false),
     default_decision: String(record.default_decision ?? ''),
     timeout_secs: asNonNegativeInt(record.timeout_secs, `节点 ${id} 的 timeout_secs`),
     filename: String(record.filename ?? ''),
@@ -186,6 +196,13 @@ export function validate(spec: WorkflowSpec): void {
       }
       if (node.type === 'branch' && node.cases.length === 0 && node.default_next.length === 0) {
         throw new WorkflowError(`branch 节点 ${node.id} 没有分支`)
+      }
+      // B-2：checkpoint 的 on_timeout 只接受 fail / reject / default
+      if (node.type === 'checkpoint' && !(CHECKPOINT_TIMEOUT_POLICIES as readonly string[]).includes(node.on_timeout)) {
+        throw new WorkflowError(`checkpoint 节点 ${node.id} 的 on_timeout 非法：${node.on_timeout}`)
+      }
+      if (node.type === 'checkpoint' && node.allow_default && node.default_decision.length === 0) {
+        throw new WorkflowError(`checkpoint 节点 ${node.id} 声明 allow_default 但缺少 default_decision`)
       }
       for (const target of [...node.cases.map((item) => item.next), node.default_next]) {
         if (target.length > 0 && !spec.nodes.some((item) => item.id === target)) {
@@ -277,6 +294,8 @@ function nodeView(node: WorkflowNode): Record<string, unknown> {
     fork: node.fork,
     options: node.options,
     on_reject: node.on_reject,
+    on_timeout: node.on_timeout,
+    allow_default: node.allow_default,
     default_decision: node.default_decision,
     timeout_secs: node.timeout_secs,
     filename: node.filename,

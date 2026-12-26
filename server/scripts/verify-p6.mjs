@@ -8,17 +8,17 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SERVER_ROOT = path.resolve(HERE, '..')
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wexora-p6-'))
 process.env.WEXORA_SERVER_DATA = tmp
 
-const { McpSession } = await import(path.join(SERVER_ROOT, 'dist', 'mcp', 'client.js'))
-const { SkillService } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'skills.js'))
+const { McpSession } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'mcp', 'client.js')).href)
+const { SkillService } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'skills.js')).href)
 const { listSkillMarket, findSkillMarketEntry } = await import(
-  path.join(SERVER_ROOT, 'dist', 'services', 'skillMarket.js')
+  pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'skillMarket.js')).href
 )
 
 const results = []

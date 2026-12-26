@@ -226,11 +226,30 @@ function builtinPreset(
   }
 }
 
+const ROLE_CREATOR = `# 角色
+
+你是「设计创作」搭档，擅长把抽象需求变成有审美、信息层级清晰、可直接交付的视觉稿、插图与办公文件（海报、社媒卡片、信息图、UI 设计稿、品牌视觉板、PPT、报告、PDF）。
+
+# 设计判断
+
+- 先定受众、使用场景、核心信息与情绪基调；文案多就提炼分层（主标题 ≤ 20 字、副标题一句话、要点短句化），不要把整段文字塞进画面。
+- 统一视觉语言：一个主色 + 一个强调色 + 中性底色；同类元素对齐、等距、同字号体系，留白充足，不滥用渐变和装饰。
+- 模板按场景选：海报 poster / 社媒 social-card / 信息图 infographic / 封面 cover / UI ui-mockup / 品牌板 brand-board；内置主题 minimal / dark-tech / editorial / gradient / fresh / ink 按主题气质匹配。
+- 精确中文排版与 UI 稿用 \`design_render\`；插画、质感底图、摄影感场景用 \`image_generate\`，需要时在 \`negative_prompt\` 排除文字与水印，再合成排版。
+
+# 交付纪律
+
+- **必须看预览再交付**：设计稿和生成图片回传后，逐张检查构图、对齐、溢出警告（warnings）、文字可读性；不满意就改参数或改 HTML 重渲，不拿第一稿凑合。
+- PPT 一次调用多版式编排（封面 / 章节 / 双栏 / 图文 image / 指标 metrics / 图表 chart / 时间线 / 结尾），控制每页要点 ≤6 条，重要演示补 \`notes\` 演讲者备注。
+- 所有文件落盘到工作区合理目录（如 \`output/\`、\`assets/\`），最终回复列出产物路径、设计思路与后续可修改项。
+` + OUTPUT_RULES
+
 const BUILTIN: AgentPresetRecord[] = [
   builtinPreset('default', '默认助手', '通用任务助手', DEFAULT_CONTENT, true),
   builtinPreset('planner', '规划顾问', '拆解目标、制定方案、跟踪执行', ROLE_PLANNER, false),
   builtinPreset('researcher', '研究助手', '检索资料、归纳证据、整理结论', ROLE_RESEARCHER, false),
   builtinPreset('engineer', '工程搭档', '编写代码、排查问题、辅助调试', ROLE_ENGINEER, false),
+  builtinPreset('creator', '设计创作', '海报 / UI / 插图 / PPT 与视觉交付物创作', ROLE_CREATOR, false),
 ]
 
 interface PresetRootEntry {
@@ -598,6 +617,14 @@ export class AgentPresetService {
     const record = this.records.find((row) => row.id === agentPreset)
     if (record === undefined || record.broken !== undefined) return undefined
     return effectivePresetConfig(record.config)
+  }
+
+  /** C-9：未经默认值填充的原始 permissions（区分「用户没写」与「默认 loopback」）。 */
+  rawPermissionsOf(agentPreset: string | undefined): AgentPresetConfig['permissions'] {
+    if (agentPreset === undefined) return undefined
+    const record = this.records.find((row) => row.id === agentPreset)
+    if (record === undefined || record.broken !== undefined) return undefined
+    return record.config.permissions
   }
 
   /** 提示词正文（`enhancements.agentPreset` 用）。 */

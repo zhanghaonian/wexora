@@ -69,6 +69,12 @@ function newQueueId(): string {
 export class SessionQueue {
   private items: QueueItem[] = []
   private readonly paused = new Map<string, { reason?: string; at: number }>()
+  /**
+   * C-6：本次 `load()` 里被从 `starting` 收束回 `pending` 的项（按原队列顺序）。
+   * 供 `SessionService` 在构造末尾补发 `session/queue-requeued` 事件，让客户端
+   * 知道这条消息「重新排队」而不是重复入队。
+   */
+  private readonly requeued: QueueItem[] = []
 
   constructor(private readonly file: string) {
     this.load()
@@ -78,6 +84,23 @@ export class SessionQueue {
     try {
       const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8')) as QueueFile
       this.items = Array.isArray(parsed.items) ? parsed.items.filter((item) => item !== null && typeof item === 'object') : []
+      // 上次进程在 claim 后、complete/fail 前崩溃时，项会停在 starting：
+      // claim 只认 pending，update/remove 也只认 pending，会永久卡死（C-6）。
+      // 重启时收束回 pending，让用户可编辑/撤回，也可通过继续派发执行。
+      let normalized = false
+      for (const item of this.items) {
+        if (item.status === 'starting') {
+          item.status = 'pending'
+          item.updatedAt = Date.now()
+          this.requeued.push(item)
+          normalized = true
+        }
+        if (typeof item.requestId !== 'string' || item.requestId.length === 0) {
+          item.requestId = item.id
+          normalized = true
+        }
+      }
+      if (normalized) this.persist()
       this.paused.clear()
       for (const [sessionId, value] of Object.entries(parsed.paused ?? {})) {
         if (value !== null && typeof value === 'object') {
@@ -144,9 +167,16 @@ export class SessionQueue {
   }
 
   /** 撤回尚未领取的项。 */
-  remove(sessionId: string, id: string): boolean {
-    const index = this.items.findIndex((row) => row.id === id && row.sessionId === sessionId && row.status === 'pending')
-    if (index < 0) return false
+  remove(sessionId: string, id: string, options?: { allowStarting?: boolean }): boolean {
+    const item = this.items.find((row) => row.id === id && row.sessionId === sessionId)
+    if (item === undefined) return false
+    if (item.status !== 'pending') {
+      // C-6：`starting` 正常由在途回合收尾时 complete/fail 收束。仅当会话当前
+      // 没有 in-flight 回合（即这个 starting 不可能再被收束）时才允许撤回，
+      // 避免「看得见、动不了」的孤儿项。
+      if (!(item.status === 'starting' && options?.allowStarting === true)) return false
+    }
+    const index = this.items.indexOf(item)
     this.items.splice(index, 1)
     this.persist()
     return true
@@ -179,6 +209,16 @@ export class SessionQueue {
 
   isPaused(sessionId: string): boolean {
     return this.paused.has(sessionId)
+  }
+
+  /** C-6：本次启动被收束回 pending 的项（构造后读一次，用于补发事件）。 */
+  takeRequeued(): QueueItem[] {
+    return this.requeued.splice(0, this.requeued.length)
+  }
+
+  /** C-6：当前有 pending 项的会话集合（启动恢复时逐个补派发）。 */
+  pendingSessionIds(): string[] {
+    return [...new Set(this.items.filter((item) => item.status === 'pending').map((item) => item.sessionId))]
   }
 
   /** 领取队首 pending 项（标记 starting）。 */

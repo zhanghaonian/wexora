@@ -142,6 +142,10 @@ try {
 
   write('m1.ts', 'one\n')
   write('m2.ts', 'two\n')
+  // G-5：apply_patch / write_file 现在要求「先观测再写」（否则 FS_NOT_OBSERVED）。
+  // 这里模拟模型的真实流程：先 read_file，再打补丁。
+  await registry.run('read_file', { path: 'm1.ts' })
+  await registry.run('read_file', { path: 'm2.ts' })
   const patchResult = await registry.run('apply_patch', {
     edits: [
       { path: 'm1.ts', old_string: 'one', new_string: 'ONE' },

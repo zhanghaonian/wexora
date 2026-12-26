@@ -1,17 +1,30 @@
 /**
- * 设置面板 · 系统（P3-8 / P3-9 / P3-10）。
+ * 设置面板 · 系统。
  *
- *   - 系统通知：长任务完成 / 审批待处理时弹系统通知（仅窗口不在前台时）；
- *   - 开机自启：写入 Windows 登录项（`app.setLoginItemSettings`）；
- *   - 版本更新：electron-updater + GitHub Releases（源在打包期写入
- *     `resources/app-update.yml`）。
- *
- * 布局走原生设置页语言：两行「开关型」设置项 + 一张独立的版本更新卡，
- * 克制留白、统一 `--wx-*` token，明暗自适应。错误文本做友好化兜底，
- * 绝不把 `ENOENT: ...app-update.yml` 这类底层路径裸奔到界面上。
+ *   - 系统通知：主进程持久化总开关 + 分类 / 声音 / 前台提醒 / 免打扰时段 + 一键跳转系统通知权限；
+ *   - 开机自启：写入登录项（openAsHidden）；
+ *   - 版本更新：electron-updater + GitHub Releases，自动检查 / 自动下载 / 退出时安装 /
+ *     静默安装 / 正式或预览通道可配，下载进度含速度与取消，错误按类别本地化。
  */
+import { translate, useT } from '../i18n-bridge'
+import { WEXORA_CHAT_NS } from './locales'
 import React from 'react'
-import { notificationsEnabled, notify, setNotificationsEnabled } from './notify'
+import {
+  getNotificationSettingsSnapshot,
+  notify,
+  subscribeNotificationSettings,
+  updateNotificationSettings,
+  type NotificationCategory,
+  type NotificationSettings,
+  type NotificationSettingsPatch,
+} from './notify'
+import {
+  DEFAULT_UPDATE_SETTINGS,
+  classifyUpdateError,
+  type UpdateErrorKind,
+  type UpdateSettings,
+  type UpdateSettingsPatch,
+} from '../../../shell/src/update-policy'
 
 const REPO_URL = 'https://github.com/zhanghaonian/wexora'
 const RELEASES_URL = `${REPO_URL}/releases`
@@ -28,14 +41,21 @@ interface UpdateState {
     | 'not-available'
     | 'downloading'
     | 'downloaded'
+    | 'installing'
     | 'error'
   currentVersion: string
   version?: string
   notes?: string
+  releaseDate?: string
   percent?: number
   received?: number
   total?: number
+  bytesPerSecond?: number
   error?: string
+  backgroundError?: string
+  lastCheckedAt?: number
+  settings?: UpdateSettings
+  rollbackNotice?: { rapidExits: number; previousVersion?: string; releasesUrl: string }
 }
 
 interface UpdateBridge {
@@ -43,16 +63,28 @@ interface UpdateBridge {
   getUpdateState?: () => Promise<UpdateState>
   checkUpdate?: () => Promise<UpdateState>
   downloadUpdate?: () => Promise<UpdateState>
-  installUpdate?: () => void
+  cancelUpdateDownload?: () => Promise<UpdateState>
+  setUpdateSettings?: (patch: UpdateSettingsPatch) => Promise<UpdateState>
+  installUpdate?: () => Promise<UpdateState>
   onUpdateState?: (callback: (state: UpdateState) => void) => () => void
+  getNotificationStatus?: () => Promise<{
+    supported: boolean
+    canOpenSystemSettings: boolean
+    settings: NotificationSettings
+  }>
+  openSystemNotificationSettings?: () => Promise<boolean>
+}
+
+function shellBridge(): (UpdateBridge & { setLoginItem?: (v: boolean) => Promise<boolean>; getLoginItem?: () => Promise<boolean>; notify?: unknown }) | undefined {
+  return typeof window === 'undefined' ? undefined : (window as unknown as { wexora?: UpdateBridge & { setLoginItem?: (v: boolean) => Promise<boolean>; getLoginItem?: () => Promise<boolean>; notify?: unknown } }).wexora
 }
 
 function updateBridge(): UpdateBridge {
-  return (typeof window === 'undefined' ? undefined : (window as unknown as { wexora?: UpdateBridge }).wexora) ?? {}
+  return shellBridge() ?? {}
 }
 
 function formatBytes(bytes: number | undefined): string {
-  if (bytes === undefined || bytes <= 0) return ''
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) return ''
   const units = ['B', 'KB', 'MB', 'GB']
   let value = bytes
   let unit = 0
@@ -63,29 +95,29 @@ function formatBytes(bytes: number | undefined): string {
   return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`
 }
 
-/** 前端兜底：把底层报错转成用户可读的一句话。 */
-function friendlyError(raw: string): string {
-  if (!raw) return ''
-  if (/ENOENT|app-update\.ya?ml|no such file|could not find/i.test(raw)) {
-    return '当前为解包或开发环境，不含更新配置；请使用正式安装包以启用自动更新。'
+function formatTime(timestamp: number | undefined): string {
+  if (timestamp === undefined || !Number.isFinite(timestamp)) return ''
+  try {
+    return new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  } catch {
+    return ''
   }
-  if (/ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|getaddrinfo|network|socket/i.test(raw)) {
-    return '无法连接更新服务器，请检查网络后重试。'
-  }
-  if (/404|Not Found/i.test(raw)) {
-    return '远端暂未找到发行包，请稍后再试或直接访问 GitHub Releases。'
-  }
-  return raw.length > 160 ? `${raw.slice(0, 160)}…` : raw
+}
+
+function formatReleaseDate(value: string | undefined): string {
+  if (value === undefined || value.trim() === '') return ''
+  const parsed = new Date(value)
+  return Number.isNaN(parsed.getTime()) ? value.slice(0, 10) : parsed.toLocaleDateString()
 }
 
 const SYS_CSS = `
-.wx-sys{display:flex;flex-direction:column;gap:18px;color:var(--wx-label-primary);max-width:640px;padding:4px 2px 8px}
-.wx-sys-head{display:flex;flex-direction:column;gap:3px}
-.wx-sys-title{margin:0;font-size:20px;line-height:28px;font-weight:650;letter-spacing:-.02em}
-.wx-sys-subtitle{margin:0;font-size:12.5px;line-height:18px;color:var(--wx-label-tertiary)}
-.wx-sys-group{border:1px solid var(--wx-border-l2);border-radius:14px;background:var(--wx-bg-layer-2);overflow:hidden}
-.wx-sys-row{display:flex;align-items:center;gap:14px;padding:15px 18px;min-width:0}
-.wx-sys-row+.wx-sys-row{border-top:1px solid var(--wx-border-l1)}
+.wx-sys{box-sizing:border-box;display:flex;flex-direction:column;gap:16px;color:var(--dsw-alias-label-primary,var(--wx-label-primary));width:100%;max-width:none;margin:0;padding:0}
+.wx-sys-head{display:flex;flex-direction:column;gap:4px;padding:0;margin:0}
+.wx-sys-title{margin:0;font-size:16px;line-height:24px;font-weight:500;letter-spacing:0}
+.wx-sys-subtitle{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,var(--wx-label-tertiary))}
+.wx-sys-group{box-sizing:border-box;width:100%;border:1px solid var(--dsw-alias-border-l1,var(--wx-border-l1));border-radius:12px;background:var(--dsw-alias-bg-layer-1,transparent);overflow:hidden}
+.wx-sys-row{display:flex;align-items:center;gap:14px;padding:14px 16px;min-width:0}
+.wx-sys-row+.wx-sys-row,.wx-sys-details+.wx-sys-row{border-top:1px solid var(--wx-border-l1)}
 .wx-sys-rowIcon{display:inline-flex;flex:none;align-items:center;justify-content:center;width:34px;height:34px;
   border-radius:10px;background:var(--wx-bg-layer-1);color:var(--wx-label-secondary)}
 .wx-sys-rowIcon[data-tone="green"]{color:var(--wx-success);background:color-mix(in srgb,var(--wx-success) 10%,transparent)}
@@ -93,7 +125,7 @@ const SYS_CSS = `
 .wx-sys-rowText{min-width:0;flex:1;display:flex;flex-direction:column;gap:2px}
 .wx-sys-rowTitle{font-size:13.5px;line-height:20px;font-weight:600}
 .wx-sys-rowDesc{font-size:12px;line-height:18px;color:var(--wx-label-tertiary)}
-.wx-sys-rowAside{display:inline-flex;align-items:center;gap:10px;flex:none}
+.wx-sys-rowAside{display:inline-flex;align-items:center;gap:10px;flex:none;flex-wrap:wrap;justify-content:flex-end}
 .wx-sys-textbtn{border:0;background:transparent;padding:4px 2px;color:var(--wx-state-business-primary);
   font:inherit;font-size:12px;line-height:18px;cursor:pointer;white-space:nowrap}
 .wx-sys-textbtn:hover:not(:disabled){text-decoration:underline}
@@ -103,10 +135,24 @@ const SYS_CSS = `
   display:inline-flex;align-items:center}
 .wx-sys-switch[data-on="true"]{background:var(--wx-success)}
 .wx-sys-switch:disabled{opacity:.45;cursor:default}
-.wx-sys-switchDot{width:20px;height:20px;border-radius:999px;background:var(--wx-bg-base,#fff);
+.wx-sys-switchDot{width:20px;height:20px;border-radius:999px;background:#fff;
   box-shadow:0 1px 2px rgba(0,0,0,.2);transition:transform .18s var(--wx-ease-in-out)}
 .wx-sys-switch[data-on="true"] .wx-sys-switchDot{transform:translateX(16px)}
-.wx-sys-update{display:flex;flex-direction:column;gap:16px;padding:18px}
+.wx-sys-details{border-top:1px solid var(--wx-border-l1)}
+.wx-sys-details>summary{list-style:none;cursor:pointer;padding:10px 16px;font-size:12px;font-weight:550;color:var(--wx-label-secondary);display:flex;align-items:center;justify-content:space-between;user-select:none}
+.wx-sys-details>summary::-webkit-details-marker{display:none}
+.wx-sys-details>summary::after{content:'›';font-size:15px;color:var(--wx-label-caption);transform:rotate(90deg);transition:transform .15s}
+.wx-sys-details:not([open])>summary::after{transform:rotate(0)}
+.wx-sys-prefbody{padding:0 16px 14px;display:flex;flex-direction:column;gap:10px}
+.wx-sys-catgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
+.wx-sys-catitem{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:9px;background:var(--wx-bg-layer-1);font-size:12px;color:var(--wx-label-primary)}
+.wx-sys-compactrow{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:12px;color:var(--wx-label-primary)}
+.wx-sys-compactrow small{display:block;color:var(--wx-label-tertiary);font-size:11px;line-height:16px;margin-top:2px}
+.wx-sys-timeinput{box-sizing:border-box;height:28px;padding:0 8px;border:1px solid var(--wx-border-l2);border-radius:7px;background:var(--wx-bg-base);color:var(--wx-label-primary);font:inherit;font-size:12px}
+.wx-sys-select{height:30px;padding:0 9px;border:1px solid var(--wx-border-l2);border-radius:8px;background:var(--wx-bg-base);color:var(--wx-label-primary);font:inherit;font-size:12px;cursor:pointer}
+.wx-sys-prefgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;padding-top:4px}
+.wx-sys-prefcell{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:10px;background:var(--wx-bg-layer-1);border:1px solid color-mix(in srgb,var(--wx-border-l1) 70%,transparent)}
+.wx-sys-update{display:flex;flex-direction:column;gap:14px;padding:14px 16px}
 .wx-sys-updateTop{display:flex;align-items:flex-start;gap:14px;min-width:0}
 .wx-sys-badge{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 9px;border-radius:999px;
   background:var(--wx-bg-layer-1);border:1px solid var(--wx-border-l2);color:var(--wx-label-secondary);
@@ -118,25 +164,29 @@ const SYS_CSS = `
 .wx-sys-state{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 10px;border-radius:999px;
   background:var(--wx-bg-layer-1);color:var(--wx-label-secondary);font-size:11.5px;white-space:nowrap;flex:none}
 .wx-sys-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.wx-sys-btn{box-sizing:border-box;height:32px;padding:0 15px;border:1px solid var(--wx-border-l2);border-radius:9px;
-  background:0 0;color:var(--wx-label-primary);font:inherit;font-size:12.5px;line-height:20px;cursor:pointer;
-  display:inline-flex;align-items:center;gap:7px;transition:background .15s,border-color .15s,transform .15s}
+.wx-sys-btn{box-sizing:border-box;height:32px;padding:0 15px;border:1px solid var(--wx-border-l2);border-radius:8px;
+  background:0 0;color:var(--wx-label-primary);font:inherit;font-size:12.5px;line-height:20px;cursor:pointer;text-decoration:none;
+  display:inline-flex;align-items:center;gap:7px;transition:background .15s,border-color .15s}
 .wx-sys-btn:hover:not(:disabled){background:var(--wx-interactive-bg-hover);border-color:var(--wx-border-l3)}
 .wx-sys-btn:disabled{opacity:.45;cursor:default}
 .wx-sys-btn[data-primary="true"]{border-color:var(--wx-button-primary-fill);background:var(--wx-button-primary-fill);
   color:var(--wx-label-primary-foreground);font-weight:550}
-.wx-sys-btn[data-primary="true"]:hover:not(:disabled){filter:brightness(1.06)}
+.wx-sys-btn[data-primary="true"]:hover:not(:disabled){filter:brightness(1.06);text-decoration:none}
 .wx-sys-btn svg{flex:none}
 .wx-sys-progress{height:5px;border-radius:999px;background:var(--wx-bg-layer-1);overflow:hidden}
 .wx-sys-progress>i{display:block;height:100%;background:var(--wx-state-business-primary);transition:width .2s ease}
+.wx-sys-notesLabel{font-size:12px;color:var(--wx-label-tertiary);margin:-4px 0 -8px}
 .wx-sys-notes{margin:0;padding:11px 13px;border-radius:10px;background:var(--wx-bg-layer-1);
-  color:var(--wx-label-secondary);font-size:12px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;
-  max-height:150px;overflow:auto}
+  color:var(--wx-label-secondary);font-size:12px;line-height:19px;white-space:pre-wrap;overflow-wrap:anywhere;
+  max-height:210px;overflow:auto;font-family:var(--wx-font-sans)}
 .wx-sys-error{margin:0;padding:9px 12px;border-radius:9px;background:color-mix(in srgb,var(--wx-error) 8%,transparent);
   border:1px solid color-mix(in srgb,var(--wx-error) 22%,transparent);color:var(--wx-error);
   font-size:12px;line-height:18px;overflow-wrap:anywhere}
+.wx-sys-warn{margin:0;padding:10px 12px;border-radius:9px;background:color-mix(in srgb,var(--wx-warn) 10%,transparent);
+  border:1px solid color-mix(in srgb,var(--wx-warn) 28%,transparent);color:var(--wx-label-primary);
+  font-size:12px;line-height:18px;display:flex;flex-direction:column;gap:8px}
 .wx-sys-hint{margin:0;color:var(--wx-label-tertiary);font-size:12px;line-height:18px}
-.wx-sys-links{display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding-top:13px;border-top:1px solid var(--wx-border-l1)}
+.wx-sys-links{display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding-top:12px;border-top:1px solid var(--wx-border-l1)}
 .wx-sys-links a{display:inline-flex;align-items:center;gap:4px;color:var(--wx-label-tertiary);font-size:12px;
   text-decoration:none;transition:color .15s}
 .wx-sys-links a:hover{color:var(--wx-state-business-primary)}
@@ -207,8 +257,23 @@ function Toggle(props: { on: boolean; disabled?: boolean; onClick: () => void; l
   )
 }
 
+const CATEGORY_LABEL_KEYS: Record<NotificationCategory, string> = {
+  approval: 'notifyCategoryApproval',
+  question: 'notifyCategoryQuestion',
+  turnComplete: 'notifyCategoryTurnComplete',
+  bot: 'notifyCategoryBot',
+  update: 'notifyCategoryUpdate',
+}
+
 export function SystemSection(): React.ReactNode {
-  const [enabled, setEnabled] = React.useState<boolean>(() => notificationsEnabled())
+  const tUi = useT(WEXORA_CHAT_NS)
+  const notifSettings = React.useSyncExternalStore(
+    subscribeNotificationSettings,
+    getNotificationSettingsSnapshot,
+    getNotificationSettingsSnapshot,
+  )
+  const [notifSupported, setNotifSupported] = React.useState(true)
+  const [canOpenSystemSettings, setCanOpenSystemSettings] = React.useState(false)
   const [loginItem, setLoginItem] = React.useState<boolean>(false)
   const [error, setError] = React.useState('')
   const [notice, setNotice] = React.useState('')
@@ -217,7 +282,18 @@ export function SystemSection(): React.ReactNode {
   const [update, setUpdate] = React.useState<UpdateState | null>(null)
 
   React.useEffect(() => {
-    const bridge = (window as unknown as { wexora?: { getLoginItem?: () => Promise<boolean> } }).wexora
+    const bridge = shellBridge()
+    if (bridge?.getNotificationStatus !== undefined) {
+      void bridge.getNotificationStatus().then(
+        (status) => {
+          setNotifSupported(status.supported)
+          setCanOpenSystemSettings(status.canOpenSystemSettings)
+        },
+        () => undefined,
+      )
+    } else if (bridge?.notify === undefined) {
+      setNotifSupported(false)
+    }
     if (bridge?.getLoginItem === undefined) return
     void bridge.getLoginItem().then(setLoginItem, () => undefined)
   }, [])
@@ -235,37 +311,59 @@ export function SystemSection(): React.ReactNode {
     return bridge.onUpdateState(setUpdate)
   }, [])
 
-  const toggleNotifications = (): void => {
-    const next = !enabled
-    setEnabled(next)
-    setNotificationsEnabled(next)
+  const updateErrorText = (raw: string): { message: string; detail: string } => {
+    if (!raw) return { message: '', detail: '' }
+    const classified = classifyUpdateError(raw)
+    const kind: UpdateErrorKind = classified.kind
+    const map: Record<UpdateErrorKind, string> = {
+      unsupported: translate(WEXORA_CHAT_NS, 'unpackedOrDevelopmentBuildWithout'),
+      network: translate(WEXORA_CHAT_NS, 'cannotReachUpdateServerCheck'),
+      'not-found': translate(WEXORA_CHAT_NS, 'noReleasePackageFoundRemotely'),
+      signature: tUi('updateSignatureError'),
+      checksum: tUi('updateChecksumError'),
+      disk: tUi('updateDiskError'),
+      busy: tUi('updateBusyError'),
+      generic: tUi('updateGenericError'),
+    }
+    return { message: map[kind], detail: classified.raw }
+  }
+
+  const saveNotificationPatch = (patch: NotificationSettingsPatch): void => {
     setNotice('')
+    void updateNotificationSettings(patch)
   }
 
   const testNotification = async (): Promise<void> => {
     setError('')
     setNotice('')
     try {
-      const sent = await notify({ title: 'Wexora', body: '这是一条测试通知。' })
-      setNotice(sent ? '已发送测试通知' : '通知未发出（可能已关闭或被系统拦截）')
+      // force=true：跳过前台抑制 / 免打扰时段，让用户点「测试」一定能看到效果。
+      const sent = await notify({
+        title: 'Wexora',
+        body: translate(WEXORA_CHAT_NS, 'thisIsATestNotification'),
+        category: 'update',
+        force: true,
+      })
+      if (sent) setNotice(tUi('testNotificationSent'))
+      else setError(tUi('testNotificationBlocked'))
     } catch (cause) {
-      setError(friendlyError(cause instanceof Error ? cause.message : String(cause)))
+      setError(friendlyInlineError(cause))
     }
   }
 
   const toggleLoginItem = async (): Promise<void> => {
     setError('')
     setNotice('')
-    const bridge = (window as unknown as { wexora?: { setLoginItem?: (v: boolean) => Promise<boolean> } }).wexora
+    const bridge = shellBridge()
     if (bridge?.setLoginItem === undefined) {
-      setError('当前环境不支持开机自启（浏览器 dev 模式）')
+      setError(translate(WEXORA_CHAT_NS, 'launchAtLoginIsNot'))
       return
     }
     try {
       const next = await bridge.setLoginItem(!loginItem)
       setLoginItem(next)
     } catch (cause) {
-      setError(friendlyError(cause instanceof Error ? cause.message : String(cause)))
+      setError(friendlyInlineError(cause))
     }
   }
 
@@ -274,13 +372,13 @@ export function SystemSection(): React.ReactNode {
     setNotice('')
     const bridge = updateBridge()
     if (bridge.checkUpdate === undefined) {
-      setError('当前环境不支持更新检查（浏览器 dev 模式）')
+      setError(translate(WEXORA_CHAT_NS, 'updateCheckIsNotSupported'))
       return
     }
     try {
       setUpdate(await bridge.checkUpdate())
     } catch (cause) {
-      setError(friendlyError(cause instanceof Error ? cause.message : String(cause)))
+      setError(friendlyInlineError(cause))
     }
   }
 
@@ -288,79 +386,208 @@ export function SystemSection(): React.ReactNode {
     setError('')
     const bridge = updateBridge()
     if (bridge.downloadUpdate === undefined) {
-      setError('当前环境不支持更新下载')
+      setError(translate(WEXORA_CHAT_NS, 'updateDownloadIsNotSupported'))
       return
     }
     try {
       setUpdate(await bridge.downloadUpdate())
     } catch (cause) {
-      setError(friendlyError(cause instanceof Error ? cause.message : String(cause)))
+      setError(friendlyInlineError(cause))
     }
   }
 
-  const installUpdate = (): void => {
+  const cancelDownload = async (): Promise<void> => {
+    const bridge = updateBridge()
+    if (bridge.cancelUpdateDownload === undefined) return
+    try {
+      setUpdate(await bridge.cancelUpdateDownload())
+    } catch (cause) {
+      setError(friendlyInlineError(cause))
+    }
+  }
+
+  const installUpdate = async (): Promise<void> => {
+    setError('')
     const bridge = updateBridge()
     if (bridge.installUpdate === undefined) {
-      setError('当前环境不支持安装更新')
+      setError(translate(WEXORA_CHAT_NS, 'installingUpdatesIsNotSupported'))
       return
     }
-    bridge.installUpdate()
+    try {
+      setUpdate(await bridge.installUpdate())
+    } catch (cause) {
+      setError(friendlyInlineError(cause))
+    }
+  }
+
+  const saveUpdateSettings = (patch: UpdateSettingsPatch): void => {
+    setError('')
+    const bridge = updateBridge()
+    if (bridge.setUpdateSettings === undefined) {
+      setError(translate(WEXORA_CHAT_NS, 'updateCheckIsNotSupported'))
+      return
+    }
+    void bridge.setUpdateSettings(patch).then(setUpdate, (cause: unknown) => setError(friendlyInlineError(cause)))
   }
 
   const phase = update?.phase ?? 'idle'
-  const busy = phase === 'checking' || phase === 'downloading'
-  const state =
+  const busy = phase === 'checking' || phase === 'downloading' || phase === 'installing'
+  const stateBadge =
     phase === 'checking'
-      ? { color: 'var(--wx-label-tertiary)', label: '检查中…' }
+      ? { color: 'var(--wx-label-tertiary)', label: tUi('checking') }
       : phase === 'available'
-        ? { color: 'var(--wx-warn)', label: `有新版本 ${update?.version ?? ''}` }
+        ? { color: 'var(--wx-warn)', label: `${tUi('newVersionBadge')} ${update?.version ?? ''}`.trim() }
         : phase === 'downloading'
-          ? { color: 'var(--wx-state-business-primary)', label: `下载中 ${Math.round(update?.percent ?? 0)}%` }
+          ? { color: 'var(--wx-state-business-primary)', label: `↓ ${Math.round(update?.percent ?? 0)}%` }
           : phase === 'downloaded'
-            ? { color: 'var(--wx-success)', label: '已下载' }
-            : phase === 'not-available'
-              ? { color: 'var(--wx-success)', label: '已是最新' }
-              : phase === 'unsupported'
-                ? { color: 'var(--wx-label-caption)', label: '未启用' }
-                : phase === 'error'
-                  ? { color: 'var(--wx-error)', label: '检查失败' }
-                  : { color: 'var(--wx-label-caption)', label: '' }
+            ? { color: 'var(--wx-success)', label: tUi('versionReadyBadge') }
+            : phase === 'installing'
+              ? { color: 'var(--wx-state-business-primary)', label: tUi('installingLabel') }
+              : phase === 'not-available'
+                ? { color: 'var(--wx-success)', label: tUi('upToDate') }
+                : phase === 'unsupported'
+                  ? { color: 'var(--wx-label-caption)', label: tUi('notEnabled') }
+                  : phase === 'error'
+                    ? { color: 'var(--wx-error)', label: tUi('checkFailed') }
+                    : { color: 'var(--wx-label-caption)', label: '' }
 
   const currentVersion = version.length > 0 ? version : update?.currentVersion ?? '—'
-  const updateError = friendlyError(update?.error ?? '')
+  const updateSettings = update?.settings ?? DEFAULT_UPDATE_SETTINGS
+  const mainErrorInfo = updateErrorText(update?.error ?? '')
+  const backgroundErrorInfo = updateErrorText(update?.backgroundError ?? '')
+  const percent = Math.min(100, Math.max(0, update?.percent ?? 0))
+  const lastChecked = formatTime(update?.lastCheckedAt)
+  const releaseDate = formatReleaseDate(update?.releaseDate)
 
   return (
     <div className="wx-sys">
       <style>{SYS_CSS}</style>
 
       <div className="wx-sys-head">
-        <h2 className="wx-sys-title">系统</h2>
-        <p className="wx-sys-subtitle">通知、开机自启与版本更新</p>
+        <h2 className="wx-sys-title">{tUi('system')}</h2>
+        <p className="wx-sys-subtitle">{tUi('notificationsLaunchAtLoginAnd')}</p>
       </div>
 
       <div className="wx-sys-group">
         <div className="wx-sys-row">
           <span className="wx-sys-rowIcon" data-tone="blue" aria-hidden="true"><BellIcon /></span>
           <div className="wx-sys-rowText">
-            <span className="wx-sys-rowTitle">系统通知</span>
-            <span className="wx-sys-rowDesc">审批待处理、长任务完成时提醒；窗口在前台时不弹</span>
+            <span className="wx-sys-rowTitle">{tUi('systemNotifications')}</span>
+            <span className="wx-sys-rowDesc">{tUi('notifyOnPendingApprovalsOr')}</span>
           </div>
           <div className="wx-sys-rowAside">
-            {enabled ? (
-              <button type="button" className="wx-sys-textbtn" onClick={() => void testNotification()}>测试</button>
+            {notifSettings.enabled && notifSupported ? (
+              <button type="button" className="wx-sys-textbtn" onClick={() => void testNotification()}>{tUi('test')}</button>
             ) : null}
-            <Toggle on={enabled} onClick={toggleNotifications} label="切换系统通知" />
+            {canOpenSystemSettings ? (
+              <button
+                type="button"
+                className="wx-sys-textbtn"
+                onClick={() => void shellBridge()?.openSystemNotificationSettings?.().catch(() => undefined)}
+              >
+                {tUi('openSystemNotificationSettings')}
+              </button>
+            ) : null}
+            <Toggle
+              on={notifSettings.enabled}
+              onClick={() => saveNotificationPatch({ enabled: !notifSettings.enabled })}
+              label={tUi('toggleSystemNotifications')}
+            />
           </div>
         </div>
+
+        {!notifSupported ? (
+          <div style={{ padding: '0 16px 12px' }}><p className="wx-sys-error">{tUi('notificationUnsupportedHint')}</p></div>
+        ) : null}
+
+        <details className="wx-sys-details">
+          <summary>{tUi('notificationPreferences')}</summary>
+          <div className="wx-sys-prefbody">
+            <div className="wx-sys-catgrid">
+              {(Object.keys(CATEGORY_LABEL_KEYS) as NotificationCategory[]).map((category) => (
+                <div className="wx-sys-catitem" key={category}>
+                  <span>{tUi(CATEGORY_LABEL_KEYS[category])}</span>
+                  <Toggle
+                    on={notifSettings.categories[category]}
+                    disabled={!notifSettings.enabled}
+                    onClick={() => saveNotificationPatch({ categories: { [category]: !notifSettings.categories[category] } })}
+                    label={tUi(CATEGORY_LABEL_KEYS[category])}
+                  />
+                </div>
+              ))}
+            </div>
+
+            <div className="wx-sys-compactrow">
+              <div>
+                <div>{tUi('notificationSound')}</div>
+                <small>{tUi('notificationSoundDesc')}</small>
+              </div>
+              <Toggle
+                on={notifSettings.sound}
+                disabled={!notifSettings.enabled}
+                onClick={() => saveNotificationPatch({ sound: !notifSettings.sound })}
+                label={tUi('notificationSound')}
+              />
+            </div>
+
+            <div className="wx-sys-compactrow">
+              <div>
+                <div>{tUi('notifyWhenFocusedLabel')}</div>
+                <small>{tUi('notifyWhenFocusedDesc')}</small>
+              </div>
+              <Toggle
+                on={notifSettings.notifyWhenFocused}
+                disabled={!notifSettings.enabled}
+                onClick={() => saveNotificationPatch({ notifyWhenFocused: !notifSettings.notifyWhenFocused })}
+                label={tUi('notifyWhenFocusedLabel')}
+              />
+            </div>
+
+            <div className="wx-sys-compactrow">
+              <div>
+                <div>{tUi('quietHoursLabel')}</div>
+                <small>{tUi('quietHoursDesc')}</small>
+              </div>
+              <div className="wx-sys-rowAside">
+                {notifSettings.quietHoursEnabled ? (
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <input
+                      type="time"
+                      className="wx-sys-timeinput"
+                      aria-label={`${tUi('quietHoursLabel')} start`}
+                      value={notifSettings.quietHoursStart}
+                      onChange={(e) => saveNotificationPatch({ quietHoursStart: e.target.value })}
+                    />
+                    <span>–</span>
+                    <input
+                      type="time"
+                      className="wx-sys-timeinput"
+                      aria-label={`${tUi('quietHoursLabel')} end`}
+                      value={notifSettings.quietHoursEnd}
+                      onChange={(e) => saveNotificationPatch({ quietHoursEnd: e.target.value })}
+                    />
+                  </span>
+                ) : null}
+                <Toggle
+                  on={notifSettings.quietHoursEnabled}
+                  disabled={!notifSettings.enabled}
+                  onClick={() => saveNotificationPatch({ quietHoursEnabled: !notifSettings.quietHoursEnabled })}
+                  label={tUi('quietHoursLabel')}
+                />
+              </div>
+            </div>
+            <p className="wx-sys-hint">{tUi('systemNotificationsBlockedHint')}</p>
+          </div>
+        </details>
 
         <div className="wx-sys-row">
           <span className="wx-sys-rowIcon" data-tone="green" aria-hidden="true"><PowerIcon /></span>
           <div className="wx-sys-rowText">
-            <span className="wx-sys-rowTitle">开机自启</span>
-            <span className="wx-sys-rowDesc">登录系统后自动启动，最小化到托盘</span>
+            <span className="wx-sys-rowTitle">{tUi('launchAtLogin')}</span>
+            <span className="wx-sys-rowDesc">{tUi('startAutomaticallyAfterLoginMinimized')}</span>
           </div>
           <div className="wx-sys-rowAside">
-            <Toggle on={loginItem} onClick={() => void toggleLoginItem()} label="切换开机自启" />
+            <Toggle on={loginItem} onClick={() => void toggleLoginItem()} label={tUi('toggleLaunchAtLogin')} />
           </div>
         </div>
       </div>
@@ -369,66 +596,185 @@ export function SystemSection(): React.ReactNode {
         <div className="wx-sys-updateTop">
           <span className="wx-sys-rowIcon" data-tone="blue" aria-hidden="true"><CloudUpIcon /></span>
           <div className="wx-sys-rowText">
-            <span className="wx-sys-rowTitle">版本更新</span>
+            <span className="wx-sys-rowTitle">{tUi('appUpdates')}</span>
             <p className="wx-sys-version">
-              当前版本 <span className="wx-sys-badge">{currentVersion}</span>
-              {' · '}更新源 <a href={LATEST_URL} target="_blank" rel="noopener noreferrer">GitHub Releases</a>
+              {tUi('currentVersion')}{' '}<span className="wx-sys-badge">{currentVersion}</span>
+              {' · '}{tUi('updateFeed')}{' '}<a href={LATEST_URL} target="_blank" rel="noopener noreferrer">GitHub Releases</a>
             </p>
           </div>
-          {state.label.length > 0 ? (
+          {stateBadge.label.length > 0 ? (
             <span className="wx-sys-state">
-              <span className="wx-sys-dot" style={{ background: state.color }} />
-              {state.label}
+              <span className="wx-sys-dot" style={{ background: stateBadge.color }} />
+              {stateBadge.label}
             </span>
           ) : null}
         </div>
 
+        {update?.rollbackNotice !== undefined ? (
+          <div className="wx-sys-warn" role="alert">
+            <strong>{tUi('rollbackBannerTitle')}</strong>
+            <span>{tUi('rollbackBannerBody', { count: update.rollbackNotice.rapidExits })}</span>
+            {update.rollbackNotice.previousVersion !== undefined ? (
+              <span>{tUi('rollbackPreviousVersion', { version: update.rollbackNotice.previousVersion })}</span>
+            ) : null}
+            <div>
+              <a className="wx-sys-btn" href={update.rollbackNotice.releasesUrl} target="_blank" rel="noopener noreferrer">
+                {tUi('openHistoryReleases')} <ExternalIcon />
+              </a>
+            </div>
+          </div>
+        ) : null}
+
         {phase === 'downloading' ? (
-          <div className="wx-sys-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(update?.percent ?? 0)}>
-            <i style={{ width: `${Math.min(100, Math.max(0, update?.percent ?? 0))}%` }} />
+          <div>
+            <div
+              className="wx-sys-progress"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(percent)}
+            >
+              <i style={{ width: `${percent}%` }} />
+            </div>
+            <p className="wx-sys-hint" style={{ marginTop: 6 }}>
+              {formatBytes(update?.received) || '0 B'}
+              {(update?.total ?? 0) > 0 ? ` / ${formatBytes(update?.total)}` : ''}
+              {(update?.bytesPerSecond ?? 0) > 0 ? ` · ${formatBytes(update?.bytesPerSecond)}/s` : ''}
+            </p>
           </div>
         ) : null}
 
         <div className="wx-sys-actions">
           <button type="button" className="wx-sys-btn" disabled={busy} onClick={() => void checkUpdate()}>
-            <RefreshIcon /> {phase === 'checking' ? '检查中…' : phase === 'error' ? '重试检查' : '检查更新'}
+            <RefreshIcon /> {phase === 'checking' ? tUi('checking') : phase === 'error' ? tUi('retryCheck') : tUi('checkForUpdates')}
           </button>
           {phase === 'available' ? (
-            <button type="button" className="wx-sys-btn" data-primary="true" disabled={busy} onClick={() => void downloadUpdate()}>
-              下载更新
+            <button type="button" className="wx-sys-btn" data-primary="true" onClick={() => void downloadUpdate()}>
+              {tUi('downloadUpdate')}{update?.version !== undefined ? ` ${update.version}` : ''}
+            </button>
+          ) : null}
+          {phase === 'downloading' ? (
+            <button type="button" className="wx-sys-btn" onClick={() => void cancelDownload()}>
+              {tUi('cancelDownload')}
             </button>
           ) : null}
           {phase === 'downloaded' ? (
-            <button type="button" className="wx-sys-btn" data-primary="true" onClick={installUpdate}>
-              安装并重启
+            <button type="button" className="wx-sys-btn" data-primary="true" onClick={() => void installUpdate()}>
+              {tUi('installAndRestart')}
             </button>
           ) : null}
+          {phase === 'installing' ? (
+            <button type="button" className="wx-sys-btn" data-primary="true" disabled>{tUi('installingLabel')}</button>
+          ) : null}
           {phase === 'unsupported' ? (
-            <a className="wx-sys-btn" href={RELEASES_URL} target="_blank" rel="noopener noreferrer">前往下载最新版</a>
+            <a className="wx-sys-btn" href={RELEASES_URL} target="_blank" rel="noopener noreferrer">{tUi('downloadLatestVersion')}</a>
           ) : null}
         </div>
 
+        {(lastChecked.length > 0 || releaseDate.length > 0) && phase !== 'downloading' ? (
+          <p className="wx-sys-hint">
+            {lastChecked.length > 0 ? `${tUi('lastCheckedAtLabel')}：${lastChecked}` : ''}
+            {lastChecked.length > 0 && releaseDate.length > 0 ? ' · ' : ''}
+            {releaseDate.length > 0 ? `${tUi('releaseDateLabel')}：${releaseDate}` : ''}
+          </p>
+        ) : null}
+
         {update?.notes !== undefined && update.notes.length > 0 ? (
-          <pre className="wx-sys-notes">{update.notes}</pre>
+          <>
+            <div className="wx-sys-notesLabel">{tUi('changelog')}</div>
+            <pre className="wx-sys-notes">{update.notes}</pre>
+          </>
         ) : null}
-        {updateError.length > 0 ? <p className="wx-sys-error">{updateError}</p> : null}
-        {phase === 'downloading' && (update?.total ?? 0) > 0 ? (
-          <p className="wx-sys-hint">已下载 {formatBytes(update?.received)} / {formatBytes(update?.total)}</p>
+
+        {mainErrorInfo.message.length > 0 ? <p className="wx-sys-error" title={mainErrorInfo.detail}>{mainErrorInfo.message}</p> : null}
+        {backgroundErrorInfo.message.length > 0 && backgroundErrorInfo.detail !== mainErrorInfo.detail ? (
+          <p className="wx-sys-error" style={{ opacity: 0.85 }} title={backgroundErrorInfo.detail}>{backgroundErrorInfo.message}</p>
         ) : null}
+
+        <div className="wx-sys-prefgrid">
+          <PrefCell title={tUi('autoCheckUpdates')} desc={tUi('autoCheckUpdatesDesc')}>
+            <Toggle
+              on={updateSettings.autoCheck}
+              onClick={() => saveUpdateSettings({ autoCheck: !updateSettings.autoCheck })}
+              label={tUi('autoCheckUpdates')}
+            />
+          </PrefCell>
+          <PrefCell title={tUi('autoDownloadUpdates')} desc={tUi('autoDownloadUpdatesDesc')}>
+            <Toggle
+              on={updateSettings.autoDownload}
+              disabled={!updateSettings.autoCheck}
+              onClick={() => saveUpdateSettings({ autoDownload: !updateSettings.autoDownload })}
+              label={tUi('autoDownloadUpdates')}
+            />
+          </PrefCell>
+          <PrefCell title={tUi('autoInstallOnQuit')} desc={tUi('autoInstallOnQuitDesc')}>
+            <Toggle
+              on={updateSettings.autoInstallOnQuit}
+              onClick={() => saveUpdateSettings({ autoInstallOnQuit: !updateSettings.autoInstallOnQuit })}
+              label={tUi('autoInstallOnQuit')}
+            />
+          </PrefCell>
+          <PrefCell title={tUi('silentInstallLabel')} desc={tUi('silentInstallDesc')}>
+            <Toggle
+              on={updateSettings.silentInstall}
+              onClick={() => saveUpdateSettings({ silentInstall: !updateSettings.silentInstall })}
+              label={tUi('silentInstallLabel')}
+            />
+          </PrefCell>
+          <PrefCell title={tUi('updateNotifyToggle')} desc={tUi('updateNotifyToggleDesc')}>
+            <Toggle
+              on={updateSettings.notify}
+              onClick={() => saveUpdateSettings({ notify: !updateSettings.notify })}
+              label={tUi('updateNotifyToggle')}
+            />
+          </PrefCell>
+          <div className="wx-sys-prefcell">
+            <div className="wx-sys-rowText">
+              <span className="wx-sys-rowTitle" style={{ fontSize: 12.5 }}>{tUi('updateChannelLabel')}</span>
+              {updateSettings.channel === 'beta' ? <small className="wx-sys-hint" style={{ fontSize: 11 }}>{tUi('channelBetaHint')}</small> : null}
+            </div>
+            <select
+              className="wx-sys-select"
+              aria-label={tUi('updateChannelLabel')}
+              value={updateSettings.channel}
+              onChange={(e) => saveUpdateSettings({ channel: e.target.value === 'beta' ? 'beta' : 'stable' })}
+            >
+              <option value="stable">{tUi('channelStable')}</option>
+              <option value="beta">{tUi('channelBeta')}</option>
+            </select>
+          </div>
+        </div>
+
         {notice.length > 0 ? <p className="wx-sys-hint">{notice}</p> : null}
         {error.length > 0 ? <p className="wx-sys-error">{error}</p> : null}
 
         <div className="wx-sys-links">
-          <a href={RELEASES_URL} target="_blank" rel="noopener noreferrer">更新日志 <ExternalIcon /></a>
-          <a href={SITE_URL} target="_blank" rel="noopener noreferrer">官方网站 <ExternalIcon /></a>
-          <a href={ISSUES_URL} target="_blank" rel="noopener noreferrer">反馈问题 <ExternalIcon /></a>
+          <a href={RELEASES_URL} target="_blank" rel="noopener noreferrer">{tUi('changelog')}{' '}<ExternalIcon /></a>
+          <a href={SITE_URL} target="_blank" rel="noopener noreferrer">{tUi('officialWebsite')}{' '}<ExternalIcon /></a>
+          <a href={ISSUES_URL} target="_blank" rel="noopener noreferrer">{tUi('reportAnIssue')}{' '}<ExternalIcon /></a>
         </div>
       </section>
 
       <div className="wx-sys-about">
-        <span>Wexora · 本地优先的智能体工作台 · MIT 许可</span>
-        <a href={REPO_URL} target="_blank" rel="noopener noreferrer">项目主页 ↗</a>
+        <span>{tUi('wexoraLocalFirstAgentWorkspace')}</span>
+        <a href={REPO_URL} target="_blank" rel="noopener noreferrer">{tUi('projectHomepage')}</a>
       </div>
     </div>
   )
+}
+
+function PrefCell(props: { title: string; desc: string; children: React.ReactNode }): React.ReactNode {
+  return (
+    <div className="wx-sys-prefcell">
+      <div className="wx-sys-rowText">
+        <span className="wx-sys-rowTitle" style={{ fontSize: 12.5 }}>{props.title}</span>
+        <small className="wx-sys-rowDesc" style={{ fontSize: 11 }}>{props.desc}</small>
+      </div>
+      {props.children}
+    </div>
+  )
+}
+
+function friendlyInlineError(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause)
 }

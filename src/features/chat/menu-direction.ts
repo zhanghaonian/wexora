@@ -12,6 +12,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 
 function flipMenu(menu: Element): void {
+  // 自研模型菜单走 Portal + fixed 定位，已自行按视口计算展开方向，
+  // 绝不能强写 inline top（否则与其 bottom 同时生效，高度被压成 0）。
+  if (menu.classList.contains('wx-modelsel-menu') || menu.closest('.wx-modelsel') !== null) return
   if (menu.hasAttribute('data-wx-up')) return
   const card = document.querySelector('[data-composer-card]')
   if (card === null) return

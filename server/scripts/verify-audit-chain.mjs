@@ -95,6 +95,42 @@ try {
   const restored = auditLog.verify()
   check('恢复后链重新自洽', restored.ok, restored.reason)
 
+  // ---- 4b. T-7：篡改中间一条并同步伪造 chain.json（攻击者没有 DPAPI 派生 HMAC 密钥） ----
+  const chainFile = path.join(tmp, 'audit.chain.json')
+  const chainOriginal = fs.readFileSync(chainFile, 'utf8')
+  const forgeLines = original.split('\n').filter((line) => line.trim().length > 0)
+  forgeLines[2] = JSON.stringify({ ...JSON.parse(forgeLines[2]), outcome: 'allowed-once' })
+  const { createHash } = await import('node:crypto')
+  let prev = ''
+  const reforged = forgeLines.map((line, idx) => {
+    const body = JSON.parse(line)
+    delete body.hash
+    body.prev = prev
+    const hash = createHash('sha256').update(`${prev}\n${JSON.stringify(body)}`, 'utf8').digest('hex')
+    prev = hash
+    void idx
+    return JSON.stringify({ ...body, hash })
+  })
+  fs.writeFileSync(auditFile, `${reforged.join('\n')}\n`, 'utf8')
+  fs.writeFileSync(chainFile, JSON.stringify({ seq: forgeLines.length, lastHash: prev, anchor: '' }), 'utf8')
+  const forgedReport = auditLog.verify()
+  check('T-7 篡改+重写 chain.json 仍被 HMAC/MAC 检出', forgedReport.ok === false, JSON.stringify(forgedReport))
+  fs.writeFileSync(auditFile, original, 'utf8')
+  fs.writeFileSync(chainFile, chainOriginal, 'utf8')
+  check('T-7 恢复后再次自洽', auditLog.verify().ok === true, JSON.stringify(auditLog.verify()))
+
+  // ---- 4c. T-14：清空文件 / 坏行必须判失败 ----
+  fs.writeFileSync(auditFile, '', 'utf8')
+  const emptyReport = auditLog.verify()
+  check('T-14 清空 audit.jsonl 判失败且 reason 含「为空」', emptyReport.ok === false && emptyReport.reason.includes('为空'), JSON.stringify(emptyReport))
+  const badLines = original.split('\n').filter((line) => line.trim().length > 0)
+  badLines[2] = 'not-json'
+  fs.writeFileSync(auditFile, `${badLines.join('\n')}\n`, 'utf8')
+  const malformedReport = auditLog.verify()
+  check('T-14 第 3 行改成 not-json 判失败', malformedReport.ok === false && (malformedReport.malformed ?? 0) > 0, JSON.stringify(malformedReport))
+  fs.writeFileSync(auditFile, original, 'utf8')
+  check('T-14 测试后恢复自洽', auditLog.verify().ok === true, JSON.stringify(auditLog.verify()))
+
   // ---- 5. 轮换：压低阈值，写入到触发 rename ----
   for (let index = 0; index < 60; index += 1) {
     auditLog.record({

@@ -32,6 +32,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import fs from 'node:fs'
 import path from 'node:path'
 import { eventBus } from './events.js'
+import { sessionProjections } from './sessionProjections.js'
 import { ensureDataDir } from '../store/paths.js'
 import { migrateFile, withSchemaVersion } from '../store/schema.js'
 import { startStateSync } from './state-persist.js'
@@ -156,9 +157,11 @@ const eventLogs = new Map<string, TodoSessionEvent[]>()
  * （写入 / 清空）都比上一帧新。框架的投影 seq 是单元水位，语义一致。
  */
 const projectionWatermarks = new Map<string, number>()
+const lastEventSeqBySession = new Map<string, number>()
 
 function nextProjectionSeq(sessionId: string): number {
-  const next = (projectionWatermarks.get(sessionId) ?? 0) + 1
+  const base = Math.max(projectionWatermarks.get(sessionId) ?? 0, sessionProjections.seqOf(TODO_PROJECTION_KEY, sessionId))
+  const next = Math.max(base + 1, lastEventSeqBySession.get(sessionId) ?? 0)
   projectionWatermarks.set(sessionId, next)
   return next
 }
@@ -225,6 +228,7 @@ function append(sessionId: string, type: string, data: unknown): TodoSessionEven
   } catch {
     /* 会话可能已不存在；审计事件仍留在本域事件日志里 */
   }
+  lastEventSeqBySession.set(sessionId, seq)
   const log = eventLog(sessionId)
   const event: TodoSessionEvent = { type, seq, time, data }
   log.push(event)
@@ -234,13 +238,7 @@ function append(sessionId: string, type: string, data: unknown): TodoSessionEven
 }
 
 function publishProjection(sessionId: string): void {
-  eventBus.publishMux('session/projection', {
-    type: 'session/projection',
-    sessionId,
-    key: TODO_PROJECTION_KEY,
-    value: todoService.projection(sessionId),
-    seq: nextProjectionSeq(sessionId),
-  })
+  sessionProjections.publishExternal(TODO_PROJECTION_KEY, sessionId, todoService.projection(sessionId), nextProjectionSeq(sessionId))
 }
 
 // ------------------------------------------------------------------ 校验
@@ -347,13 +345,7 @@ export class TodoService {
    */
   clearOnTurnStart(sessionId: string): void {
     const id = requireSession(sessionId)
-    eventBus.publishMux('session/projection', {
-      type: 'session/projection',
-      sessionId: id,
-      key: TODO_PROJECTION_KEY,
-      value: null,
-      seq: nextProjectionSeq(id),
-    })
+    sessionProjections.publishExternal(TODO_PROJECTION_KEY, id, null, nextProjectionSeq(id))
   }
 }
 

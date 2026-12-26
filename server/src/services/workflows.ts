@@ -11,9 +11,10 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { ensureDataDir } from '../store/paths.js'
 import { parseWorkflow, specView, validate, WorkflowError, type WorkflowNode, type WorkflowSpec } from '../workflow/artifacts.js'
-import { WorkflowEngine, type LlmRunner, type RunEvent, type ToolRunner } from '../workflow/engine.js'
+import { WorkflowEngine, type CheckpointDecision, type CheckpointOutcome, type LlmRunner, type RunEvent, type ToolRunner } from '../workflow/engine.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 import { runWithAccessModeSession } from './toolPermissions.js'
+import { auditLog } from './audit.js'
 import type { TaskCenter } from './taskCenter.js'
 
 export interface WorkflowRecord {
@@ -46,6 +47,12 @@ export interface WorkflowRunRecord {
   finished_at: number
   /** 持久化 checkpoint（P5-04）：最近一次节点层完成时的状态。 */
   checkpoint?: { savedAt: number }
+  /** B-2：运行被人工闸门挂起的位置（`status === 'waiting-decision'`）。 */
+  waiting?: { nodeId: string; reason: string; decision?: string; at: number }
+  /** B-2：`resumeWithDecision` 预先投下的决策，下一次 checkpoint 解析时消费。 */
+  pendingDecision?: { nodeId: string; decision: string; at: number }
+  /** B-2：未经人工确认就放行的闸门记录（超时回落 / 无人工通道）。 */
+  autoDecisions?: Array<{ nodeId: string; decision: string; outcome: CheckpointOutcome; reason: string; at: number }>
 }
 
 export interface WorkflowServiceOptions {
@@ -53,8 +60,26 @@ export interface WorkflowServiceOptions {
   llm: LlmRunner
   /** 事件出口（默认打印）。 */
   onEvent?: (event: RunEvent, workflowId: string) => void
-  /** checkpoint 决策等待（接线 PlanService 审批；不传则用节点默认决策）。 */
-  waitForDecision?: (runId: string, node: WorkflowNode) => Promise<string>
+  /**
+   * checkpoint 决策等待（接线 PlanService 审批）。返回裸字符串（选项 id）或
+   * `CheckpointDecision`（推荐：带 outcome，能区分通过与超时/回落）。
+   */
+  waitForDecision?: (
+    runId: string,
+    node: WorkflowNode,
+    context: { signal: AbortSignal; timeoutMs?: number },
+  ) => Promise<string | CheckpointDecision>
+  /**
+   * B-2：服务侧闸门超时（毫秒）。刻意小于 PlanService 的 10 分钟默认值，
+   * 保证超时先由这里判定为 `timeout`（fail-closed），而不是等实现回落到
+   * `default_decision` 被当成通过。
+   */
+  checkpointTimeoutMs?: number
+  /**
+   * B-2：闸门挂起时通知人工（needs_you 工作项 / 审批帧）。
+   * 由 index.ts 接线；不传则只落审计与 run.waiting。
+   */
+  requestDecision?: (input: { runId: string; nodeId: string; reason: string; decision: string }) => void
   /** 变量 / secret（P5-06）。 */
   secrets?: Record<string, string>
   /** 工作流允许清单（P5-13）；返回 false 拒绝运行。 */
@@ -99,6 +124,10 @@ export class WorkflowService {
   }
   /** 运行事件日志（P5-12 回放）。 */
   private readonly runEvents = new Map<string, RunEvent[]>()
+  /** B-2：服务侧闸门超时，默认 590s（PlanService 默认 600s 之前先判超时）。 */
+  private checkpointTimeout(): number {
+    return this.options.checkpointTimeoutMs ?? 590_000
+  }
 
   constructor(private readonly options: WorkflowServiceOptions) {
     this.load()
@@ -114,7 +143,7 @@ export class WorkflowService {
         if (log.length > 500) log.splice(0, log.length - 500)
         this.runEvents.set(runId, log)
       },
-      waitForDecision: options.waitForDecision,
+      waitForDecision: (runId, node, context) => this.resolveCheckpointDecision(runId, node, context),
       secrets: options.secrets,
       runSubagent: options.runSubagent,
       runSubworkflow: options.runSubworkflow,
@@ -197,17 +226,17 @@ export class WorkflowService {
       fingerprint: fingerprintOf(spec),
       created_at: existing?.created_at ?? now,
       updated_at: now,
-      history: existing?.history ?? [],
+      // 保存前把旧版本压进历史（最多 20 份）。注意必须直接写进 record.history：
+      // 先改 existing.history 再 Object.assign(existing, record) 会被 record 里
+      // 旧数组引用覆盖回去，导致历史永远为空。
+      history:
+        existing !== undefined
+          ? [...(existing.history ?? []), { version: existing.version, nodes: existing.nodes, saved_at: now }].slice(-20)
+          : [],
     }
     if (existing !== undefined) {
-      // 保存前把旧版本压进历史（最多 20 份）。
-      existing.history = [
-        ...(existing.history ?? []),
-        { version: existing.version, nodes: existing.nodes, saved_at: now },
-      ].slice(-20)
       Object.assign(existing, record)
     } else {
-      record.history = []
       this.records.push(record)
     }
     this.persist()
@@ -293,6 +322,20 @@ export class WorkflowService {
       run.outputs = result.outputs
       run.nodes = result.nodes
       run.error = result.error ?? ''
+      // B-2：人工闸门挂起 → 记录 waiting 与「未经人工确认」的审计，不放行。
+      if (result.waiting !== undefined) {
+        run.waiting = { ...result.waiting, at: Date.now() }
+        this.recordAutoDecision(run, {
+          nodeId: result.waiting.nodeId,
+          decision: result.waiting.decision ?? '',
+          outcome: 'unavailable',
+          reason: result.waiting.reason,
+        })
+      }
+      // B-2：超时回落默认值（显式 allow_default）也要留痕。
+      for (const decision of result.autoDecisions ?? []) {
+        this.recordAutoDecision(run, decision)
+      }
     } catch (error) {
       run.status = signal?.aborted === true ? 'cancelled' : 'failed'
       run.error = error instanceof Error ? error.message : String(error)
@@ -310,7 +353,14 @@ export class WorkflowService {
       refId: runId,
       ...(run.sessionId.length > 0 ? { sessionId: run.sessionId } : {}),
       title: `工作流 ${run.workflowId}`,
-      status: run.status === 'finished' ? 'completed' : run.status === 'cancelled' ? 'cancelled' : 'failed',
+      status:
+        run.status === 'finished'
+          ? 'completed'
+          : run.status === 'cancelled'
+            ? 'cancelled'
+            : run.status === 'waiting-decision'
+              ? 'pending'
+              : 'failed',
       ...(run.error.length > 0 ? { error: run.error } : {}),
     })
     return run
@@ -319,6 +369,150 @@ export class WorkflowService {
   /** 运行事件日志（P5-12 回放）。 */
   events(runId: string): { events: RunEvent[] } {
     return { events: [...(this.runEvents.get(runId) ?? [])] }
+  }
+
+  /**
+   * B-2：人工闸门挂起后补投决策，然后继续运行。
+   *
+   * 与 `resume()` 的区别：`resume()` 只重跑失败节点；这个方法明确带上
+   * 「人给了什么答案」，答案会在下一次 checkpoint 解析时被消费（无论该节点
+   * 是本次挂起的那个，还是之后才到达的同 id 节点）。
+   */
+  async resumeWithDecision(runId: string, decision: string): Promise<WorkflowRunRecord> {
+    const run = this.runs.find((item) => item.runId === runId)
+    if (run === undefined) throw new Error(`运行记录「${runId}」不存在`)
+    const nodeId = run.waiting?.nodeId ?? ''
+    if (nodeId.length === 0) throw new Error(`运行「${runId}」没有等待中的人工闸门`)
+    const spec = this.records.find((item) => item.id === run.workflowId)
+    if (spec === undefined) throw new Error(`工作流「${run.workflowId}」不存在`)
+    const node = recordToSpec(spec).nodes.find((item) => item.id === nodeId)
+    if (node === undefined) throw new Error(`节点「${nodeId}」不存在`)
+    run.pendingDecision = { nodeId, decision, at: Date.now() }
+    run.waiting = undefined
+    run.autoDecisions = (run.autoDecisions ?? []).filter((item) => item.nodeId !== nodeId)
+    this.persistRuns()
+    return this.resume(runId)
+  }
+
+  /**
+   * B-2：checkpoint 决策解析（引擎回调）。
+   *
+   * 1. `resumeWithDecision` 投下的决策 → 直接消费（人工的明确答案，可信）；
+   * 2. 运行没有会话（定时 / 自动触发）→ `unavailable`，引擎挂起运行，不放行；
+   * 3. 有会话 → 调注入的等待实现，并施加服务侧超时：
+   *    - 超时 → `timeout`（fail-closed，由节点 `on_timeout` 决定 fail/reject/default）；
+   *    - 正常返回 → 裸字符串交给引擎做歧义检查，`CheckpointDecision` 原样使用。
+   */
+  private async resolveCheckpointDecision(
+    runId: string,
+    node: WorkflowNode,
+    context: { signal: AbortSignal; timeoutMs?: number },
+  ): Promise<CheckpointDecision> {
+    const run = this.activeRuns.get(runId) ?? this.runs.find((item) => item.runId === runId)
+    if (run === undefined) {
+      return { decision: node.default_decision, outcome: 'unavailable', reason: 'run-not-found' }
+    }
+    if (run.pendingDecision !== undefined && run.pendingDecision.nodeId === node.id) {
+      const decision = run.pendingDecision.decision
+      run.pendingDecision = undefined
+      this.persistRuns()
+      return { decision, outcome: this.classifyHumanDecision(node, decision) }
+    }
+    // 定时 / 自动触发：没有会话就没有人工通道，必须挂起而不是取默认值。
+    if (run.sessionId.length === 0) {
+      return {
+        decision: node.default_decision.length > 0 ? node.default_decision : (node.options[0]?.id ?? ''),
+        outcome: 'unavailable',
+        reason: 'no-session（定时/自动触发，无人工通道）',
+      }
+    }
+    const injected = this.options.waitForDecision
+    if (injected === undefined) {
+      return { decision: node.default_decision, outcome: 'unavailable', reason: 'no-gate-wired' }
+    }
+    const timeoutMs = node.timeout_secs > 0 ? node.timeout_secs * 1_000 : this.checkpointTimeout()
+    const controller = new AbortController()
+    const onAbort = (): void => {
+      controller.abort()
+    }
+    context.signal.addEventListener('abort', onAbort, { once: true })
+    let timer: NodeJS.Timeout | undefined
+    try {
+      const raced = await Promise.race<string | CheckpointDecision>([
+        injected(runId, node, { signal: controller.signal, timeoutMs }),
+        new Promise<CheckpointDecision>((resolve) => {
+          timer = setTimeout(
+            () =>
+              resolve({
+                decision: node.default_decision,
+                outcome: 'timeout',
+                reason: `等待人工决策超过 ${Math.round(timeoutMs / 1000)}s`,
+              }),
+            timeoutMs,
+          )
+        }),
+      ])
+      if (typeof raced === 'string') {
+        return { decision: raced, outcome: this.classifyBare(node, raced) }
+      }
+      return raced
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+      context.signal.removeEventListener('abort', onAbort)
+      controller.abort()
+    }
+  }
+
+  /** 人工明确给出的决策（`resumeWithDecision`）：只按选项 id 判定，不做歧义检查。 */
+  private classifyHumanDecision(node: WorkflowNode, decision: string): CheckpointOutcome {
+    const approveIds = node.options.filter((option) => option.kind === 'approve').map((option) => option.id)
+    if (approveIds.length > 0) {
+      if (approveIds.includes(decision)) return 'approved'
+      return node.options.some((option) => option.id === decision) ? 'rejected' : 'unavailable'
+    }
+    if (node.options.length === 0) return decision.length > 0 ? 'approved' : 'unavailable'
+    return node.options[0]?.id === decision ? 'approved' : 'unavailable'
+  }
+
+  /**
+   * 等待实现返回裸字符串时的保守判定：返回值恰好等于 `default_decision`
+   * 且节点有多个选项时，无法区分「点了通过」与「回落默认值」→ 按 unavailable
+   * 处理（fail-closed），由引擎挂起运行。
+   */
+  private classifyBare(node: WorkflowNode, decision: string): CheckpointOutcome {
+    const approveIds = node.options.filter((option) => option.kind === 'approve').map((option) => option.id)
+    if (approveIds.length > 0) {
+      if (!approveIds.includes(decision)) {
+        return node.options.some((option) => option.id === decision) ? 'rejected' : 'unavailable'
+      }
+      const ambiguous = node.options.length > 1 && decision === node.default_decision && !node.allow_default
+      return ambiguous ? 'unavailable' : 'approved'
+    }
+    if (node.options.length === 0) return decision.length > 0 ? 'approved' : 'unavailable'
+    return node.options[0]?.id === decision ? 'approved' : 'unavailable'
+  }
+
+  /** B-2：记录一次「未经人工确认的闸门放行」并通知人工。 */
+  private recordAutoDecision(
+    run: WorkflowRunRecord,
+    input: { nodeId: string; decision: string; outcome: CheckpointOutcome; reason: string },
+  ): void {
+    const entry = { ...input, at: Date.now() }
+    run.autoDecisions = [...(run.autoDecisions ?? []), entry]
+    auditLog.record({
+      type: 'workflow.checkpoint.auto-decided',
+      actor: 'system',
+      target: run.workflowId,
+      outcome: 'suspended',
+      sessionId: run.sessionId.length > 0 ? run.sessionId : undefined,
+      data: { runId: run.runId, workflowId: run.workflowId, ...entry },
+    })
+    this.options.requestDecision?.({
+      runId: run.runId,
+      nodeId: entry.nodeId,
+      reason: entry.reason,
+      decision: entry.decision,
+    })
   }
 
   /** 从 checkpoint 恢复运行（P5-04）。 */
@@ -333,9 +527,17 @@ export class WorkflowService {
     }
     const record = this.records.find((item) => item.id === run.workflowId)
     if (record === undefined) throw new Error(`工作流「${run.workflowId}」不存在`)
+    // B-2：挂在人工闸门上的运行只能由 resumeWithDecision 继续，
+    // 否则会再次解析同一个闸门（没有决策 → 又一次挂起，看起来像空转）。
+    if (run.status === 'waiting-decision' && run.pendingDecision === undefined) {
+      throw new Error(
+        `运行「${runId}」在等待人工决策（节点 ${run.waiting?.nodeId ?? '?'}），请用 resumeWithDecision(runId, decision) 继续`,
+      )
+    }
     const spec = recordToSpec(record)
     run.status = 'running'
     run.error = ''
+    run.waiting = undefined
     this.persistRuns()
     this.activeRuns.set(runId, run)
     try {
@@ -352,6 +554,18 @@ export class WorkflowService {
       run.outputs = result.outputs
       run.nodes = result.nodes
       run.error = result.error ?? ''
+      if (result.waiting !== undefined) {
+        run.waiting = { ...result.waiting, at: Date.now() }
+        this.recordAutoDecision(run, {
+          nodeId: result.waiting.nodeId,
+          decision: result.waiting.decision ?? '',
+          outcome: 'unavailable',
+          reason: result.waiting.reason,
+        })
+      }
+      for (const decision of result.autoDecisions ?? []) {
+        this.recordAutoDecision(run, decision)
+      }
     } catch (error) {
       run.status = signal?.aborted === true ? 'cancelled' : 'failed'
       run.error = error instanceof Error ? error.message : String(error)
@@ -369,7 +583,7 @@ export class WorkflowService {
       refId: runId,
       ...(run.sessionId.length > 0 ? { sessionId: run.sessionId } : {}),
       title: `工作流 ${run.workflowId}`,
-      status: run.status === 'finished' ? 'completed' : run.status === 'cancelled' ? 'cancelled' : 'failed',
+      status: run.status === 'finished' ? 'completed' : run.status === 'cancelled' ? 'cancelled' : run.status === 'waiting-decision' ? 'pending' : 'failed',
       ...(run.error.length > 0 ? { error: run.error } : {}),
     })
     return run
@@ -388,6 +602,12 @@ export class WorkflowService {
     completed: string[]
     pending: string[]
     failed: string[]
+    /** B-2：这次运行是否含有「未经人工确认」的闸门放行（挂起 / 超时回落）。 */
+    autoDecided: boolean
+    /** B-2：当前挂在哪个人工闸门上（没有则为 undefined）。 */
+    waiting?: { nodeId: string; reason: string; decision?: string; at: number }
+    /** B-2：未经人工确认的放行明细（审计用）。 */
+    autoDecisions: Array<{ nodeId: string; decision: string; outcome: CheckpointOutcome; reason: string; at: number }>
   } {
     const run = this.runs.find((item) => item.runId === runId)
     if (run === undefined) throw new Error(`运行记录「${runId}」不存在`)
@@ -406,6 +626,7 @@ export class WorkflowService {
     for (const id of declared) {
       if (run.nodes[id] === undefined) pending.push(id)
     }
+    const autoDecisions = run.autoDecisions ?? []
     return {
       runId,
       workflowId: run.workflowId,
@@ -415,6 +636,9 @@ export class WorkflowService {
       completed,
       pending,
       failed,
+      autoDecided: autoDecisions.length > 0,
+      ...(run.waiting === undefined ? {} : { waiting: run.waiting }),
+      autoDecisions,
     }
   }
 

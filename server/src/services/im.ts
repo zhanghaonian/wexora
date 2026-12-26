@@ -3,20 +3,25 @@
  *
  * 支持飞书 / 钉钉 / 企微常见的 text 消息 webhook；不处理签名 / 加密。
  */
-import { isHostAllowed } from './networkPolicy.js'
+import { assertToolNetworkTarget } from './networkPolicy.js'
+import { ToolError } from './urlGuard.js'
 
 export async function sendImWebhook(
   url: string,
   text: string,
-): Promise<{ ok: boolean; status?: number; error?: string }> {
+  opts?: { allowPrivate?: boolean; allowLoopback?: boolean },
+): Promise<{ ok: boolean; status?: number; code?: string; error?: string }> {
   const target = String(url ?? '').trim()
-  let parsed: URL
   try {
-    parsed = new URL(target)
-  } catch {
-    return { ok: false, error: 'invalid webhook url' }
+    // T-11：默认拒绝回环 / 内网 / 云元数据（模型直接调 im_send 不自带 allowPrivate / allowLoopback）；
+    // 本地桥接 webhook 调用方可显式传 allowLoopback: true，仍受 isHostAllowed 白名单约束。
+    await assertToolNetworkTarget(target, opts)
+  } catch (error) {
+    if (error instanceof ToolError) {
+      return { ok: false, code: error.code, error: error.message }
+    }
+    return { ok: false, code: 'NETWORK_BLOCKED', error: error instanceof Error ? error.message : String(error) }
   }
-  if (!isHostAllowed(parsed.hostname)) return { ok: false, error: `host not allowed: ${parsed.hostname}` }
   try {
     const response = await fetch(target, {
       method: 'POST',

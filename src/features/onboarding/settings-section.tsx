@@ -5,20 +5,23 @@
  * 让「之后可随时修改」不只是文案。分区本身走设置面板的主题 token。
  */
 
+import { useT , translate } from '../i18n-bridge'
+import { WEXORA_ONBOARDING_NS } from './locales'
 import React, { useCallback, useEffect, useState } from 'react'
 import { getOnboardingBridge, type OnboardingSnapshot } from './bridge'
 import './settings-section.css'
 
 const SOUND_OPTIONS: Array<{ id: string; label: string }> = [
-  { id: 'ethereal', label: '空灵提示' },
-  { id: 'soft', label: '轻触提示' },
-  { id: 'chord', label: '完成和弦' },
-  { id: 'mute', label: '静音模式' },
+  { id: 'ethereal', label: 'etherealChime' },
+  { id: 'soft', label: 'softTap' },
+  { id: 'chord', label: 'completionChord' },
+  { id: 'mute', label: 'silentMode' },
 ]
 
 type Tone = 'ok' | 'error' | 'muted'
 
 export function OnboardingSettingsSection(): React.JSX.Element {
+  const tUi = useT(WEXORA_ONBOARDING_NS);
   const [snapshot, setSnapshot] = useState<OnboardingSnapshot | null>(null)
   const [address, setAddress] = useState('你')
   const [busy, setBusy] = useState(false)
@@ -29,7 +32,7 @@ export function OnboardingSettingsSection(): React.JSX.Element {
     const bridge = getOnboardingBridge()
     if (bridge === undefined) {
       setLoaded(true)
-      setStatus({ tone: 'error', text: '设置服务尚未就绪，请稍后重试。' })
+      setStatus({ tone: 'error', text: translate(WEXORA_ONBOARDING_NS, 'settingsServiceIsNotReady2') })
       return
     }
     try {
@@ -125,7 +128,7 @@ export function OnboardingSettingsSection(): React.JSX.Element {
         const created = await bridge.createWorkspace(picked)
         await bridge.setWorkspace(created.workspaceId, true)
         await load()
-        setStatus({ tone: 'ok', text: '默认工作区已更新' })
+        setStatus({ tone: 'ok', text: translate(WEXORA_ONBOARDING_NS, 'defaultWorkspaceUpdated') })
       } catch (cause) {
         setStatus({ tone: 'error', text: cause instanceof Error ? cause.message : String(cause) })
       } finally {
@@ -136,7 +139,7 @@ export function OnboardingSettingsSection(): React.JSX.Element {
 
   const rerun = (): void => {
     if (typeof window === 'undefined' || window.wexora?.resetOnboardingSeen === undefined) {
-      setStatus({ tone: 'error', text: '当前环境不支持重新运行引导。' })
+      setStatus({ tone: 'error', text: translate(WEXORA_ONBOARDING_NS, 'reRunningOnboardingIsNot') })
       return
     }
     void (async (): Promise<void> => {
@@ -152,8 +155,8 @@ export function OnboardingSettingsSection(): React.JSX.Element {
   if (!loaded) {
     return (
       <div className="wx-onb-set">
-        <h2 className="wx-onb-set-title">问境引导</h2>
-        <p className="wx-onb-set-desc">正在读取设置…</p>
+        <h2 className="wx-onb-set-title">{tUi('wexoraOnboarding')}</h2>
+        <p className="wx-onb-set-desc">{tUi('loadingSettings')}</p>
       </div>
     )
   }
@@ -161,8 +164,8 @@ export function OnboardingSettingsSection(): React.JSX.Element {
   if (snapshot === null) {
     return (
       <div className="wx-onb-set">
-        <h2 className="wx-onb-set-title">问境引导</h2>
-        <p className="wx-onb-set-desc">设置服务尚未就绪，请稍后重试。</p>
+        <h2 className="wx-onb-set-title">{tUi('wexoraOnboarding')}</h2>
+        <p className="wx-onb-set-desc">{tUi('settingsServiceIsNotReady')}</p>
         {status !== null && (
           <div className="wx-onb-set-status" data-tone={status.tone}>
             {status.text}
@@ -174,21 +177,22 @@ export function OnboardingSettingsSection(): React.JSX.Element {
 
   return (
     <div className="wx-onb-set">
-      <h2 className="wx-onb-set-title">问境引导</h2>
+      <h2 className="wx-onb-set-title">{tUi('wexoraOnboarding')}</h2>
       <p className="wx-onb-set-desc">
-        这些偏好也会在首次引导中使用；随时可以在这里修改。
-      </p>
+        {tUi('thesePreferencesAreAlsoUsed')}</p>
 
       <section className="wx-onb-set-row">
-        <div className="wx-onb-set-label">默认称呼</div>
-        <div className="wx-onb-set-hint">问境在对话中用这个称呼你。</div>
+        <div className="wx-onb-set-text">
+          <div className="wx-onb-set-label">{tUi('defaultName')}</div>
+          <div className="wx-onb-set-hint">{tUi('wexoraAddressesYouByThis')}</div>
+        </div>
         <div className="wx-onb-set-control">
           <input
             className="wx-onb-set-input"
             value={address}
             maxLength={12}
-            placeholder="你"
-            aria-label="默认称呼"
+            placeholder={tUi('you')}
+            aria-label={tUi('defaultName')}
             disabled={busy}
             onChange={(event) => setAddress(event.target.value)}
             onKeyDown={(event) => {
@@ -201,14 +205,15 @@ export function OnboardingSettingsSection(): React.JSX.Element {
             onClick={saveAddress}
             disabled={busy}
           >
-            保存
-          </button>
+            {tUi('save')}</button>
         </div>
       </section>
 
       <section className="wx-onb-set-row">
-        <div className="wx-onb-set-label">默认角色</div>
-        <div className="wx-onb-set-hint">新会话默认使用这个角色；不同角色共享记忆与工具能力。</div>
+        <div className="wx-onb-set-text">
+          <div className="wx-onb-set-label">{tUi('defaultPersona')}</div>
+          <div className="wx-onb-set-hint">{tUi('newSessionsUseThisPersona')}</div>
+        </div>
         <div className="wx-onb-set-control">
           <select
             className="wx-onb-set-select"
@@ -216,7 +221,7 @@ export function OnboardingSettingsSection(): React.JSX.Element {
             disabled={busy}
             onChange={(event) => changeRole(event.target.value)}
           >
-            <option value="default">默认助手</option>
+            <option value="default">{tUi('defaultAssistant')}</option>
             {presets
               .filter((preset) => preset.id !== 'default')
               .map((preset) => (
@@ -229,9 +234,12 @@ export function OnboardingSettingsSection(): React.JSX.Element {
       </section>
 
       <section className="wx-onb-set-row">
-        <div className="wx-onb-set-label">提示音</div>
-        <div className="wx-onb-set-hint">任务完成或需要确认时，用声音提醒你。</div>
-        <div className="wx-onb-set-control">
+        <div className="wx-onb-set-text">
+          <div className="wx-onb-set-label">{tUi('sound')}</div>
+          <div className="wx-onb-set-hint">{tUi('playASoundWhenA')}</div>
+        </div>
+        <div className="wx-onb-set-aside">
+          <div className="wx-onb-set-control">
           <select
             className="wx-onb-set-select"
             value={sound}
@@ -240,33 +248,34 @@ export function OnboardingSettingsSection(): React.JSX.Element {
           >
             {SOUND_OPTIONS.map((option) => (
               <option key={option.id} value={option.id}>
-                {option.label}
+                {tUi(option.label)}
               </option>
             ))}
           </select>
-          <button
-            type="button"
-            className="wx-onb-set-btn"
-            onClick={() => bridge?.playSound(sound)}
-            disabled={busy}
-          >
-            试听
-          </button>
+            <button
+              type="button"
+              className="wx-onb-set-btn"
+              onClick={() => bridge?.playSound(sound)}
+              disabled={busy}
+            >
+              {tUi('previewSound')}</button>
+          </div>
+          <label className="wx-onb-set-toggle">
+            <input
+              type="checkbox"
+              checked={soundEnabled}
+              disabled={busy || sound === 'mute'}
+              onChange={(event) => toggleSound(event.target.checked)}
+            />
+            {tUi('playASoundWhenTasks')}</label>
         </div>
-        <label className="wx-onb-set-toggle">
-          <input
-            type="checkbox"
-            checked={soundEnabled}
-            disabled={busy || sound === 'mute'}
-            onChange={(event) => toggleSound(event.target.checked)}
-          />
-          任务完成时播放提示音
-        </label>
       </section>
 
       <section className="wx-onb-set-row">
-        <div className="wx-onb-set-label">默认工作区</div>
-        <div className="wx-onb-set-hint">新任务在这个目录中读取文件、保存产物并执行任务。</div>
+        <div className="wx-onb-set-text">
+          <div className="wx-onb-set-label">{tUi('defaultWorkspace')}</div>
+          <div className="wx-onb-set-hint">{tUi('newTasksReadFilesSave')}</div>
+        </div>
         <div className="wx-onb-set-control">
           <select
             className="wx-onb-set-select"
@@ -274,7 +283,7 @@ export function OnboardingSettingsSection(): React.JSX.Element {
             disabled={busy}
             onChange={(event) => changeWorkspace(event.target.value)}
           >
-            <option value="">不固定（使用默认工作区）</option>
+            <option value="">{tUi('notPinnedUseDefaultWorkspace')}</option>
             {workspaces.map((workspace) => (
               <option key={workspace.workspaceId} value={workspace.workspaceId}>
                 {workspace.title} — {workspace.path}
@@ -287,16 +296,14 @@ export function OnboardingSettingsSection(): React.JSX.Element {
             onClick={changeDirectory}
             disabled={busy}
           >
-            更改目录…
-          </button>
+            {tUi('changeDirectory2')}</button>
         </div>
       </section>
 
       <div className="wx-onb-set-footer">
+        <span className="wx-onb-set-footer-note">{tUi('showTheSixStepOnboarding')}</span>
         <button type="button" className="wx-onb-set-btn" onClick={rerun}>
-          重新运行引导
-        </button>
-        <span className="wx-onb-set-footer-note">下次启动时再次显示六步引导。</span>
+          {tUi('runOnboardingAgain')}</button>
       </div>
 
       {status !== null && (

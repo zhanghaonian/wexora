@@ -15,18 +15,35 @@
  */
 
 import { setFocusMode } from '@/features/layout/focus-mode'
+import { previewT } from './locales'
 
-export type RightTabKind = 'guide' | 'files' | 'preview' | 'deliverables' | 'terminal' | 'browser' | 'tools' | 'bot' | 'room'
+export type RightTabKind =
+  | 'guide'
+  | 'files'
+  | 'preview'
+  | 'deliverables'
+  | 'terminal'
+  | 'browser'
+  | 'tools'
+  | 'bot'
+  | 'room'
+  | 'chat'
+  | 'outline'
+  | 'changes'
 
 export interface RightTab {
   id: string
   kind: RightTabKind
   /** 标签标题。 */
   title: string
+  /** 变更审阅标签：指定回合号（不传则由页内默认最新轮）。 */
+  turn?: number
   /** 预览标签：文件路径。 */
   path?: string
   /** 预览标签：会话 id（解析相对路径）。 */
   sessionId?: string
+  /** 预览标签：内存 HTML 内容（代码块 / 富媒体沙箱预览，不落盘）。 */
+  inlineHtml?: string
   /** 浏览器标签：当前 URL。 */
   url?: string
   /** bot 标签：bot id。 */
@@ -135,6 +152,7 @@ export function openRightPanel(): void {
   const state = ensureState()
   if (state.open) return
   state.open = true
+  state.fullscreen = false
   // 专注模式会隐藏右栏，打开面板时自动退出，避免「点了没反应」。
   setFocusMode(false)
   ensureGuideTab()
@@ -143,9 +161,13 @@ export function openRightPanel(): void {
 
 export function closeRightPanel(): void {
   const state = ensureState()
-  if (!state.open) return
+  const changed = state.open || state.fullscreen || state.split
+  // 关闭面板时一并退出全屏 / 分屏临时态，重开时保持干净的停靠布局。
   state.open = false
-  emit()
+  state.fullscreen = false
+  state.split = false
+  state.secondaryId = null
+  if (changed) emit()
 }
 
 export function toggleRightPanel(): void {
@@ -170,7 +192,8 @@ export function toggleFullscreen(): void {
  * P3-5：切换分屏。
  *
  * 开启时把「当前激活标签」作为主栏，另一个标签（优先非 guide）作为次栏。
- * 只有一个标签时不分屏（没有可并排的内容）。
+ * 只有一个标签时自动补一个「工作区文件」标签作为次栏，保持当前主标签不变，
+ * 保证面板头的「分屏」按钮在任意标签下点击都立即生效。
  */
 export function toggleSplit(): void {
   const state = ensureState()
@@ -180,10 +203,31 @@ export function toggleSplit(): void {
     emit()
     return
   }
-  if (state.tabs.length < 2) return
-  const primary = state.activeId ?? state.tabs[0]?.id ?? null
-  const secondary = state.tabs.find((tab) => tab.id !== primary)?.id ?? null
-  if (primary === null || secondary === null) return
+  state.open = true
+  let primary: string | null = state.tabs.find((tab) => tab.id === state.activeId)?.id ?? state.tabs[0]?.id ?? null
+  if (primary === null) {
+    ensureGuideTab()
+    primary = state.activeId
+  }
+  const secondaryTab =
+    state.tabs.find((tab) => tab.id !== primary && tab.kind !== 'guide') ??
+    state.tabs.find((tab) => tab.id !== primary)
+  let secondary = secondaryTab?.id ?? null
+  if (secondary === null) {
+    const existingFiles = state.tabs.find((tab) => tab.kind === 'files')
+    if (existingFiles !== undefined && existingFiles.id !== primary) {
+      secondary = existingFiles.id
+    } else {
+      const tab: RightTab = {
+        id: existingFiles !== undefined ? `files:${Date.now()}` : 'files',
+        kind: 'files',
+        title: previewT('tabFiles'),
+        sessionId: state.sessionId,
+      }
+      state.tabs.push(tab)
+      secondary = tab.id
+    }
+  }
   state.split = true
   state.secondaryId = secondary
   emit()
@@ -194,6 +238,11 @@ export function setSecondaryTab(id: string): void {
   const state = ensureState()
   if (!state.split) return
   if (state.tabs.some((tab) => tab.id === id)) {
+    if (state.activeId === id) {
+      // 与主栏相同则交换，避免两栏渲染同一个标签。
+      if (state.secondaryId !== null && state.secondaryId !== id) state.activeId = state.secondaryId
+      else return
+    }
     state.secondaryId = id
     emit()
   }
@@ -208,7 +257,7 @@ function ensureGuideTab(): void {
   const state = ensureState()
   const guide = state.tabs.find((tab) => tab.kind === 'guide')
   if (guide === undefined) {
-    state.tabs.unshift({ id: 'guide', kind: 'guide', title: '开始' })
+    state.tabs.unshift({ id: 'guide', kind: 'guide', title: previewT('tabStart') })
     state.activeId = 'guide'
   } else {
     state.activeId = guide.id
@@ -231,7 +280,7 @@ export function openFilesTab(sessionId?: string): void {
     activate(existing)
     return
   }
-  const tab: RightTab = { id: 'files', kind: 'files', title: '工作区文件', sessionId: sessionId ?? state.sessionId }
+  const tab: RightTab = { id: 'files', kind: 'files', title: previewT('tabFiles'), sessionId: sessionId ?? state.sessionId }
   state.tabs.push(tab)
   activate(tab)
 }
@@ -245,7 +294,44 @@ export function openDeliverablesTab(sessionId?: string): void {
     activate(existing)
     return
   }
-  const tab: RightTab = { id: 'deliverables', kind: 'deliverables', title: '交付物', sessionId: sessionId ?? state.sessionId }
+  const tab: RightTab = { id: 'deliverables', kind: 'deliverables', title: previewT('tabDeliverables'), sessionId: sessionId ?? state.sessionId }
+  state.tabs.push(tab)
+  activate(tab)
+}
+
+/** 打开「对话大纲」页（提问时间线 + Todo 进度 + 交付物汇总）。 */
+export function openOutlineTab(sessionId?: string): void {
+  const state = ensureState()
+  const resolved = sessionId ?? state.sessionId
+  const existing = state.tabs.find((tab) => tab.kind === 'outline')
+  if (existing !== undefined) {
+    existing.sessionId = resolved
+    activate(existing)
+    return
+  }
+  const tab: RightTab = { id: 'outline', kind: 'outline', title: previewT('tabOutline'), sessionId: resolved }
+  state.tabs.push(tab)
+  activate(tab)
+}
+
+/** 打开「变更审阅」页（可选指定定位的回合）。 */
+export function openChangesTab(sessionId?: string, turn?: number): void {
+  const state = ensureState()
+  const resolved = sessionId ?? state.sessionId
+  const existing = state.tabs.find((tab) => tab.kind === 'changes')
+  if (existing !== undefined) {
+    existing.sessionId = resolved
+    if (turn !== undefined) existing.turn = turn
+    activate(existing)
+    return
+  }
+  const tab: RightTab = {
+    id: 'changes',
+    kind: 'changes',
+    title: previewT('tabChanges'),
+    sessionId: resolved,
+    ...(turn !== undefined ? { turn } : {}),
+  }
   state.tabs.push(tab)
   activate(tab)
 }
@@ -255,6 +341,8 @@ export function openPreviewTab(path: string, sessionId?: string, title?: string)
   const state = ensureState()
   const existing = state.tabs.find((tab) => tab.kind === 'preview' && tab.path === path)
   if (existing !== undefined) {
+    // U-12：跨会话打开同路径文件时同步 sessionId，避免沿用旧会话 cwd 解析相对资源。
+    if (sessionId !== undefined) existing.sessionId = sessionId
     activate(existing)
     return
   }
@@ -269,6 +357,43 @@ export function openPreviewTab(path: string, sessionId?: string, title?: string)
   activate(tab)
 }
 
+/** 在右栏预览标签里沙箱打开一段内存 HTML（代码块 HTML / Mermaid / SVG 预览）。 */
+export function openHtmlPreviewTab(html: string, title = 'HTML 预览', sessionId?: string): void {
+  const state = ensureState()
+  const existing = state.tabs.find((tab) => tab.id === 'preview:inline-html')
+  if (existing !== undefined) {
+    existing.inlineHtml = html
+    existing.title = title
+    if (sessionId !== undefined) existing.sessionId = sessionId
+    activate(existing)
+    return
+  }
+  const tab: RightTab = {
+    id: 'preview:inline-html',
+    kind: 'preview',
+    title,
+    inlineHtml: html,
+    sessionId: sessionId ?? state.sessionId,
+  }
+  state.tabs.push(tab)
+  activate(tab)
+}
+
+/** 打开「侧边支线聊天」标签页（绑定独立 sideSessionId，主对话不受影响）。 */
+export function openSideChatTab(sideSessionId: string, title?: string): void {
+  const state = ensureState()
+  const id = `side-chat:${sideSessionId}`
+  const existing = state.tabs.find((tab) => tab.id === id)
+  if (existing !== undefined) {
+    if (title !== undefined) existing.title = title
+    activate(existing)
+    return
+  }
+  const tab: RightTab = { id, kind: 'chat', title: title ?? '支线聊天', sessionId: sideSessionId }
+  state.tabs.push(tab)
+  activate(tab)
+}
+
 /** 打开「终端」页（会话工作区内执行命令）。 */
 export function openTerminalTab(sessionId?: string): void {
   const state = ensureState()
@@ -278,7 +403,7 @@ export function openTerminalTab(sessionId?: string): void {
     activate(existing)
     return
   }
-  const tab: RightTab = { id: 'terminal', kind: 'terminal', title: '终端', sessionId: sessionId ?? state.sessionId }
+  const tab: RightTab = { id: 'terminal', kind: 'terminal', title: previewT('tabTerminal'), sessionId: sessionId ?? state.sessionId }
   state.tabs.push(tab)
   activate(tab)
 }
@@ -292,7 +417,7 @@ export function openBrowserTab(url?: string): void {
     activate(existing)
     return
   }
-  const tab: RightTab = { id: 'browser', kind: 'browser', title: '浏览器', url }
+  const tab: RightTab = { id: 'browser', kind: 'browser', title: previewT('tabBrowser'), url }
   state.tabs.push(tab)
   activate(tab)
 }
@@ -304,7 +429,7 @@ export function openToolsTab(): void {  const state = ensureState()
     activate(existing)
     return
   }
-  const tab: RightTab = { id: 'tools', kind: 'tools', title: '更多工具' }
+  const tab: RightTab = { id: 'tools', kind: 'tools', title: previewT('tabTools') }
   state.tabs.push(tab)
   activate(tab)
 }
@@ -348,15 +473,72 @@ export function closeTab(id: string): void {
     const next = state.tabs[index] ?? state.tabs[index - 1] ?? state.tabs[0]
     state.activeId = next?.id ?? null
   }
+  // U-12：关掉次栏（或导致 activeId 失效/两栏同标签）时退出分屏，绝不回落渲染 GuideTab 顶替。
+  const hasId = (tid: string | null): boolean => tid !== null && state.tabs.some((tab) => tab.id === tid)
+  if (state.split && (!hasId(state.secondaryId) || !hasId(state.activeId) || state.activeId === state.secondaryId)) {
+    state.split = false
+    state.secondaryId = null
+  }
   emit()
 }
 
 export function setActiveTab(id: string): void {
   const state = ensureState()
   if (state.tabs.some((tab) => tab.id === id)) {
-    state.activeId = id
+    if (state.split && state.secondaryId === id) {
+      // 点次栏标签：若它与当前主栏不同则交换主副，避免同一标签同时占两栏。
+      const prevActive = state.activeId
+      state.activeId = id
+      state.secondaryId = prevActive !== null && prevActive !== id ? prevActive : null
+      if (state.secondaryId === null) {
+        state.split = false
+      }
+    } else {
+      state.activeId = id
+    }
     emit()
   }
+}
+
+/** U-12：拖拽标签排序（把 draggedId 移到 targetId 的位置）。 */
+export function moveTab(draggedId: string, targetId: string): void {
+  const state = ensureState()
+  if (draggedId === targetId) return
+  const from = state.tabs.findIndex((tab) => tab.id === draggedId)
+  const to = state.tabs.findIndex((tab) => tab.id === targetId)
+  if (from < 0 || to < 0) return
+  const next = state.tabs.slice()
+  const [moved] = next.splice(from, 1)
+  next.splice(to, 0, moved)
+  state.tabs = next
+  emit()
+}
+
+/**
+ * U-12：拖拽到分屏区域。
+ * 指定 targetId 时以 targetId 为主栏、draggedId 为次栏开启分屏；否则以 draggedId 为主栏另选一个次栏。
+ */
+export function splitWithTab(draggedId: string, targetId?: string): void {
+  const state = ensureState()
+  const dragged = state.tabs.find((tab) => tab.id === draggedId)
+  if (dragged === undefined) return
+  if (targetId !== undefined && targetId !== draggedId && state.tabs.some((tab) => tab.id === targetId)) {
+    state.activeId = targetId
+    state.secondaryId = draggedId
+    state.split = true
+    emit()
+    return
+  }
+  state.activeId = draggedId
+  const secondary = state.tabs.find((tab) => tab.id !== draggedId && tab.kind !== 'guide') ?? state.tabs.find((tab) => tab.id !== draggedId)
+  if (secondary === undefined) {
+    state.split = false
+    state.secondaryId = null
+  } else {
+    state.split = true
+    state.secondaryId = secondary.id
+  }
+  emit()
 }
 
 /** 当前激活标签。 */
@@ -377,6 +559,7 @@ function baseName(path: string): string {
   toggle: toggleRightPanel,
   setFullscreen,
   toggleFullscreen,
+  toggleSplit,
   openFiles: openFilesTab,
   openPreview: openPreviewTab,
   openDeliverables: openDeliverablesTab,
@@ -385,6 +568,9 @@ function baseName(path: string): string {
   openTools: openToolsTab,
   openBot: openBotTab,
   openRoom: openRoomTab,
+  closeTab,
+  moveTab,
+  splitWithTab,
   setCurrentSession,
   getCurrentSession,
   // 供会话头入口反映开合态（`chrome-components.tsx` 的 HeaderUtilities）。

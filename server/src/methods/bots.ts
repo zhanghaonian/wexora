@@ -242,7 +242,8 @@ export function registerBotMethods(deps: {
     'bot.soul.update': async (payload) => bots.updateSoul(str(payload?.botId), str(payload?.text)),
     'bot.memory.read': async (payload) => bots.memory(str(payload?.botId)),
     'bot.memory.update': async (payload) => bots.updateMemory(str(payload?.botId), str(payload?.text)),
-    'bot.memory.forget': async (payload) => bots.forget(str(payload?.botId), str(payload?.fact)),
+    'bot.memory.forget': async (payload) =>
+      bots.forget(str(payload?.botId), str(payload?.fact), { fuzzy: payload?.fuzzy === true }),
     'bot.memory.upkeep': async (payload) => bots.memoryUpkeep(str(payload?.botId), str(payload?.text)),
     'bot.memory.history': async (payload) => bots.memoryHistory(str(payload?.botId)),
     'bot.memory.undo': async (payload) => bots.memoryUndo(str(payload?.botId)),

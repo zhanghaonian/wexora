@@ -1,33 +1,14 @@
 /**
- * 临时 ambient 声明（仅类型）。
+ * ambient 声明（仅类型）。
  *
- * A1 安装下列依赖之前，`npx tsc --noEmit` 需要这些通配声明才能解析对话域名册里
- * 的 `./client` 子路径与两个静态 UI 库。安装后 TypeScript 会优先命中真实类型，
- * 本文件即可删除。
+ * E-2：`dsh-client-ui-slots`、`dsh-client-ui-primitives` 与 dsh 各包的 `./client`
+ * 子路径上的 `export = any` 通配声明已删除——这些包早已在 `package.json` 里，
+ * 且各自带真实 `types`（`lib/types/index.d.ts` / `exports['./client'].types`）。
+ * 通配声明会把真实类型整片遮蔽成 `any`，使前端 `tsc` 变成空转，故移除。
  *
  * 不要在这里声明 host 侧包（`dsh-api-*` / `dsh-typert-registry` 等）——它们有
- * 自己的 `dsh.client` 名，且 `./client` 是 loader 入口，通配声明只服务对话域名册。
+ * 自己的 `dsh.client` 名，且 `./client` 是 loader 入口。
  */
-
-declare module '@deepseek-ai/dsh-client-ui-slots' {
-  const mod: any
-  export = mod
-}
-
-declare module '@deepseek-ai/dsh-client-ui-primitives' {
-  const mod: any
-  export = mod
-}
-
-/** 对话域名册里的浏览器 loader 入口（`window.__ModuleLoader__.load` 的导出面）。 */
-declare module '@deepseek-ai/*/client' {
-  const mod: {
-    apply: (ctx: any, config?: any) => any
-    inject?: readonly string[]
-    [key: string]: any
-  }
-  export = mod
-}
 
 /**
  * `js-yaml` 的最小类型面（包未自带类型，项目也未装 `@types/js-yaml`）。
@@ -83,6 +64,15 @@ interface WexoraServerBridge {
   onBackendReady(callback: (info: WexoraServerBridgeInfo) => void): () => void
   /** 要求主进程重新解析后端。 */
   retryBackend(): void
+  /** 内嵌浏览器 iframe 中执行选取脚本（主进程跨源桥）。 */
+  browserFrameEval?(payload: { frameUrl?: string; script: string }): Promise<{ ok: boolean; result?: unknown; error?: string }>
+  /** 截取主窗口指定矩形区域像素，返回 PNG dataURL。 */
+  captureRegion?(rect: { x: number; y: number; width: number; height: number }): Promise<{
+    ok: boolean
+    dataUrl?: string
+    size?: { width: number; height: number }
+    error?: string
+  }>
   /** 顶部应用栏：弹原生菜单。 */
   openMenu(name: 'application' | 'edit', x: number, y: number): Promise<void>
   /** 顶部应用栏命令。 */
@@ -117,9 +107,52 @@ interface WexoraServerBridge {
   /** P3-9：下载更新（进度经 onUpdateState 推送）。 */
   downloadUpdate(): Promise<WexoraUpdateState>
   /** P3-9：退出并安装（已下载完成）。 */
-  installUpdate(): void
+  installUpdate(): Promise<WexoraUpdateState>
+  cancelUpdateDownload?(): Promise<WexoraUpdateState>
+  setUpdateSettings?(patch: {
+    autoCheck?: boolean
+    autoDownload?: boolean
+    autoInstallOnQuit?: boolean
+    silentInstall?: boolean
+    channel?: 'stable' | 'beta'
+    notify?: boolean
+  }): Promise<WexoraUpdateState>
+  openSettings?(section?: string): Promise<void>
+  getNotificationSettings?(): Promise<WexoraNotificationSettings>
+  setNotificationSettings?(patch: Partial<WexoraNotificationSettings> & { categories?: Partial<WexoraNotificationSettings['categories']> }): Promise<WexoraNotificationSettings>
+  getNotificationStatus?(): Promise<{
+    supported: boolean
+    canOpenSystemSettings: boolean
+    settings: WexoraNotificationSettings
+  }>
+  openSystemNotificationSettings?(): Promise<boolean>
+  onNotificationSettings?(callback: (settings: WexoraNotificationSettings) => void): () => void
+  setAttentionCount?(count: number): Promise<number>
+  onNotificationAction?(callback: (action: WexoraNotificationAction) => void): () => void
   /** P3-9：更新状态推送。 */
   onUpdateState(callback: (state: WexoraUpdateState) => void): () => void
+}
+
+type WexoraNotificationAction =
+  | { type: 'session'; sessionId: string }
+  | { type: 'bot'; botId: string }
+  | { type: 'settings'; section?: string }
+  | { type: 'update' }
+
+interface WexoraNotificationSettings {
+  enabled: boolean
+  sound: boolean
+  notifyWhenFocused: boolean
+  categories: {
+    approval: boolean
+    question: boolean
+    turnComplete: boolean
+    bot: boolean
+    update: boolean
+  }
+  quietHoursEnabled: boolean
+  quietHoursStart: string
+  quietHoursEnd: string
 }
 
 /** 更新状态（与 `shell/src/preload.ts` 的 `UpdateState` 同形）。 */
@@ -132,14 +165,28 @@ interface WexoraUpdateState {
     | 'not-available'
     | 'downloading'
     | 'downloaded'
+    | 'installing'
     | 'error'
   currentVersion: string
   version?: string
   notes?: string
+  releaseDate?: string
   percent?: number
   received?: number
   total?: number
+  bytesPerSecond?: number
   error?: string
+  backgroundError?: string
+  lastCheckedAt?: number
+  settings?: {
+    autoCheck: boolean
+    autoDownload: boolean
+    autoInstallOnQuit: boolean
+    silentInstall: boolean
+    channel: 'stable' | 'beta'
+    notify: boolean
+  }
+  rollbackNotice?: { rapidExits: number; previousVersion?: string; releasesUrl: string }
 }
 
 /** `index.html` 内联启动页的句柄。 */

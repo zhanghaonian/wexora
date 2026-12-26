@@ -924,7 +924,7 @@ cordis 插件里做，本次没有接。
 
 | ID | 项 | 状态 | 验证 |
 |---|---|---|---|
-| P5-1 | 单测框架 + 覆盖率 | ✅ 完成 | vitest，82 个测试，行覆盖 84% |
+| P5-1 | 单测框架 + 覆盖率 | ✅ 完成 | vitest，33 个测试文件（以 `npm test` 实测为准） |
 | P5-2 | CI 流水线 | ✅ 完成 | `.github/workflows/ci.yml` + `cross-platform.yml` |
 | P5-3 | pre-push 钩子 | ✅ 完成 | `.githooks/pre-push`（按改动面跑测试） |
 | P5-4 | 跨平台（macOS/Linux） | ◐ 第一阶段 | 构建配置 + CI 矩阵；打包 / 签名未做 |
@@ -974,8 +974,8 @@ cordis 插件里做，本次没有接。
 
 ### P5-1 没有单元测试框架与覆盖率
 
-- **缺口**：全仓无 vitest / jest / playwright 配置，无 `*.test.*` / `*.spec.*`。测试是 42 个手写 `verify-*.mjs` 脚本 + 12 个 E2E 用例。没有覆盖率统计，也没有覆盖率门禁。
-- **现状**：`server/scripts/verify*.mjs`（42 个）、`e2e/run.mjs`（E01–E12）、`e2e/gate.json`（最近 12/12 PASS）。
+- **缺口**：早期全仓无 vitest / jest / playwright 配置；当前已有 vitest 单测（`server/tests/*.test.ts`）+ 手写集成脚本（`verify-*.mjs`）+ E2E 三层，并配置覆盖率门禁（本节记录的是整改前缺口与当时基线，实时数量以 `check-docs` 校验段为准）。
+- **现状（计数与代码同步由 `npm run docs:check` 校验）**：测试是 93 个手写 `verify-*.mjs` 脚本 + 12 个 E2E 用例；`server/scripts/verify-*.mjs`（93 个）、`e2e/run.mjs`（E01–E12）、`vitest，33 个测试文件`。
 - **参照**：单测 + 集成 + E2E 三层 + 覆盖率门禁。
 - **补齐**：
   1. 引入 vitest（与 Vite 栈一致），把纯函数（`contextBudget`、`pricing`、`toolPermissions` 规则求值、`memory` 打分）先补单测。

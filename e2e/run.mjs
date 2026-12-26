@@ -137,6 +137,23 @@ test('E09', '工具循环', async () => {
   }
 })
 
+test('E10', '会话导出与检索', async () => {
+  const created = await call('session.create', { title: 'E10 export probe', workspaceId: 'default' })
+  const sessionId = created?.value?.sessionId
+  if (typeof sessionId !== 'string' || sessionId.length === 0) {
+    return { status: 'FAIL', evidence: `create=${JSON.stringify(created).slice(0, 120)}` }
+  }
+  const exp = await call('session.export', { sessionId, format: 'markdown' })
+  const found = await call('session.search', { query: 'E10 export probe' })
+  const items = Array.isArray(found?.value?.items) ? found.value.items : []
+  const hit = items.some((it) => it?.sessionId === sessionId)
+  const ok = exp?.value?.filename !== undefined && hit
+  return {
+    status: ok ? 'PASS' : 'FAIL',
+    evidence: `file=${exp?.value?.filename ?? 'none'} hit=${hit}`,
+  }
+})
+
 test('E11', '备份与恢复', async () => {
   await call('backup.create', { label: 'e2e' })
   const listed = await call('backup.list', {})

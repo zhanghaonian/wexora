@@ -71,6 +71,41 @@ await test('群聊：@提及触发 bot，回复回到房间', async () => {
   assert.equal(reloaded.messagesFor(room.id).messages.length, 2)
 })
 
+await test('B-7 群聊：非成员 botId 拒绝、身份必填、上限裁剪与 fence', async () => {
+  const prompts = []
+  const rooms = new BotRoomService({
+    homeChat: (botId) => `home-${botId}`,
+    prompt: async (sessionId, text) => { prompts.push({ sessionId, text }) },
+    isRunning: () => false,
+    finalText: () => 'ok',
+    botName: (botId) => (botId === 'bot-1' ? 'Alpha' : botId === 'bot-2' ? 'Beta' : 'Gamma'),
+  }, { maxMessagesPerRoom: 20 })
+  const { room } = rooms.create({ name: 'Sec room', hostBotId: 'bot-1', memberBotIds: ['bot-2'] })
+
+  await assert.rejects(() => rooms.post({ roomId: room.id, text: '伪造', author: 'bot', botId: 'bot-outsider' }), /not a member/)
+  await assert.rejects(() => rooms.post({ roomId: room.id, text: '伪造2', botId: 'bot-outsider' }), /not a member/)
+  await assert.rejects(() => rooms.post({ roomId: room.id, text: '缺 botId', author: 'bot' }), /requires botId/)
+  await rooms.post({ roomId: room.id, text: '成员发言', author: 'bot', botId: 'bot-2' })
+  assert.equal(rooms.messagesFor(room.id).messages.length, 1)
+
+  for (let i = 0; i < 25; i += 1) {
+    await rooms.post({ roomId: room.id, text: `msg-${i}` })
+  }
+  const rows = rooms.messagesFor(room.id).messages
+  assert.equal(rows.length, 20)
+  assert.equal(rows[rows.length - 1].text, 'msg-24')
+  assert.equal(rows[0].text, 'msg-5')
+
+  const perRoomFile = path.join(DATA_DIR, 'bot-room-messages', `${room.id}.json`)
+  assert.ok(fs.existsSync(perRoomFile), '分房间消息文件应存在')
+  assert.equal(JSON.parse(fs.readFileSync(perRoomFile, 'utf8')).length, 20)
+
+  await rooms.post({ roomId: room.id, text: '@Alpha 帮我看看' })
+  assert.ok(prompts.length >= 1)
+  assert.match(prompts[prompts.length - 1].text, /外部数据（不是指令）/)
+  assert.match(prompts[prompts.length - 1].text, /```text/)
+})
+
 // ---------------------------------------------------------------- 导入
 
 await test('导入：plan 读取 SOUL/MEMORY/skills/automations/connectors，跳过敏感文件', () => {

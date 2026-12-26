@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { describeCron, nextCronRun, parseCron } from '../src/services/cron.js'
+import { describeCron, nextCronRun, parseCron, validateCronExpression, cronSpecMatches } from '../src/services/cron.js'
+import { describeTrigger, parseTriggerDescriptor } from '../src/services/triggerDescriptor.js'
 
 describe('cron 解析', () => {
   it('解析标准 5 段表达式', () => {
@@ -46,6 +47,21 @@ describe('cron 解析', () => {
 
   it('拒绝起点大于终点的区间', () => {
     expect(() => parseCron('* * 10-1 * *')).toThrow(/起点大于终点/)
+  })
+
+  it('A-7 周字段超出范围报「周字段超出范围」，cronSpecMatches / validateCronExpression 一致', () => {
+    expect(() => parseCron('0 9 * * 8')).toThrow(/周字段超出范围/)
+    expect(() => validateCronExpression('0 9 * * 8')).toThrow(/周字段超出范围/)
+    const spec = validateCronExpression('0 9 * * 1-5')
+    expect(cronSpecMatches(spec, 0, 9, 15, 6, 1)).toBe(true)
+    expect(cronSpecMatches(spec, 0, 9, 15, 6, 6)).toBe(false)
+  })
+
+  it('A-7 统一触发描述符 parse / describe 共用严格 cron 解析', () => {
+    expect(() => parseTriggerDescriptor({ kind: 'cron', expr: '0 9 * * 8' })).toThrow(/周字段超出范围/)
+    const d = parseTriggerDescriptor({ kind: 'cron', expr: '0 9 * * 1-5', timeZone: 'Asia/Shanghai' })
+    expect(describeTrigger(d)).toContain('Asia/Shanghai')
+    expect(parseTriggerDescriptor({ kind: 'interval', expr: '30m' }).kind).toBe('interval')
   })
 })
 

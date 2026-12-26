@@ -19,7 +19,7 @@
 
 import type { ReactNode } from 'react'
 import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
-import { ModelsSection, type ModelsSectionInjected } from './ModelsSection'
+import { ModelsSection, type ModelsSectionInjected, type ModelsTranslate } from './ModelsSection'
 import { SettingsShell, createSectionsSource } from './SettingsShell'
 import { ModelsSettingsStore } from './store'
 import { createSettingsSchemaOperations } from './schema-operations'
@@ -36,8 +36,10 @@ export const inject = [
 ]
 
 export function apply(ctx: ClientContext): void {
-  // ambient 声明遮蔽了 ui-slots 的真实类型，无法合并 LocaleNamespaceMap，
-  // 因此走 locale 服务的非类型化 register(ns, locale, dict) 重载。
+  // 上游 `@deepseek-ai/dsh-client-ui-settings-models` 已把 `settings.models`
+  // 合并进 `LocaleNamespaceMap`，键域是它自己那份词典；Wexora 这份镜像词典的
+  // 键集与之不同（多出 default/defaultSet/defaultFailed/protocol 等），同一个
+  // 命名空间无法再次合并，所以 register 走非类型化重载（下面 bind 同理）。
   ctx.effect(() => {
     const offZh = ctx.locale.register(MODELS_NS, 'zh', zh)
     const offEn = ctx.locale.register(MODELS_NS, 'en', en)
@@ -46,7 +48,10 @@ export function apply(ctx: ClientContext): void {
       offEn()
     }
   }, 'wexora-models: copy dictionaries')
-  const t = ctx.locale.bind(MODELS_NS)
+  // `bind` 的泛型重载会把键域钉在上游那份词典上；先退到 string 形参走非类型化
+  // 重载，再交给本地 `ModelsTranslate`（键域 = 本地 `ModelsKey`）收窄。
+  const modelsNs: string = MODELS_NS
+  const t: ModelsTranslate = ctx.locale.bind(modelsNs)
 
   const connection = ctx.get('connection')
   const schema = createSettingsSchemaOperations(ctx.settingsSchema)

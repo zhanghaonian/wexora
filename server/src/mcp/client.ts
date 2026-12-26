@@ -13,6 +13,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { buildToolEnv, mergeMcpEnv } from '../services/toolEnv.js'
 
 export const PROTOCOL_VERSION = '2024-11-05'
 export const DEFAULT_TIMEOUT = 30_000
@@ -87,7 +88,11 @@ class StdioTransport {
       let proc: ChildProcessWithoutNullStreams
       try {
         proc = spawn(argv[0] as string, (argv.slice(1) as string[]), {
-          env: { ...process.env, ...this.env },
+          // 只给白名单变量 + 服务器显式声明的 env，不继承主进程全部环境变量：
+          // 否则 MCP 子进程能读到 ANTHROPIC_API_KEY / WEXORA_* 等机密。
+          // 用 mergeMcpEnv（不是 mergeToolEnv）：配置里的 env 是用户填的，
+          // 凭据类变量名要放行，只挡宿主内部命名空间与动态加载器。
+          env: mergeMcpEnv(buildToolEnv(), this.env),
           windowsHide: true,
           // POSIX 独立成组：关闭时按组杀，避免 MCP server 的子孙进程残留。
           detached: process.platform !== 'win32',

@@ -16,6 +16,8 @@ import https from 'node:https'
 import zlib from 'node:zlib'
 import { TextDecoder } from 'node:util'
 
+import { assertPublicUrl, isHttpUrl } from './urlGuard.js'
+
 /** 与 Chromium 桌面版接近的 UA：部分站点对 curl / node 直接 403。 */
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -53,10 +55,6 @@ interface PageResponse {
   headers: http.IncomingHttpHeaders
   body: Buffer
   truncated: boolean
-}
-
-function isHttpUrl(value: string): boolean {
-  return /^https?:\/\//i.test(value)
 }
 
 /** 读取可能重复出现的响应头（Node 对 set-cookie 之外的多值头会合并）。 */
@@ -168,11 +166,16 @@ function requestPage(
             reject(new Error(`重定向到了不支持的协议：${next.slice(0, 32)}`))
             return
           }
-          resolve(
-            requestPage(next, {
-              ...options,
-              redirects: options.redirects + 1,
-            }),
+          // 逐跳校验：公网 URL 302 到内网地址同样要拦，否则守卫可被重定向绕过。
+          assertPublicUrl(new URL(next)).then(
+            () =>
+              resolve(
+                requestPage(next, {
+                  ...options,
+                  redirects: options.redirects + 1,
+                }),
+              ),
+            (error) => reject(error),
           )
           return
         }
@@ -249,6 +252,9 @@ export async function inspectUrl(url: string, timeoutMs = DEFAULT_TIMEOUT_MS): P
     }
   }
   try {
+    // SSRF 守卫：与 fetch_url / fetch_rendered 共用 urlGuard 的判定，
+    // 在任何网络动作之前拦掉内网 / 回环 / 云元数据地址。
+    await assertPublicUrl(new URL(target))
     const response = await requestPage(target, {
       timeoutMs,
       maxBytes: 0,
@@ -306,6 +312,8 @@ export async function fetchPage(
     const requested = typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes)
       ? options.maxBytes
       : DEFAULT_MAX_BYTES
+    // SSRF 守卫：与 inspectUrl 同一套判定，在任何网络动作之前执行。
+    await assertPublicUrl(new URL(target))
     const response = await requestPage(target, {
       timeoutMs,
       maxBytes: Math.max(1024, Math.min(requested, 8 * 1024 * 1024)),

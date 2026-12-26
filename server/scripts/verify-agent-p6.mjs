@@ -317,6 +317,72 @@ try {
       extra,
     )
   }
+  // ------------------------------------------------------------ C-13 根级租户选择、非法拒绝与配额
+  {
+    const root = path.join(tmp, 'c13-root')
+    const savedData = process.env.WEXORA_SERVER_DATA
+    const savedTenant = process.env.WEXORA_TENANT_ID
+    try {
+      process.env.WEXORA_SERVER_DATA = root
+      delete process.env.WEXORA_TENANT_ID
+      fs.mkdirSync(root, { recursive: true })
+      const tenantMod = await loadTs("export * from './tenant.ts';\n", servicesDir)
+      const sessionsMod = await loadTs("export { SessionService } from './sessions.ts';\n", servicesDir)
+      const auditMod = await loadTs("export { AuditLog } from './audit.ts';\n", servicesDir)
+
+      // ① tenant.id = 'acme' → 重建服务 → dataDir 以 tenants/acme 结尾，会话/审计文件都在该目录
+      tenantMod.selectTenant({ id: 'acme' })
+      const sAcme = new sessionsMod.SessionService()
+      const { sessionId: acmeSid } = sAcme.create({ title: 'acme-session' })
+      sAcme.persist?.()
+      const logAcme = new auditMod.AuditLog()
+      logAcme.record({ type: 'tenant.test', sessionId: acmeSid, outcome: 'ok' })
+      const infoAcme = tenantMod.tenantInfo()
+      const expectedDir = path.join(root, 'tenants', 'acme')
+      check(
+        'C-13 ① tenant.id=acme 后 tenantInfo().dataDir 与落盘隔离',
+        infoAcme.dataDir === expectedDir && fs.existsSync(path.join(expectedDir, 'sessions', acmeSid + '.json')) && fs.existsSync(path.join(expectedDir, 'audit.jsonl')),
+        JSON.stringify({ infoAcme, expectedDir }),
+      )
+
+      // ② tenant.id = '..' 在写入时拒绝且不破坏现有配置
+      let badRejected = false
+      try {
+        tenantMod.selectTenant({ id: '..' })
+      } catch (err) {
+        badRejected = err?.code === 'bad-request' || /非法租户/.test(String(err?.message))
+      }
+      check(
+        'C-13 ② 非法 tenant.id 在写入时拒绝且 tenantInfo 仍指向 acme',
+        badRejected && tenantMod.tenantInfo().tenantId === 'acme',
+        JSON.stringify({ badRejected, current: tenantMod.tenantInfo().tenantId }),
+      )
+
+      // ③ limits.sessions = 3 时第 4 个 session.create 返回 tenant-quota-exceeded
+      tenantMod.selectTenant({ id: 'quota-ns', limits: { sessions: 3 } })
+      const sQuota = new sessionsMod.SessionService()
+      const createdIds = []
+      for (let i = 0; i < 3; i += 1) createdIds.push(sQuota.create({ title: 'q' + i }).sessionId)
+      let quotaCode = ''
+      try {
+        sQuota.create({ title: 'q4' })
+      } catch (err) {
+        quotaCode = err?.code ?? String(err)
+      }
+      const infoQuota = tenantMod.tenantInfo()
+      check(
+        'C-13 ③ limits.sessions=3 第 4 个会话返回 tenant-quota-exceeded 且 tenant.info 带 limits/usage',
+        quotaCode === 'tenant-quota-exceeded' && infoQuota.limits?.sessions === 3 && infoQuota.usage.sessions >= 3,
+        JSON.stringify({ quotaCode, infoQuota: { limits: infoQuota.limits, usage: infoQuota.usage } }),
+      )
+    } finally {
+      try { fs.rmSync(path.join(root, 'tenant.json'), { force: true }) } catch { /* ignore */ }
+      if (savedData === undefined) delete process.env.WEXORA_SERVER_DATA
+      else process.env.WEXORA_SERVER_DATA = savedData
+      if (savedTenant === undefined) delete process.env.WEXORA_TENANT_ID
+      else process.env.WEXORA_TENANT_ID = savedTenant
+    }
+  }
 } catch (error) {
   console.error(error)
   process.exit(2)

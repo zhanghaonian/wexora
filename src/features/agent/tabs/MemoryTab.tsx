@@ -17,6 +17,7 @@ import {
   messageOf,
   type Translate,
 } from './shared'
+import { MemorySettingsCard } from './MemorySettingsCard'
 
 export interface MemoryTabProps {
   host: AgentHost
@@ -180,6 +181,7 @@ export function MemoryTab(props: MemoryTabProps): React.ReactNode {
 
   return (
     <section className="wx-agent-section">
+      <MemorySettingsCard />
       <div className="wx-agent-section-head">
         <div className="wx-agent-toolbar">
           <select

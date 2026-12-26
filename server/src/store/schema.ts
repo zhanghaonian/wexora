@@ -107,6 +107,49 @@ export function migrateFile(
   return { data: next, migrated: true, fromVersion, toVersion: current }
 }
 
+/**
+ * A-9：任务域信息架构收敛的迁移表（合并到统一「待办」命名空间前的第一步：显式 scope）。
+ * - tasks（boards / crossSession / tasks）：补 scope（session | workspace | global）；
+ * - botItems（items）：补 scope = 'bot'。
+ * 纯增量不删字段，供 migrateFile 在旧版本（v0）文件上执行。
+ */
+export const TASK_SCOPE_MIGRATIONS: readonly Migration[] = [
+  {
+    from: 0,
+    to: 1,
+    run(data) {
+      const withScope = (value: unknown, scopeFn: (row: Record<string, unknown>) => string): unknown => {
+        if (!Array.isArray(value)) return value
+        return value.map((row) => {
+          if (row === null || typeof row !== 'object' || Array.isArray(row)) return row
+          const rec = row as Record<string, unknown>
+          return rec.scope !== undefined ? rec : { ...rec, scope: scopeFn(rec) }
+        })
+      }
+      const out: Record<string, unknown> = { ...data }
+      if (Array.isArray(data.items)) out.items = withScope(data.items, () => 'bot')
+      if (Array.isArray(data.tasks)) out.tasks = withScope(data.tasks, (row) => (typeof row.workspaceId === 'string' ? 'workspace' : 'session'))
+      if (Array.isArray(data.crossSession)) out.crossSession = withScope(data.crossSession, () => 'global')
+      if (data.boards !== null && typeof data.boards === 'object' && !Array.isArray(data.boards)) {
+        const boards: Record<string, unknown> = {}
+        for (const [key, board] of Object.entries(data.boards as Record<string, unknown>)) {
+          if (board !== null && typeof board === 'object' && !Array.isArray(board)) {
+            const b = board as Record<string, unknown>
+            boards[key] = Array.isArray(b.tasks)
+              ? { ...b, tasks: withScope(b.tasks, () => (typeof b.workspaceId === 'string' ? 'workspace' : 'session')) }
+              : b
+          } else {
+            boards[key] = board
+          }
+        }
+        out.boards = boards
+      }
+      return out
+    },
+  },
+]
+
+
 /** 给新文件写初始版本号（调用方在首次持久化时用）。 */
 export function withSchemaVersion(data: Record<string, unknown>): Record<string, unknown> {
   return { ...data, _schemaVersion: SCHEMA_VERSION }

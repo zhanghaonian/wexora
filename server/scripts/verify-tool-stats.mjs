@@ -6,13 +6,13 @@
  *   node server/scripts/verify-tool-stats.mjs
  */
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SERVER_ROOT = path.resolve(HERE, '..')
 
 const { listToolStats, recordToolCall, resetToolStats } = await import(
-  path.join(SERVER_ROOT, 'dist', 'services', 'toolStats.js')
+  pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'toolStats.js')).href
 )
 
 resetToolStats()

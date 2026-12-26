@@ -1,14 +1,9 @@
 /**
- * 最小 XLSX 写入器（零第三方依赖）。
+ * XLSX 写入器（零第三方依赖）。
  *
- * 复用 officeWrite.ts 的 ZIP 写入器，自己拼 OOXML：
- *   - 多 sheet；
- *   - 表头加粗 + 底色；
- *   - 列宽；
- *   - 冻结首行；
- *   - 数字 / 文本单元格。
+ * 支持：多工作表、表头样式、自动列宽、冻结首行/多行、公式（`=` 字符串或 { formula } 对象）、
+ * 数字 / 货币 / 百分比 / 日期格式、布尔值、自动筛选、合并单元格、主题色标签与合计行高亮。
  */
-
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
@@ -22,9 +17,7 @@ const CRC_TABLE = (() => {
   const table = new Array<number>(256)
   for (let index = 0; index < 256; index += 1) {
     let value = index
-    for (let bit = 0; bit < 8; bit += 1) {
-      value = (value & 1) === 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1
-    }
+    for (let bit = 0; bit < 8; bit += 1) value = (value & 1) === 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1
     table[index] = value >>> 0
   }
   return table
@@ -101,20 +94,41 @@ function writeZip(entries: ZipEntry[]): Buffer {
 
 function escapeXml(value: string): string {
   return value
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
 }
 
+export type XlsxColumnFormat = 'text' | 'number' | 'int' | 'currency' | 'percent' | 'date'
+
+export interface XlsxFormulaCell {
+  formula: string
+  value?: string | number
+  format?: XlsxColumnFormat
+}
+
+export type XlsxCellValue = string | number | boolean | null | undefined | XlsxFormulaCell
+
 export interface XlsxSheet {
   name: string
   headers?: string[]
-  rows: Array<Array<string | number>>
-  /** 列宽（字符数），缺省 14。 */
+  rows: Array<Array<XlsxCellValue>>
+  /** 列宽（字符数），未给足全部列时其余列按内容自动估算。 */
   widths?: number[]
-  /** 是否冻结首行（默认 true）。 */
+  /** 是否冻结表头行（默认 true；同时冻结标题行，如 title 存在则冻结到表头）。 */
   freezeHeader?: boolean
+  /** 每列数字格式（对应列下标，表头不占数据列下标）。 */
+  columnFormats?: XlsxColumnFormat[]
+  /** 是否启用表头自动筛选（默认 true，当有表头时）。 */
+  autoFilter?: boolean
+  /** 表格顶部合并标题（存在时表头下移到第 2 行）。 */
+  title?: string
+  /** 工作表标签颜色（RRGGBB 或 AARRGGBB）。 */
+  tabColor?: string
+  /** 额外合并区域，例如 ['B2:C2']。 */
+  merges?: string[]
 }
 
 function columnName(index: number): string {
@@ -128,76 +142,200 @@ function columnName(index: number): string {
   return name
 }
 
-function cellXml(value: string | number, reference: string, style: number): string {
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return `<c r="${reference}" s="${style}"><v>${value}</v></c>`
-  }
-  const text = String(value ?? '')
-  return `<c r="${reference}" s="${style}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(text)}</t></is></c>`
+// 样式索引：
+// 0 默认；1 表头；2 大标题；3 正文文本；4 两位小数；5 整数；6 货币；7 百分比；8 日期；
+// 9 合计文本；10 合计数值；11 居中正文。
+function formatStyleIndex(format: XlsxColumnFormat | undefined, boldRow: boolean): number {
+  if (format === 'currency') return 6
+  if (format === 'percent') return 7
+  if (format === 'date') return 8
+  if (format === 'int') return 5
+  if (format === 'number') return 4
+  return boldRow ? 9 : 3
 }
 
-function sheetXml(sheet: XlsxSheet): string {
-  const headers = sheet.headers ?? []
-  const columns = Math.max(1, headers.length, ...sheet.rows.map((row) => row.length))
-  const widths = sheet.widths ?? Array.from({ length: columns }, () => 14)
-  const cols = widths
-    .slice(0, columns)
-    .map((width, index) => `<col min="${index + 1}" max="${index + 1}" width="${width}" customWidth="1"/>`)
-    .join('')
-  const headerRow =
-    headers.length === 0
-      ? ''
-      : `<row r="1">${headers.map((value, index) => cellXml(value, `${columnName(index)}1`, 1)).join('')}</row>`
-  const rows = sheet.rows
-    .map((row, rowIndex) => {
-      const rowNumber = rowIndex + (headers.length > 0 ? 2 : 1)
-      const cells = row
-        .map((value, columnIndex) => cellXml(value, `${columnName(columnIndex)}${rowNumber}`, 0))
-        .join('')
-      return `<row r="${rowNumber}">${cells}</row>`
-    })
-    .join('')
-  const pane =
-    sheet.freezeHeader === false || headers.length === 0
-      ? ''
-      : '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/>'
-  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+function cellXml(
+  value: XlsxCellValue,
+  reference: string,
+  style: number,
+  defaultFormat?: XlsxColumnFormat,
+): string {
+  const effectiveStyle = ((): number => {
+    if (value !== null && typeof value === 'object' && 'formula' in value) {
+      if (value.format !== undefined) return formatStyleIndex(value.format, false)
+      if (defaultFormat !== undefined) return formatStyleIndex(defaultFormat, false)
+      return style === 3 || style === 9 ? 4 : style
+    }
+    return style
+  })()
+
+  if (value !== null && typeof value === 'object' && 'formula' in value) {
+    const formula = String(value.formula ?? '').replace(/^=/, '').trim().slice(0, 8192)
+    const cached =
+      value.value === undefined
+        ? ''
+        : typeof value.value === 'number' && Number.isFinite(value.value)
+          ? `<v>${value.value}</v>`
+          : `<v>${escapeXml(String(value.value))}</v>`
+    return `<c r="${reference}" s="${effectiveStyle}"><f>${escapeXml(formula)}</f>${cached}</c>`
+  }
+  if (typeof value === 'string' && value.startsWith('=') && value.length > 1) {
+    const formula = value.slice(1).trim().slice(0, 8192)
+    return `<c r="${reference}" s="${style === 3 || style === 9 ? 4 : effectiveStyle}"><f>${escapeXml(formula)}</f></c>`
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return `<c r="${reference}" s="${effectiveStyle}"><v>${value}</v></c>`
+  }
+  if (typeof value === 'boolean') {
+    return `<c r="${reference}" s="${effectiveStyle}" t="b"><v>${value ? 1 : 0}</v></c>`
+  }
+  const text = escapeXml(value === null || value === undefined ? '' : String(value))
+  return `<c r="${reference}" s="${effectiveStyle}" t="inlineStr"><is><t xml:space="preserve">${text}</t></is></c>`
+}
+
+function displayWidth(value: unknown): number {
+  if (value === null || value === undefined) return 0
+  const text = typeof value === 'object' && 'formula' in (value as object)
+    ? String((value as XlsxFormulaCell).value ?? (value as XlsxFormulaCell).formula)
+    : String(value)
+  let width = 0
+  for (const ch of text) width += ch.charCodeAt(0) > 255 ? 2 : 1
+  return Math.min(60, width)
+}
+
+function safeSheetName(raw: string, used: Set<string>, index: number): string {
+  const cleaned = raw.replace(/[[\]:*?/\\]/g, ' ').trim().slice(0, 28) || `Sheet${index + 1}`
+  let candidate = cleaned
+  let suffix = 2
+  while (used.has(candidate.toLowerCase())) {
+    candidate = `${cleaned.slice(0, 25)} (${suffix})`
+    suffix += 1
+  }
+  used.add(candidate.toLowerCase())
+  return candidate
+}
+
+function sheetXml(sheet: XlsxSheet, usedNames: Set<string>, index: number): { xml: string; name: string } {
+  const name = safeSheetName(sheet.name, usedNames, index)
+  const headers = (sheet.headers ?? []).map((h) => String(h ?? ''))
+  const columns = Math.max(1, headers.length, ...sheet.rows.map((row) => row.length), ...(sheet.merges ?? []).map((m) => {
+    const match = /^([A-Z]+)\d+:\$?([A-Z]+)\d+$/.exec(m)
+    if (!match) return 1
+    const toIdx = (letters: string): number => letters.split('').reduce((acc, ch) => acc * 26 + (ch.charCodeAt(0) - 64), 0)
+    return toIdx(match[2]!)
+  }))
+  const widths = Array.from({ length: columns }, (_, colIndex) => {
+    const given = sheet.widths?.[colIndex]
+    if (typeof given === 'number' && Number.isFinite(given) && given >= 4) return Math.min(80, given)
+    const headerW = headers[colIndex] !== undefined ? displayWidth(headers[colIndex]) + 4 : 0
+    const maxDataW = sheet.rows.reduce((max, row) => Math.max(max, displayWidth(row[colIndex]) + 3), 0)
+    return Math.max(10, Math.min(44, Math.max(headerW, maxDataW)))
+  })
+  const cols = widths.map((width, colIndex) => `<col min="${colIndex + 1}" max="${colIndex + 1}" width="${width}" customWidth="1"/>`).join('')
+
+  const rowsXml: string[] = []
+  const headerRowNumber = sheet.title !== undefined && sheet.title.trim() !== '' ? 2 : 1
+  if (headerRowNumber === 2) {
+    const endCol = columnName(Math.max(0, columns - 1))
+    rowsXml.push(
+      `<row r="1" ht="32" customHeight="1">${Array.from({ length: columns }, (_, colIndex) =>
+        colIndex === 0 ? cellXml(sheet.title, `A1`, 2) : `<c r="${columnName(colIndex)}1" s="2"/>`,
+      ).join('')}</row>`,
+    )
+    void endCol
+  }
+  if (headers.length > 0) {
+    rowsXml.push(
+      `<row r="${headerRowNumber}" ht="26" customHeight="1">${headers.map((value, colIndex) => cellXml(value, `${columnName(colIndex)}${headerRowNumber}`, 1)).join('')}</row>`,
+    )
+  }
+  sheet.rows.forEach((row, rowIndex) => {
+    const rowNumber = rowIndex + headerRowNumber + (headers.length > 0 ? 1 : 0)
+    const firstCell = String(row[0] ?? '')
+    const boldRow = /^(?:合计|总计|小计|total|sum)$/i.test(firstCell.trim())
+    const cells = Array.from({ length: columns }, (_, colIndex) => {
+      const value = colIndex < row.length ? row[colIndex] : undefined
+      const format = sheet.columnFormats?.[colIndex]
+      return cellXml(value, `${columnName(colIndex)}${rowNumber}`, formatStyleIndex(format, boldRow), format)
+    }).join('')
+    rowsXml.push(`<row r="${rowNumber}">${cells}</row>`)
+  })
+
+  const lastRow = Math.max(headerRowNumber, sheet.rows.length + headerRowNumber + (headers.length > 0 ? 0 : -1))
+  const lastCol = columnName(columns - 1)
+  const freezeRowCount = sheet.freezeHeader === false ? 0 : headers.length > 0 ? (headerRowNumber === 2 ? 2 : 1) : 0
+  const pane = freezeRowCount > 0
+    ? `<pane ySplit="${freezeRowCount}" topLeftCell="A${freezeRowCount + 1}" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A${freezeRowCount + 1}" sqref="A${freezeRowCount + 1}"/>`
+    : ''
+  const autoFilter =
+    sheet.autoFilter !== false && headers.length > 0
+      ? `<autoFilter ref="A${headerRowNumber}:${lastCol}${Math.max(headerRowNumber, lastRow)}"/>`
+      : ''
+  const mergeRefs = [...(sheet.merges ?? []).filter((m) => /^[A-Z]+\d+:[A-Z]+\d+$/.test(m))]
+  if (headerRowNumber === 2) mergeRefs.unshift(`A1:${lastCol}1`)
+  const merges = mergeRefs.length > 0 ? `<mergeCells count="${mergeRefs.length}">${mergeRefs.map((ref) => `<mergeCell ref="${ref}"/>`).join('')}</mergeCells>` : ''
+  const tabColor = sheet.tabColor !== undefined && /^[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(sheet.tabColor)
+    ? `<sheetPr><tabColor rgb="${sheet.tabColor.length === 6 ? `FF${sheet.tabColor}` : sheet.tabColor}"/></sheetPr>`
+    : ''
+  const dimension = `<dimension ref="A1:${lastCol}${Math.max(1, lastRow)}"/>`
+
+  const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<sheetViews><sheetView workbookViewId="0">${pane}</sheetView></sheetViews>
+${tabColor}${dimension}<sheetViews><sheetView workbookViewId="0">${pane}</sheetView></sheetViews><sheetFormatPr defaultRowHeight="21"/>
 <cols>${cols}</cols>
-<sheetData>${headerRow}${rows}</sheetData>
+<sheetData>${rowsXml.join('')}</sheetData>
+${autoFilter}${merges}
+<pageMargins left="0.5" right="0.5" top="0.6" bottom="0.6" header="0.3" footer="0.3"/>
+<pageSetup orientation="landscape" fitToWidth="1" fitToHeight="0"/>
 </worksheet>`
+  return { xml, name }
 }
 
 function stylesXml(): string {
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<fonts count="2">
+<numFmts count="4"><numFmt numFmtId="164" formatCode="#,##0.00"/><numFmt numFmtId="165" formatCode="¥#,##0.00"/><numFmt numFmtId="166" formatCode="0.0%"/><numFmt numFmtId="167" formatCode="yyyy-mm-dd"/></numFmts>
+<fonts count="4">
 <font><sz val="11"/><name val="Microsoft YaHei"/><family val="2"/></font>
+<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Microsoft YaHei"/><family val="2"/></font>
+<font><b/><sz val="16"/><color rgb="FFFFFFFF"/><name val="Microsoft YaHei"/><family val="2"/></font>
 <font><b/><sz val="11"/><color rgb="FF1F2937"/><name val="Microsoft YaHei"/><family val="2"/></font>
 </fonts>
-<fills count="3">
+<fills count="5">
 <fill><patternFill patternType="none"/></fill>
 <fill><patternFill patternType="gray125"/></fill>
-<fill><patternFill patternType="solid"><fgColor rgb="FFEEF2FF"/><bgColor indexed="64"/></patternFill></fill>
+<fill><patternFill patternType="solid"><fgColor rgb="FF2F6BFF"/><bgColor indexed="64"/></patternFill></fill>
+<fill><patternFill patternType="solid"><fgColor rgb="FF1E3A8A"/><bgColor indexed="64"/></patternFill></fill>
+<fill><patternFill patternType="solid"><fgColor rgb="FFF1F5FF"/><bgColor indexed="64"/></patternFill></fill>
 </fills>
 <borders count="2">
 <border><left/><right/><top/><bottom/><diagonal/></border>
-<border><left style="thin"><color rgb="FFD0D7E5"/></left><right style="thin"><color rgb="FFD0D7E5"/></right><top style="thin"><color rgb="FFD0D7E5"/></top><bottom style="thin"><color rgb="FFD0D7E5"/></bottom><diagonal/></border>
+<border><left style="thin"><color rgb="FFD8DFEB"/></left><right style="thin"><color rgb="FFD8DFEB"/></right><top style="thin"><color rgb="FFD8DFEB"/></top><bottom style="thin"><color rgb="FFD8DFEB"/></bottom><diagonal/></border>
 </borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="2">
+<cellXfs count="12">
 <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
-<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="2" fillId="3" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="left" vertical="center" indent="1"/></xf>
+<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
+<xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+<xf numFmtId="3" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+<xf numFmtId="165" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+<xf numFmtId="166" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+<xf numFmtId="167" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+<xf numFmtId="0" fontId="3" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"><alignment vertical="center"/></xf>
+<xf numFmtId="164" fontId="3" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"><alignment horizontal="right" vertical="center"/></xf>
+<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"><alignment horizontal="center" vertical="center"/></xf>
 </cellXfs>
 <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>`
 }
 
-/** 写 XLSX：多 sheet、表头、列宽、冻结首行。 */
 export function writeXlsx(filePath: string, sheets: XlsxSheet[]): void {
   if (sheets.length === 0) throw new Error('sheets 不能为空')
-  const sheetIds = sheets.map((_, index) => index + 1)
+  const usedNames = new Set<string>()
+  const rendered = sheets.map((sheet, index) => sheetXml(sheet, usedNames, index))
+  const sheetIds = rendered.map((_, index) => index + 1)
   const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -212,7 +350,8 @@ ${sheetIds.map((id) => `<Override PartName="/xl/worksheets/sheet${id}.xml" Conte
 </Relationships>`
   const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets>${sheets.map((sheet, index) => `<sheet name="${escapeXml(sheet.name.slice(0, 31))}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join('')}</sheets>
+<sheets>${rendered.map((sheet, index) => `<sheet name="${escapeXml(sheet.name)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join('')}</sheets>
+<calcPr calcId="191029" fullCalcOnLoad="1" forceFullCalc="1"/>
 </workbook>`
   const workbookRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
@@ -226,8 +365,8 @@ ${sheets.map((_, index) => `<Relationship Id="rId${index + 1}" Type="http://sche
     { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from(workbookRels, 'utf8') },
     { name: 'xl/styles.xml', data: Buffer.from(stylesXml(), 'utf8') },
   ]
-  sheets.forEach((sheet, index) => {
-    entries.push({ name: `xl/worksheets/sheet${index + 1}.xml`, data: Buffer.from(sheetXml(sheet), 'utf8') })
+  rendered.forEach((sheet, index) => {
+    entries.push({ name: `xl/worksheets/sheet${index + 1}.xml`, data: Buffer.from(sheet.xml, 'utf8') })
   })
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   fs.writeFileSync(filePath, writeZip(entries))

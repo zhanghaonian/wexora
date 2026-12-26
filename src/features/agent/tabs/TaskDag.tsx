@@ -8,6 +8,8 @@
  *
  * 纯 SVG，无第三方依赖。
  */
+import { useT } from '../../i18n-bridge'
+import { AGENT_NS } from '../locales'
 import React from 'react'
 import type { TaskItem } from '../host'
 
@@ -90,6 +92,7 @@ function layout(tasks: TaskItem[]): { nodes: DagNode[]; edges: Array<{ from: str
 }
 
 export function TaskDag(props: { tasks: TaskItem[] }): React.ReactNode {
+  const tUi = useT(AGENT_NS);
   const { tasks } = props
   const { nodes, edges } = React.useMemo(() => layout(tasks), [tasks])
   const columns = React.useMemo(() => {
@@ -112,12 +115,12 @@ export function TaskDag(props: { tasks: TaskItem[] }): React.ReactNode {
   })
 
   if (tasks.length === 0) {
-    return <div style={{ padding: 16, color: 'var(--wx-label-secondary)', fontSize: 13 }}>还没有任务</div>
+    return <div style={{ padding: 16, color: 'var(--wx-label-secondary)', fontSize: 13 }}>{tUi('noTasksYet')}</div>
   }
 
   return (
     <div style={{ overflow: 'auto', padding: 8 }}>
-      <svg width={width} height={height} role="img" aria-label="任务依赖图">
+      <svg width={width} height={height} role="img" aria-label={tUi('taskDependencyGraph')}>
         <defs>
           <marker id="wx-dag-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
             <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--wx-label-secondary)" />
@@ -164,7 +167,7 @@ export function TaskDag(props: { tasks: TaskItem[] }): React.ReactNode {
                 {node.label.length > 18 ? `${node.label.slice(0, 18)}…` : node.label}
               </text>
               <text x={x + 10} y={y + 34} fontSize={10} fill="var(--wx-label-secondary)">
-                {node.cyclic ? '依赖成环' : node.status}
+                {node.cyclic ? tUi('dependencyCycle') : node.status}
               </text>
             </g>
           )

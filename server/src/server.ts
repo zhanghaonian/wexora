@@ -12,6 +12,7 @@
  * 与客户端的 Connection 传输一致。
  */
 import http from 'node:http'
+import type { Duplex } from 'node:stream'
 import { dispatch, hasMethod } from './rpc/router.js'
 import { isClientRequest, type ClientResponse, type RpcResult, type ServerResponse } from './rpc/protocol.js'
 import { eventBus, type EventStream } from './services/events.js'
@@ -57,6 +58,23 @@ export interface ServerOptions {
   }
   /** 会话分享（P8-04）：GET /api/share/<token>。 */
   shares?: { get(token: string): { title: string; markdown: string } | undefined }
+  /** C-14：会话导出下载面（GET/HEAD /api/session.export），由 index.ts 注入 SessionService 实现。 */
+  sessionExport?: {
+    prepare(input: { sessionId: string; includeDescendants: boolean; format: 'zip' | 'md' }): Promise<{
+      filename: string
+      contentType: string
+      body: Buffer
+    }> | {
+      filename: string
+      contentType: string
+      body: Buffer
+    }
+  }
+  /**
+   * mux 下行连接建立时向该连接单独推送的基线帧（`session/subscribed` 与
+   * `session/queue` 快照）。不广播给其它已连接客户端，避免重置它们的队列镜像。
+   */
+  muxBaseline?: { frames(): Array<{ method: string; payload: unknown }> }
   /** P4-15：健康检查扩展（版本 / 依赖状态）。 */
   health?: {
     version?: string
@@ -159,6 +177,53 @@ function originAllowed(req: http.IncomingMessage, allowed: string[] | undefined)
   } catch {
     return false
   }
+}
+
+/**
+ * upgrade 路径的准入检查，与 HTTP 处理器的规则保持一致。
+ *
+ * 返回 null 表示放行，否则返回要写回客户端的 HTTP 状态码：
+ *   403 —— Origin 不在白名单（`originAllowed` 与 HTTP 路径同一套判定）；
+ *   401 —— 缺少 / 错误的 Bearer token（仅在服务端配置了 token 时要求）。
+ *
+ * 旧实现 upgrade 完全不校验，任何能连到本机端口的一方都能直接开
+ * `/api/terminal` 拿到真 PTY；壳侧又会替浏览器注入 token，等于把后门
+ * 暴露在本地端口上。
+ */
+function upgradeDenied(
+  req: http.IncomingMessage,
+  allowed: string[] | undefined,
+  token: string | undefined,
+): number | null {
+  if (!originAllowed(req, allowed)) return 403
+  if (token !== undefined && token.length > 0 && req.headers.authorization !== `Bearer ${token}`) {
+    return 401
+  }
+  return null
+}
+
+/**
+ * 用合法的 HTTP 响应拒绝升级，然后关 socket。
+ *
+ * 只 `socket.destroy()` 会让浏览器侧停在 CONNECTING（壳的注释
+ * main.ts:900-901 记录了这个问题：后端拒绝升级时必须原样回写响应），
+ * 所以这里先写状态行再销毁。
+ */
+function rejectUpgrade(socket: Duplex, status: number, message: string): void {
+  const payload =
+    `HTTP/1.1 ${status} ${message}\r\n` +
+    'content-type: text/plain; charset=utf-8\r\n' +
+    'content-length: 0\r\n' +
+    'connection: close\r\n\r\n'
+  try {
+    // 用 end() 而不是 write()+destroy()：destroy 会丢掉还没刷出去的缓冲，
+    // 那样浏览器侧依然只会看到连接被重置。
+    socket.end(payload)
+    return
+  } catch {
+    /* socket 已不可写 */
+  }
+  socket.destroy()
 }
 
 /** 客户端断开时取消正在处理的调用。 */
@@ -311,7 +376,16 @@ export function createServer(options: ServerOptions): http.Server {
         sendJson(res, result.status ?? 200, result.body ?? { ok: true })
       } catch (error) {
         const code = (error as { code?: string } | undefined)?.code
-        const status = code === 'webhook-not-found' || code === 'webhook-signature' ? 401 : 400
+        if (code === 'webhook-rate-limited') {
+          const retryAfter = Number((error as { details?: { retryAfter?: unknown } }).details?.retryAfter ?? 60)
+          res.setHeader('Retry-After', String(Number.isFinite(retryAfter) ? retryAfter : 60))
+        }
+        const status =
+          code === 'webhook-rate-limited'
+            ? 429
+            : code === 'webhook-not-found' || code === 'webhook-signature'
+              ? 401
+              : 400
         sendJson(res, status, {
           ok: false,
           error: error instanceof Error ? error.message : String(error),
@@ -330,6 +404,10 @@ export function createServer(options: ServerOptions): http.Server {
       try {
         const body = await readBody(req, 1024 * 1024)
         const result = await options.connectors.ingestHttp(id, body, req.headers)
+        if (result.status === 429) {
+          const retryAfter = Number((result.body as { retryAfter?: unknown } | undefined)?.retryAfter ?? 60)
+          res.setHeader('Retry-After', String(Number.isFinite(retryAfter) ? retryAfter : 60))
+        }
         sendJson(res, result.status ?? 200, result.body ?? { ok: true })
       } catch (error) {
         const code = (error as { code?: string } | undefined)?.code
@@ -361,7 +439,7 @@ export function createServer(options: ServerOptions): http.Server {
           error: 'event-gap',
           message: 'event replay window has a gap; reconnect without Last-Event-ID',
           since: Math.max(0, Math.floor(since)),
-          current: eventBus.currentSeq,
+          current: eventBus.currentSeqOf(stream),
         })
         return
       }
@@ -405,9 +483,42 @@ export function createServer(options: ServerOptions): http.Server {
       return
     }
 
-    // 会话导出下载。
+    // 会话导出下载（C-14：ZIP / Markdown + 后代 + 媒体 + HEAD 预检；仍在 Bearer token 门禁内，壳代理自动注入 token）。
     if (pathname === '/api/session.export' && (req.method === 'GET' || req.method === 'HEAD')) {
-      sendJson(res, 404, { error: 'not-found', message: 'session export unavailable' })
+      const isHead = req.method === 'HEAD'
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const sessionId = url.searchParams.get('sessionId') ?? ''
+      if (sessionId.length === 0 || options.sessionExport === undefined) {
+        const payload = Buffer.from(JSON.stringify({
+          error: sessionId.length === 0 ? 'bad-request' : 'not-implemented',
+          message: sessionId.length === 0 ? 'sessionId is required' : 'session export handler not configured',
+        }))
+        res.writeHead(sessionId.length === 0 ? 400 : 501, { 'content-type': 'application/json; charset=utf-8', 'content-length': payload.length })
+        res.end(isHead ? undefined : payload)
+        return
+      }
+      try {
+        const prepared = await options.sessionExport.prepare({
+          sessionId,
+          includeDescendants: url.searchParams.get('includeDescendants') === 'true',
+          format: url.searchParams.get('format') === 'md' ? 'md' : 'zip',
+        })
+        const asciiName = prepared.filename.replace(/[^A-Za-z0-9._-]/g, '_') || 'session-export.zip'
+        const headers: Record<string, string | number> = {
+          'content-type': prepared.contentType,
+          'content-length': prepared.body.length,
+          'content-disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(prepared.filename)}`,
+          'cache-control': 'no-store',
+        }
+        res.writeHead(200, headers)
+        res.end(isHead ? undefined : prepared.body)
+      } catch (error) {
+        const code = (error as { code?: string } | null)?.code ?? 'internal-error'
+        const status = code === 'session-not-found' ? 404 : code === 'bad-request' ? 400 : 500
+        const payload = Buffer.from(JSON.stringify({ error: code, message: error instanceof Error ? error.message : String(error) }))
+        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': payload.length })
+        res.end(isHead ? undefined : payload)
+      }
       return
     }
 
@@ -481,7 +592,7 @@ export function createServer(options: ServerOptions): http.Server {
         sendResult(res, parsed.rpcId, { ok: false, error: { code: 'unknown-method', message: `unknown method "${method}"` } })
         return
       }
-      const result = await dispatch(method, parsed.payload, requestSignal(req))
+      const result = await dispatch(method, parsed.payload, requestSignal(req), parsed.rpcId as string | number | undefined)
       sendResult(res, parsed.rpcId, result)
       return
     }
@@ -495,14 +606,29 @@ export function createServer(options: ServerOptions): http.Server {
   // 两条流分开接，帧形状互不兼容。
   server.on('upgrade', (req, socket, head) => {
     let pathname = '/'
+    let search = ''
     try {
-      pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+      const target = new URL(req.url ?? '/', 'http://127.0.0.1')
+      pathname = target.pathname
+      // C-5：续传游标走查询参数（与 SSE 的 `?since=` 同一个参数名），
+      // 所以这里必须把 search 一起解析出来，不能只取 pathname。
+      search = target.search
     } catch {
       socket.destroy()
       return
     }
     const stream: EventStream | undefined =
       pathname === '/api/events.mux' ? 'mux' : pathname === '/api/events.host' ? 'host' : undefined
+    // U-1：upgrade 路径必须过与 HTTP 处理器等价的来源 + token 检查。
+    // `/api/health` 本来就不该出现在 upgrade 路径上，开放行为保持不变
+    // （这里只对真正会被接管的三个路径做校验）。
+    if (stream !== undefined || pathname === '/api/terminal') {
+      const denied = upgradeDenied(req, allowed, token)
+      if (denied !== null) {
+        rejectUpgrade(socket, denied, denied === 403 ? 'Forbidden' : 'Unauthorized')
+        return
+      }
+    }
     if (stream === undefined) {
       // 终端：双向 WS（客户端发输入，服务端推输出）。
       if (pathname === '/api/terminal' && options.terminal !== undefined) {
@@ -544,9 +670,11 @@ export function createServer(options: ServerOptions): http.Server {
                     link.send(JSON.stringify({ type: 'exit', code, signal }))
                   })
                 } catch (error) {
+                  const errCode = (error as { code?: unknown } | null | undefined)?.code
                   link.send(
                     JSON.stringify({
                       type: 'error',
+                      ...(typeof errCode === 'string' ? { code: errCode } : {}),
                       message: error instanceof Error ? error.message : String(error),
                     }),
                   )
@@ -590,14 +718,74 @@ export function createServer(options: ServerOptions): http.Server {
       socket.destroy()
       return
     }
+    // C-5：下行 WS 的断线续传，与 SSE 用同一套游标契约
+    // （`?since=<seq>` + 断档 `event/gap` + 帧上的 `seq`）。
+    //
+    // 解析规则与 SSE 路由（server.ts:398-423）保持一致：非数字（例如客户端
+    // 回传自己的 rpcId）降级为 0，即补发整个缓冲窗口，比断线后完全丢帧好。
+    //
+    // 但「完全没带 since」与 SSE 不同：SSE 的 since 缺省是 0（补发整个窗口），
+    // 而 WS 客户端在 C-5 之前从来不发送 since，若这里也按 0 处理，每次刷新页面
+    // 都会把 2000 帧陈旧事件重放一遍。所以缺省 = 不续传（只收实时帧），
+    // 新连接的基线仍由 `muxBaseline` 快照负责；只有显式带 `?since=` 才续传。
+    const rawSince = new URLSearchParams(search).get('since')
+    let since: number | null = null
+    if (rawSince !== null && rawSince !== '') {
+      const parsed = Number(rawSince)
+      since = Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 0
+    }
     acceptDownlink(req, socket, head, (link: WsDownlink) => {
-      const unsubscribe = eventBus.subscribe(stream, (frame) => {
+      // 断档：缓冲窗口已装不下 since 之后的帧（或服务端重启过，seq 回绕）。
+      // 这时补发只会给出不连续的 seq，正确做法是让客户端丢弃本地投影并全量
+      // 重建：发一帧 `event/gap` 说明水位，然后关链（客户端重连时不再带 since）。
+      if (since !== null && eventBus.hasGap(stream, since)) {
+        link.send(
+          JSON.stringify({
+            type: 'server-request',
+            rpcId: `event-gap-${Date.now().toString(36)}`,
+            method: 'event/gap',
+            payload: { since, current: eventBus.currentSeqOf(stream) },
+          }),
+        )
+        link.close()
+        return
+      }
+      // 先重放窗口内 afterSeq 之后的帧，再订阅实时帧。两者之间没有 await，
+      // 在同一个 tick 内完成，所以既不会漏帧（订阅后的新帧走实时订阅），
+      // 也不会重放已投递的帧（重放只取 seq > since，而 since 就是客户端
+      // 最后投递到的那一帧的 seq）。
+      if (since !== null) {
+        for (const item of eventBus.replay(stream, since)) {
+          if (link.closed) return
+          // seq 放在帧外壳上（不改 payload）：`session/projection` 的 payload
+          // 自带一个语义不同的 seq（投影水位），塞进 payload 会把它覆盖掉。
+          // 客户端侧 `serverRequestSchema` 是非严格 zod object（未知键 strip，
+          // 不报错），所以多一个外壳字段不会被丢帧。
+          link.send(JSON.stringify({ ...item.frame, seq: item.seq }))
+        }
+      }
+      const unsubscribe = eventBus.subscribe(stream, (frame, seq) => {
         if (link.closed) {
           unsubscribe()
           return
         }
-        link.send(JSON.stringify(frame))
+        link.send(JSON.stringify({ ...frame, seq }))
       })
+      // 基线帧放在重放之后：它是「当前状态」的快照，必须盖过重放里可能存在的
+      // 旧快照；同时仍在订阅之后同步推出，不会漏掉订阅后产生的实时事件。
+      if (stream === 'mux' && options.muxBaseline !== undefined) {
+        for (const item of options.muxBaseline.frames()) {
+          if (link.closed) break
+          link.send(
+            JSON.stringify({
+              type: 'server-request',
+              rpcId: `mux-base-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+              method: item.method,
+              payload: item.payload,
+            }),
+          )
+        }
+      }
     })
   })
 

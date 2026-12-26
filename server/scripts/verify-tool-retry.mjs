@@ -6,13 +6,13 @@
  *   node server/scripts/verify-tool-retry.mjs
  */
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SERVER_ROOT = path.resolve(HERE, '..')
 
 const { delay, isCircuitOpen, recordToolOutcome, resetCircuit, retryDecision } = await import(
-  path.join(SERVER_ROOT, 'dist', 'services', 'toolRetry.js')
+  pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'toolRetry.js')).href
 )
 
 const results = []
@@ -23,7 +23,14 @@ function check(name, ok, detail = '') {
 check('read_file 超时可重试', retryDecision('read_file', 'TIMEOUT').retry === true)
 check('read_file 参数错误不重试', retryDecision('read_file', 'INVALID_ARGUMENTS').retry === false)
 check('write_file 不自动重试', retryDecision('write_file', 'TIMEOUT').retry === false)
-check('web_fetch 网络错误可重试', retryDecision('web_fetch', 'NETWORK_BLOCKED').retry === true)
+check('web_fetch 网络错误可重试', retryDecision('web_fetch', 'WEB_NETWORK_ERROR').retry === true)
+check('web_fetch 内网拦截 NETWORK_BLOCKED 不重试', retryDecision('web_fetch', 'NETWORK_BLOCKED').retry === false)
+check('web_fetch allowlist 拒绝 NETWORK_NOT_ALLOWED 不重试', retryDecision('web_fetch', 'NETWORK_NOT_ALLOWED').retry === false)
+check('job_output TIMEOUT 不重试', retryDecision('job_output', 'TIMEOUT').retry === false)
+resetCircuit('web_fetch')
+for (let index = 0; index < 5; index += 1) recordToolOutcome('web_fetch', true, 'NETWORK_BLOCKED', 's1')
+check('连续 5 次 NETWORK_BLOCKED 不打开熔断', isCircuitOpen('web_fetch', 's1') === false)
+resetCircuit('web_fetch')
 check('初始熔断关闭', isCircuitOpen('read_file') === false)
 
 for (let index = 0; index < 5; index += 1) recordToolOutcome('read_file', true)

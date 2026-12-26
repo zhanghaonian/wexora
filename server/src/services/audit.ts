@@ -10,9 +10,14 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { ensureDataDir } from '../store/paths.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
+import { redactSecrets } from '../utils/redact.js'
+import { loadOrCreateKey } from './keyring.js'
+import { currentToolTrace } from './toolPermissions.js'
+
+type ChainAlg = 'hmac-sha256' | 'sha256'
 
 export interface AuditEntry {
   time: number
@@ -29,6 +34,12 @@ export interface AuditEntry {
   data?: Record<string, unknown>
   /** 告警类记录：同一 type 在窗口内只落一条，避免刷屏。 */
   alert?: boolean
+  /** C-11：RPC 关联 id（从 ALS 自动补齐，也可显式传入）。 */
+  rpcId?: string | number
+  /** C-11：回合编号。 */
+  turn?: number
+  /** C-11：子智能体 runId，可按 runId 检索一次委派的全部审计。 */
+  runId?: string
   /** 链式序号（P0-6），从 1 开始单调递增。 */
   seq?: number
   /** 上一条记录的 hash；文件首条等于轮换时的 anchor。 */
@@ -53,6 +64,10 @@ export interface AuditChainReport {
   /** 轮换文件（`audit.jsonl.1`）的内部链是否自洽。 */
   rotatedOk: boolean
   rotatedChecked: number
+  /** 当前链使用的算法（T-7：默认 HMAC-SHA256）。 */
+  alg?: ChainAlg
+  /** 坏行（JSON 解析失败）条数（T-14）。 */
+  malformed?: number
 }
 
 const MAX_BYTES = (() => {
@@ -102,7 +117,9 @@ function hashValue(value: string): string {
 }
 
 function redactString(value: string): string {
-  const text = value
+  // T-8：先过值级高置信度密钥规则（sk-* / ghp_ / AKIA / JWT / PEM 等，不依赖键名），
+  // 这样 env: { MY_KEY: 'sk-...' }、JSON 字符串 bodyTemplate 里的裸密钥也不会漏网。
+  const text = redactSecrets(value)
     .replace(INLINE_AUTH, '$1[redacted]')
     .replace(INLINE_BEARER, '$1[redacted]')
     .replace(INLINE_SECRET, '$1[redacted]')
@@ -150,13 +167,31 @@ function canonicalize(value: unknown): unknown {
   return value
 }
 
-/** 计算一条记录的链哈希（不含 hash 字段本身）。 */
-function chainHash(prev: string, entry: Omit<AuditEntry, 'hash'>): string {
-  const body = JSON.stringify(canonicalize(entry))
-  return createHash('sha256').update(`${prev}\n${body}`, 'utf8').digest('hex')
+let chainKeyCache: Buffer | undefined
+
+/** T-7：链 HMAC 密钥由 keyring DPAPI 主密钥派生（与凭据加密域分离）。 */
+function auditChainKey(): Buffer {
+  if (chainKeyCache === undefined) {
+    chainKeyCache = createHmac('sha256', loadOrCreateKey()).update('wexora-audit-chain-v2').digest()
+  }
+  return chainKeyCache
 }
 
-class AuditLog {
+/** 计算一条记录的链哈希（不含 hash 字段本身）；T-7 起默认 HMAC-SHA256。 */
+function chainHash(prev: string, entry: Omit<AuditEntry, 'hash'>, alg: ChainAlg = 'hmac-sha256'): string {
+  const body = JSON.stringify(canonicalize(entry))
+  if (alg === 'sha256') return createHash('sha256').update(`${prev}\n${body}`, 'utf8').digest('hex')
+  return createHmac('sha256', auditChainKey()).update(`${prev}\n${body}`, 'utf8').digest('hex')
+}
+
+/** T-7：保护 audit.chain.json 状态本身不被同步改写（删尾 / 改 lastHash）。 */
+function chainStateMac(seq: number, lastHash: string, anchor: string, alg: ChainAlg, rotatedAlg: ChainAlg): string {
+  return createHmac('sha256', auditChainKey())
+    .update(`chain-state:${seq}:${lastHash}:${anchor}:${alg}:${rotatedAlg}`, 'utf8')
+    .digest('hex')
+}
+
+export class AuditLog {
   private readonly file = path.join(ensureDataDir(), 'audit.jsonl')
   private readonly rotatedFile = `${this.file}.1`
   /** 链状态：跨重启、跨轮换延续。 */
@@ -167,6 +202,10 @@ class AuditLog {
   /** 上一次轮换时的链尾；当前文件的首条 `prev` 应等于它。 */
   private anchor = ''
   private chainLoaded = false
+  private alg: ChainAlg = 'hmac-sha256'
+  private rotatedAlg: ChainAlg = 'hmac-sha256'
+  /** 一旦检出链状态 MAC 不匹配，本进程内保持告警（不被后续 record 静默洗白）。 */
+  private chainStateTampered = false
 
   private loadChain(): void {
     if (this.chainLoaded) return
@@ -176,22 +215,64 @@ class AuditLog {
         seq?: number
         lastHash?: string
         anchor?: string
+        alg?: ChainAlg
+        rotatedAlg?: ChainAlg
+        mac?: string
       }
       this.seq = typeof parsed.seq === 'number' && parsed.seq > 0 ? parsed.seq : 0
       this.lastHash = typeof parsed.lastHash === 'string' ? parsed.lastHash : ''
       this.anchor = typeof parsed.anchor === 'string' ? parsed.anchor : ''
+      if (parsed.alg === 'hmac-sha256') {
+        this.alg = 'hmac-sha256'
+        this.rotatedAlg = parsed.rotatedAlg === 'sha256' ? 'sha256' : 'hmac-sha256'
+        if (parsed.mac !== chainStateMac(this.seq, this.lastHash, this.anchor, this.alg, this.rotatedAlg)) {
+          this.chainStateTampered = true
+        }
+      } else {
+        // T-7 一次性迁移：旧的裸 sha256 链重算为 HMAC 链（沿用 anchor 作为当前文件起点）。
+        this.migrateLegacyChain()
+      }
     } catch {
-      // 首次运行 / 文件损坏：从空链开始。已有记录无法回溯，接受。
+      // 首次运行：从空链开始。
       this.seq = 0
       this.lastHash = ''
       this.anchor = ''
+      this.alg = 'hmac-sha256'
+      this.rotatedAlg = 'hmac-sha256'
+      // 若链状态文件不存在但日志里已有记录，verify 会从 prev='' 起报链断，不会误判通过。
     }
+  }
+
+  private migrateLegacyChain(): void {
+    const current = this.readEntries(this.file)
+    let prev = this.anchor
+    if (current.malformed === 0 && current.entries.length > 0) {
+      const rewritten = current.entries.map((entry) => {
+        const { hash: _ignored, ...rest } = entry
+        const body: Omit<AuditEntry, 'hash'> = { ...rest, prev }
+        const hash = chainHash(prev, body, 'hmac-sha256')
+        prev = hash
+        return { ...body, hash }
+      })
+      safeAtomicWriteFileSync(this.file, `${rewritten.map((item) => JSON.stringify(item)).join('\n')}\n`, 'audit.jsonl')
+      this.lastHash = prev
+    }
+    this.alg = 'hmac-sha256'
+    this.rotatedAlg = fs.existsSync(this.rotatedFile) ? 'sha256' : 'hmac-sha256'
+    this.persistChain()
   }
 
   private persistChain(): void {
     safeAtomicWriteFileSync(
       this.chainFile,
-      JSON.stringify({ seq: this.seq, lastHash: this.lastHash, anchor: this.anchor }),
+      JSON.stringify({
+        seq: this.seq,
+        lastHash: this.lastHash,
+        anchor: this.anchor,
+        alg: this.alg,
+        rotatedAlg: this.rotatedAlg,
+        mac: chainStateMac(this.seq, this.lastHash, this.anchor, this.alg, this.rotatedAlg),
+      }),
       'audit.chain.json',
     )
   }
@@ -209,8 +290,18 @@ class AuditLog {
     const data = entry.data === undefined ? undefined : redactData(entry.data)
     const prev = this.lastHash
     this.seq += 1
-    const body: Omit<AuditEntry, 'hash'> = { ...entry, data, time, seq: this.seq, prev }
-    const hash = chainHash(prev, body)
+    const trace = currentToolTrace()
+    const body: Omit<AuditEntry, 'hash'> = {
+      ...entry,
+      ...(entry.rpcId === undefined && trace.rpcId !== undefined ? { rpcId: trace.rpcId } : {}),
+      ...(entry.turn === undefined && trace.turn !== undefined ? { turn: trace.turn } : {}),
+      ...(entry.runId === undefined && trace.runId !== undefined ? { runId: trace.runId } : {}),
+      data,
+      time,
+      seq: this.seq,
+      prev,
+    }
+    const hash = chainHash(prev, body, this.alg)
     const line = JSON.stringify({ ...body, hash })
     try {
       let size = 0
@@ -224,6 +315,7 @@ class AuditLog {
           fs.renameSync(this.file, this.rotatedFile)
           // 轮换锚点：新文件的首条 prev 应等于旧文件尾哈希。
           this.anchor = this.lastHash
+          this.rotatedAlg = this.alg
         } catch {
           /* 目标被占用时直接截断，避免审计停摆 */
           try {
@@ -259,10 +351,28 @@ class AuditLog {
       anchor: this.anchor,
       rotatedOk: true,
       rotatedChecked: 0,
+      alg: this.alg,
+    }
+    if (this.chainStateTampered) {
+      report.ok = false
+      report.reason = '链状态文件 MAC 校验失败（audit.chain.json 被篡改）'
+      return report
+    }
+    if (current.malformed > 0) {
+      report.ok = false
+      report.malformed = current.malformed
+      report.reason = `审计文件存在 ${current.malformed} 行损坏记录（可能被截断或篡改）`
+      return report
+    }
+    // T-14：文件被清空但链状态显示已有记录时，必须判失败而不是「校验 0 条通过」。
+    if (current.entries.length === 0 && this.seq > 0) {
+      report.ok = false
+      report.reason = `审计文件为空但链状态显示已有 ${this.seq} 条记录`
+      return report
     }
     let prev = this.anchor
-    for (let index = 0; index < current.length; index += 1) {
-      const entry = current[index]
+    for (let index = 0; index < current.entries.length; index += 1) {
+      const entry = current.entries[index] as AuditEntry
       report.checked += 1
       if (entry.hash === undefined || entry.prev === undefined) {
         report.ok = false
@@ -277,7 +387,7 @@ class AuditLog {
         return report
       }
       const { hash: _ignored, ...rest } = entry
-      if (chainHash(entry.prev, rest) !== entry.hash) {
+      if (chainHash(entry.prev, rest, this.alg) !== entry.hash) {
         report.ok = false
         report.brokenAt = index + 1
         report.reason = '内容哈希不匹配（记录被修改）'
@@ -285,7 +395,7 @@ class AuditLog {
       }
       prev = entry.hash
     }
-    if (current.length > 0 && prev !== this.lastHash) {
+    if (current.entries.length > 0 && prev !== this.lastHash) {
       report.ok = false
       report.reason = '链尾与持久化的 lastHash 不一致（文件被截断或替换）'
       return report
@@ -293,11 +403,18 @@ class AuditLog {
 
     // 轮换文件：内部自洽 + 尾哈希等于 anchor。
     const rotated = this.readEntries(this.rotatedFile)
-    if (rotated.length > 0) {
-      for (let index = 1; index < rotated.length; index += 1) {
+    if (rotated.malformed > 0) {
+      report.rotatedOk = false
+      report.ok = false
+      report.malformed = rotated.malformed
+      report.reason = `轮换文件存在 ${rotated.malformed} 行损坏记录`
+      return report
+    }
+    if (rotated.entries.length > 0) {
+      for (let index = 1; index < rotated.entries.length; index += 1) {
         report.rotatedChecked += 1
-        const entry = rotated[index]
-        const previous = rotated[index - 1]
+        const entry = rotated.entries[index] as AuditEntry
+        const previous = rotated.entries[index - 1] as AuditEntry
         if (entry.prev !== previous.hash) {
           report.rotatedOk = false
           report.ok = false
@@ -305,14 +422,14 @@ class AuditLog {
           return report
         }
         const { hash: _ignored, ...rest } = entry
-        if (entry.hash === undefined || chainHash(entry.prev ?? '', rest) !== entry.hash) {
+        if (entry.hash === undefined || chainHash(entry.prev ?? '', rest, this.rotatedAlg) !== entry.hash) {
           report.rotatedOk = false
           report.ok = false
           report.reason = `轮换文件第 ${index + 1} 条内容哈希不匹配`
           return report
         }
       }
-      const tail = rotated[rotated.length - 1]
+      const tail = rotated.entries[rotated.entries.length - 1] as AuditEntry
       if (tail.hash !== this.anchor) {
         report.rotatedOk = false
         report.ok = false
@@ -323,28 +440,31 @@ class AuditLog {
     return report
   }
 
-  private readEntries(file: string): AuditEntry[] {
+  private readEntries(file: string): { entries: AuditEntry[]; malformed: number } {
     let text: string
     try {
       text = fs.readFileSync(file, 'utf8')
     } catch {
-      return []
+      return { entries: [], malformed: 0 }
     }
     const out: AuditEntry[] = []
+    let malformed = 0
     for (const line of text.split('\n')) {
       const trimmed = line.trim()
       if (trimmed.length === 0) continue
       try {
-        out.push(JSON.parse(trimmed) as AuditEntry)
+        const parsed = JSON.parse(trimmed) as unknown
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) malformed += 1
+        else out.push(parsed as AuditEntry)
       } catch {
-        /* 跳过损坏行 */
+        malformed += 1
       }
     }
-    return out
+    return { entries: out, malformed }
   }
 
   /** 读最近 limit 条（按时间倒序）；type 为空表示全部。 */
-  list(limit = 200, type?: string): AuditEntry[] {
+  list(limit = 200, type?: string, runId?: string): AuditEntry[] {
     let text: string
     try {
       text = fs.readFileSync(this.file, 'utf8')
@@ -363,6 +483,7 @@ class AuditLog {
           const matched = type.endsWith('.') ? entry.type.startsWith(type) : entry.type === type
           if (!matched) continue
         }
+        if (runId !== undefined && runId.length > 0 && entry.runId !== runId) continue
         out.push(entry)
       } catch {
         /* 跳过损坏行 */

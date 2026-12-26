@@ -24,7 +24,7 @@ jobs:
   test:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -46,18 +46,13 @@ jobs:
       - name: 单元测试
         run: npm run test
 
-      - name: 后端验证脚本
-        working-directory: server
+      # E-4：验证入口统一由 server/scripts/manifest.mjs 这一份清单驱动，
+      # 这里不再手写第二份（两份清单必然漂移，孤儿脚本就是这么产生的）。
+      # macOS / Linux 上跑同一份 manifest，顺带把「只在 Windows 上验证过」的脚本暴露出来。
+      - name: 验证入口全量（单一 manifest + 并行）
         run: |
-          node scripts/verify-tools.mjs
-          node scripts/verify-agent-extras.mjs
-          node scripts/verify-audit-chain.mjs
-          node scripts/verify-git.mjs
-          node scripts/verify-p1-protocols.mjs
-          node scripts/verify-p1-session.mjs
-          node scripts/verify-p2-tools.mjs
-          node scripts/verify-p2-mcp.mjs
-          node scripts/verify-p4.mjs
+          npm run build:server
+          npm run verify:all
 
       - name: 前端构建（冒烟）
         run: npm run build:web

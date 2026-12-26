@@ -27,6 +27,14 @@ export interface ErrorKind {
   action: string
 }
 
+/** C-4：`TOOL_OUTCOME_UNKNOWN` 工具结果文案（read/meta 可安全重试，写/执行需先核实状态）。 */
+export function toolOutcomeUnknownText(toolName: string, category?: string): string {
+  const readLike = category === 'read' || category === 'meta'
+  return readLike
+    ? `（TOOL_OUTCOME_UNKNOWN：上一次中断发生在此工具调用之后，结果未知；工具「${toolName}」为只读 / 元操作，可安全重试。）`
+    : `（TOOL_OUTCOME_UNKNOWN：上一次中断发生在此工具调用之后，结果未知；工具「${toolName}」可能有副作用，请先核实状态再重试。）`
+}
+
 type KindSpec = Omit<ErrorKind, 'code'>
 
 const KINDS: Record<string, KindSpec> = {

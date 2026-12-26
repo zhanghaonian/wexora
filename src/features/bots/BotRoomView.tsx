@@ -5,10 +5,12 @@
  * 样式统一走 `bots.css`。
  */
 
+import { useT } from '../i18n-bridge'
+import { BOTS_NS , Translate } from './locales'
 import React from 'react'
 import type { BotRecord, BotRoom, BotRoomMessage, BotsHost } from './host'
-import type { Translate } from './locales'
 import { ensureBotsCss } from './styles'
+import { usePoll } from '@/features/shared/use-poll'
 
 export interface BotRoomViewProps {
   roomId: string
@@ -36,6 +38,7 @@ function renderText(text: string, names: Map<string, string>): React.ReactNode[]
 }
 
 export function BotRoomView(props: BotRoomViewProps): React.JSX.Element {
+  const tUi = useT(BOTS_NS);
   const { roomId, host, t } = props
   const [room, setRoom] = React.useState<BotRoom | null>(null)
   const [bots, setBots] = React.useState<BotRecord[]>([])
@@ -48,29 +51,25 @@ export function BotRoomView(props: BotRoomViewProps): React.JSX.Element {
     ensureBotsCss()
   }, [])
 
-  // 轮询竞态：后发结果覆盖先发会让消息回跳。
-  const refreshSeq = React.useRef(0)
-  const refresh = React.useCallback(async () => {
-    const seq = ++refreshSeq.current
-    try {
+  // U-14：共享中枢按 roomId 单实例轮询，切房间自动切换订阅 key。
+  const roomPoll = usePoll(
+    `bot-room:${roomId}`,
+    async () => {
       const [rooms, next] = await Promise.all([host.listRooms(), host.roomMessages(roomId)])
-      if (seq !== refreshSeq.current) return
-      setRoom(rooms.find((item) => item.id === roomId) ?? null)
-      setMessages(next)
-      setError(null)
-    } catch (reason) {
-      if (seq !== refreshSeq.current) return
-      setError(reason instanceof Error ? reason.message : String(reason))
-    }
-  }, [host, roomId])
-
+      return { room: rooms.find((item) => item.id === roomId) ?? null, next }
+    },
+    3_000,
+  )
   React.useEffect(() => {
-    void refresh()
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void refresh()
-    }, 3_000)
-    return () => window.clearInterval(timer)
-  }, [refresh])
+    if (roomPoll.revision === 0) return
+    if (roomPoll.data !== undefined) {
+      setRoom(roomPoll.data.room)
+      setMessages(roomPoll.data.next)
+      setError(null)
+    } else if (roomPoll.error !== undefined) {
+      setError(roomPoll.error instanceof Error ? roomPoll.error.message : String(roomPoll.error))
+    }
+  }, [roomPoll.revision, roomPoll.data, roomPoll.error])
 
   React.useEffect(() => {
     let alive = true
@@ -133,7 +132,7 @@ export function BotRoomView(props: BotRoomViewProps): React.JSX.Element {
       </div>
       {error !== null ? <div className="wx-bot-panel-error" role="alert">{error}</div> : null}
       <div className="wx-bot-room-messages" ref={listRef} aria-live="polite">
-        {messages.length === 0 ? <div className="wx-bot-panel-empty">还没有消息。用 @botName 叫一个 bot。</div> : null}
+        {messages.length === 0 ? <div className="wx-bot-panel-empty">{tUi('noMessagesYetMentionA')}</div> : null}
         {messages.map((message) => (
           <div key={message.id} className="wx-bot-room-msg" data-author={message.author}>
             <div className="wx-bot-room-meta">
@@ -163,8 +162,8 @@ export function BotRoomView(props: BotRoomViewProps): React.JSX.Element {
         <input
           value={text}
           onChange={(event) => setText(event.target.value)}
-          placeholder="@botName 消息…"
-          aria-label="消息"
+          placeholder={tUi('botnameMessage')}
+          aria-label={tUi('message')}
           onKeyDown={(event) => {
             if (event.key === 'Enter' && !event.shiftKey) {
               event.preventDefault()

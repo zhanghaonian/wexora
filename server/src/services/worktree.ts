@@ -69,12 +69,37 @@ export function createBotWorktree(
   if (!isGitWorktree(cwd)) return undefined
   const folder = botFolder.replace(/[^a-z0-9-]/gi, '-')
   const safeRef = ref.replace(/[^a-zA-Z0-9_-]/g, '-')
-  const branch = `bot/${folder}/${safeRef}`
-  const dir = path.join(dataDir(), 'bots', folder, 'worktrees', safeRef)
+  let targetRef = safeRef
+  let branch = `bot/${folder}/${targetRef}`
+  let dir = path.join(dataDir(), 'bots', folder, 'worktrees', targetRef)
   try {
     fs.mkdirSync(path.dirname(dir), { recursive: true })
-    if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true })
-    // -B：分支已存在时重置到 HEAD，避免重复 worker 失败。
+    // B-6：目录已存在时绝不盲目 rmSync。只要里面有未提交改动（或 git status 读不出来），
+    // 就换一个新目录名 + 新分支名并告警，旧目录原样保留供人工找回。
+    if (fs.existsSync(dir)) {
+      let dirty = true
+      try {
+        dirty = git(dir, ['status', '--porcelain']).trim().length > 0
+      } catch {
+        dirty = true
+      }
+      if (dirty || fs.readdirSync(dir).length > 0) {
+        if (dirty) {
+          console.warn(`[wexora-server] worktree ${dir} 有未提交改动，改用新目录而不删除（ref=${targetRef}）`)
+        }
+        let attempt = 0
+        do {
+          attempt += 1
+          targetRef = `${safeRef}-${Date.now().toString(36)}-${attempt}`
+          branch = `bot/${folder}/${targetRef}`
+          dir = path.join(dataDir(), 'bots', folder, 'worktrees', targetRef)
+        } while (fs.existsSync(dir))
+        git(cwd, ['worktree', 'add', '-b', branch, dir, 'HEAD'])
+        return { path: dir, branch }
+      }
+      // 已存在但完全干净的残留目录：清掉后用 -B 重建。
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
     git(cwd, ['worktree', 'add', '-B', branch, dir, 'HEAD'])
     return { path: dir, branch }
   } catch (error) {

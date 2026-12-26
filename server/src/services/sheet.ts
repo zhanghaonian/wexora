@@ -151,6 +151,8 @@ export function evaluateSheet(rows: string[][]): SheetResult {
     // 只做四则运算与括号，拒绝其他标识符。
     if (/[A-Za-z_$]/.test(text)) throw new Error(`不支持的表达式：${expression}`)
     if (!/^[-+*/().\s\d]+$/.test(text)) throw new Error(`非法表达式：${expression}`)
+    // 表格公式求值在严格白名单字符校验（仅数字与四则运算符）后进行，不用 eval/全局作用域；
+    // no-new-func 为关闭状态，保留禁用注释供开启该规则的 IDE 参考。
     // eslint-disable-next-line no-new-func
     const value = Number(new Function(`"use strict"; return (${text})`)())
     return Number.isFinite(value) ? value : 0

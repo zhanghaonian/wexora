@@ -1,0 +1,14 @@
+{
+  "lines": {
+    "total": 98.64,
+    "server/src/llm/pricing.ts": 100,
+    "server/src/services/contextBudget.ts": 100,
+    "server/src/services/cron.ts": 96.7,
+    "server/src/services/promptBudget.ts": 100,
+    "server/src/services/subagentCaps.ts": 100,
+    "server/src/store/schema.ts": 98.21,
+    "server/src/tools/patch.ts": 97.97,
+    "server/src/tools/schema.ts": 96.55,
+    "server/src/utils/diff.ts": 100
+  }
+}

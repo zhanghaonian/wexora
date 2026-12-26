@@ -205,9 +205,16 @@ await test('bot_memory 工具语义：remember 去重、forget 按行删除', ()
   const again = bots.remember(created.bot.id, '2026-12-22 发布窗口是周五')
   assert.equal(first.added, true)
   assert.equal(again.added, false)
-  const removed = bots.forget(created.bot.id, '发布窗口是周五')
-  assert.equal(removed.removed, 1)
+  // B-3：默认整行精确匹配，子串不会误删
+  assert.equal(bots.forget(created.bot.id, '发布窗口是周五').removed, 0)
+  const fuzzyRemoved = bots.forget(created.bot.id, '发布窗口是周五', { fuzzy: true })
+  assert.equal(fuzzyRemoved.removed, 1)
   assert.doesNotMatch(bots.memory(created.bot.id).text, /发布窗口/)
+  // B-3：已有「周会纪要」时 remember('周会') 仍应新增
+  assert.equal(bots.remember(created.bot.id, '周会纪要').added, true)
+  assert.equal(bots.remember(created.bot.id, '周会').added, true)
+  assert.equal(bots.forget(created.bot.id, '周会').removed, 1)
+  assert.match(bots.memory(created.bot.id).text, /周会纪要/)
 })
 
 await test('onTurnEnd：first-run 清除', () => {

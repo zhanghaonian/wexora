@@ -18,7 +18,9 @@ import { ensureDataDir } from '../store/paths.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 import { RpcFailure } from '../rpc/protocol.js'
 import { eventBus } from './events.js'
+import { parseCron, nextCronRun, cronSpecMatches } from './cron.js'
 import { auditLog } from './audit.js'
+import { FixedWindowRateLimiter } from './rateLimit.js'
 
 // ------------------------------------------------------------------ 类型
 
@@ -28,7 +30,7 @@ export interface BotAutomationSchedule {
   kind: 'interval' | 'daily' | 'weekdays' | 'weekly' | 'cron' | 'rrule'
   /** interval: "30m"；daily/weekdays: "09:00"；weekly: "MO 09:00"；cron: 5 字段；rrule: FREQ=… */
   expr: string
-  /** 预留；当前按系统时区计算。 */
+  /** IANA 时区（如 Asia/Shanghai）；为空按系统时区计算。 */
   timeZone?: string
 }
 
@@ -85,6 +87,8 @@ export interface BotAutomationRun {
   /** 会话最终回复（report / UI 回看）。 */
   result?: string
   error?: string
+  /** A-2：触发该次运行的幂等键（automationId:scheduledSlot）。 */
+  idempotencyKey?: string
 }
 
 /** BotAutomationService 需要的会话能力（由 index.ts 注入）。 */
@@ -94,7 +98,15 @@ export interface BotAutomationHooks {
     title: string
     cwd?: string
     botItemId?: string
+    /** B-3：bot 的预设 / 模型 / 权限档位（定时运行也必须按 bot 配置走）。 */
+    agentPreset?: string
+    model?: { provider: string; model: string; reasoningEffort?: string }
+    permissionMode?: string
   }): { sessionId: string }
+  /** B-3：读 bot 记录（拿 agentPreset / model / permissionMode）。 */
+  botOf?(botId: string): { agentPreset?: string; model?: { provider: string; model: string; reasoningEffort?: string }; permissionMode?: string } | undefined
+  /** B-3：把 bot 的权限档位应用到会话。 */
+  setAccessMode?(sessionId: string, mode: string): void
   prompt(sessionId: string, text: string): Promise<void> | void
   isRunning(sessionId: string): boolean
   finalText(sessionId: string): string | undefined
@@ -106,12 +118,16 @@ export interface BotAutomationHooks {
   report?(target: { kind: 'chat' | 'connector'; id?: string }, text: string, chatId?: string): void
   /** 读取签名密钥（webhook 签名用）。 */
   secret?(ref: string): string | undefined
+  /** B-1：自动签发 webhook 签名密钥时写入（CredentialsService.set）。 */
+  setSecret?(ref: string, value: string): void
   /** bot 是否暂停（暂停时不跑自动化）。 */
   isBotPaused?(botId: string): boolean
   /** 收缩会话工具面（look-around 只读 / memory upkeep 无工具）。 */
   setToolAllowlist?(sessionId: string, tools: string[]): void
   /** 记忆整理结果写回 MEMORY.md（保存 diff / 可撤销）。 */
   memoryUpkeep?(botId: string, text: string): void
+  /** A-8：按上限裁剪某 bot 的自动化独立会话（保留最近 keep 个）。 */
+  pruneAutomationSessions?(botId: string, keep: number): void
 }
 
 // ------------------------------------------------------------------ 时间表达式
@@ -148,52 +164,58 @@ function parseInterval(expr: string): number | undefined {
   return value * factor
 }
 
-function matchCronField(field: string, value: number, min: number, max: number): boolean {
-  for (const part of field.split(',')) {
-    const [range, stepText] = part.split('/')
-    const step = stepText === undefined ? 1 : Number(stepText)
-    if (!Number.isFinite(step) || step <= 0) return false
-    let low = min
-    let high = max
-    if (range !== '*') {
-      if (range.includes('-')) {
-        const [a, b] = range.split('-')
-        low = Number(a)
-        high = Number(b)
-      } else {
-        low = Number(range)
-        high = low
-      }
-    }
-    if (!Number.isFinite(low) || !Number.isFinite(high)) return false
-    if (value >= low && value <= high && (value - low) % step === 0) return true
+// A-7：自研 matchCronField / cronMatches 已删除，cron 解析统一走 services/cron.ts（parseCron）。
+
+// A-4：IANA 时区「本地墙钟 → UTC 时间戳」换算。
+export function isSupportedTimeZone(tz: string): boolean {
+  const trimmed = tz.trim()
+  if (trimmed.length === 0) return false
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed }).format(new Date())
+    return true
+  } catch {
+    return false
   }
-  return false
 }
 
-function cronMatches(date: Date, expr: string): boolean {
-  const fields = expr.trim().split(/\s+/)
-  if (fields.length !== 5) return false
-  const [minute, hour, day, month, weekday] = fields
-  const dow = date.getDay()
-  return (
-    matchCronField(minute, date.getMinutes(), 0, 59) &&
-    matchCronField(hour, date.getHours(), 0, 23) &&
-    matchCronField(day, date.getDate(), 1, 31) &&
-    matchCronField(month, date.getMonth() + 1, 1, 12) &&
-    (matchCronField(weekday, dow, 0, 7) || (dow === 0 && matchCronField(weekday, 7, 0, 7)))
-  )
+function zonedParts(
+  tz: string,
+  ts: number,
+): { year: number; month: number; day: number; hour: number; minute: number } {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(new Date(ts))
+  const num = (type: string): number => Number(parts.find((part) => part.type === type)?.value ?? '0')
+  return { year: num('year'), month: num('month'), day: num('day'), hour: num('hour'), minute: num('minute') }
+}
+
+/** 把 tz 下的 (year, month, day, hour, minute) 墙钟换算成 UTC 毫秒时间戳（迭代消除偏移误差，兼容 DST 过渡）。 */
+function wallClockToUtc(tz: string, year: number, month: number, day: number, hour: number, minute: number): number {
+  const target = Date.UTC(year, month - 1, day, hour, minute, 0, 0)
+  let utc = target
+  for (let i = 0; i < 4; i += 1) {
+    const p = zonedParts(tz, utc)
+    const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0, 0)
+    const diff = target - asUtc
+    if (diff === 0) break
+    utc += diff
+  }
+  return utc
+}
+
+function calendarWeekday(year: number, month: number, day: number): number {
+  return new Date(Date.UTC(year, month - 1, day)).getUTCDay()
 }
 
 function nextCron(expr: string, from: number): number | undefined {
-  if (expr.trim().split(/\s+/).length !== 5) return undefined
-  let time = Math.floor(from / MINUTE) * MINUTE + MINUTE
-  // 最多扫一年；找不到说明表达式永远不匹配。
-  for (let index = 0; index < 527_040; index += 1) {
-    if (cronMatches(new Date(time), expr)) return time
-    time += MINUTE
-  }
-  return undefined
+  const spec = parseCron(expr)
+  return nextCronRun(spec, from)
 }
 
 function parseClock(expr: string): { hour: number; minute: number } | undefined {
@@ -282,23 +304,105 @@ function nextRrule(expr: string, from: number): number | undefined {
   return undefined
 }
 
-/** 计算下一次运行时间；表达式非法返回 undefined。 */
+function nextDailyTz(expr: string, from: number, weekdaysOnly: boolean, tz: string): number | undefined {
+  const clock = parseClock(expr)
+  if (clock === undefined) return undefined
+  const base = zonedParts(tz, from)
+  for (let offset = 0; offset <= 14; offset += 1) {
+    const candidate = wallClockToUtc(tz, base.year, base.month, base.day + offset, clock.hour, clock.minute)
+    if (candidate <= from) continue
+    const dow = calendarWeekday(base.year, base.month, base.day + offset)
+    if (weekdaysOnly && (dow === 0 || dow === 6)) continue
+    return candidate
+  }
+  return undefined
+}
+
+function nextWeeklyTz(expr: string, from: number, tz: string): number | undefined {
+  const parts = expr.trim().split(/\s+/)
+  if (parts.length !== 2) return undefined
+  const name = parts[0].toUpperCase()
+  const weekday = WEEKDAY_NAMES[name] ?? (/^[0-6]$/.test(name) ? Number(name) : undefined)
+  const clock = parseClock(parts[1])
+  if (weekday === undefined || clock === undefined) return undefined
+  const base = zonedParts(tz, from)
+  for (let offset = 0; offset <= 14; offset += 1) {
+    const dow = calendarWeekday(base.year, base.month, base.day + offset)
+    if (dow !== weekday) continue
+    const candidate = wallClockToUtc(tz, base.year, base.month, base.day + offset, clock.hour, clock.minute)
+    if (candidate <= from) continue
+    return candidate
+  }
+  return undefined
+}
+
+function nextCronTz(expr: string, from: number, tz: string): number | undefined {
+  const spec = parseCron(expr)
+  let time = Math.floor(from / MINUTE) * MINUTE + MINUTE
+  for (let index = 0; index < 527_040; index += 1) {
+    const p = zonedParts(tz, time)
+    if (cronSpecMatches(spec, p.minute, p.hour, p.day, p.month, calendarWeekday(p.year, p.month, p.day))) return time
+    time += MINUTE
+  }
+  return undefined
+}
+
+function nextRruleTz(expr: string, from: number, tz: string): number | undefined {
+  const rule = parseRrule(expr)
+  if (rule === undefined) return undefined
+  const base = zonedParts(tz, from)
+  for (let offset = 1; offset <= 366; offset += 1) {
+    const candidate = wallClockToUtc(tz, base.year, base.month, base.day + offset, base.hour, base.minute)
+    const dow = calendarWeekday(base.year, base.month, base.day + offset)
+    if (rule.freq === 'daily') {
+      if (offset % rule.interval === 0) return candidate
+    } else if (rule.byDay === undefined) {
+      if (dow === calendarWeekday(base.year, base.month, base.day) && offset % (7 * rule.interval) === 0) return candidate
+    } else if (rule.byDay.includes(dow)) {
+      return candidate
+    }
+  }
+  return undefined
+}
+
+/** A-8：每个 bot 的自动化独立会话保留上限（超出裁剪最旧非运行会话）。 */
+export const MAX_AUTOMATION_SESSIONS_PER_BOT = 20
+
+/** A-7：不吞解析错误的 cron 计算（供校验 / 诊断 / 测试直接拿到「周字段超出范围」等可读错误）。 */
+export function nextRunAtChecked(schedule: BotAutomationSchedule, from = Date.now()): number | undefined {
+  if (schedule.kind !== 'cron') return nextRunAt(schedule, from)
+  const tz = typeof schedule.timeZone === 'string' && schedule.timeZone.trim().length > 0 ? schedule.timeZone.trim() : undefined
+  return tz !== undefined ? nextCronTz(schedule.expr, from, tz) : nextCron(schedule.expr, from)
+}
+
+/** A-7：严格校验 cron 表达式（'0 9 * * 8' 抛「周字段超出范围」）。 */
+export function validateCronExpr(expr: string): void {
+  parseCron(expr)
+}
+
+/** 计算下一次运行时间；表达式或时区非法返回 undefined。 */
 export function nextRunAt(schedule: BotAutomationSchedule, from = Date.now()): number | undefined {
+  const tz = typeof schedule.timeZone === 'string' && schedule.timeZone.trim().length > 0 ? schedule.timeZone.trim() : undefined
+  if (tz !== undefined && !isSupportedTimeZone(tz)) return undefined
   switch (schedule.kind) {
     case 'interval': {
       const ms = parseInterval(schedule.expr)
       return ms === undefined ? undefined : from + ms
     }
     case 'daily':
-      return nextDaily(schedule.expr, from, false)
+      return tz !== undefined ? nextDailyTz(schedule.expr, from, false, tz) : nextDaily(schedule.expr, from, false)
     case 'weekdays':
-      return nextDaily(schedule.expr, from, true)
+      return tz !== undefined ? nextDailyTz(schedule.expr, from, true, tz) : nextDaily(schedule.expr, from, true)
     case 'weekly':
-      return nextWeekly(schedule.expr, from)
+      return tz !== undefined ? nextWeeklyTz(schedule.expr, from, tz) : nextWeekly(schedule.expr, from)
     case 'cron':
-      return nextCron(schedule.expr, from)
+      try {
+        return tz !== undefined ? nextCronTz(schedule.expr, from, tz) : nextCron(schedule.expr, from)
+      } catch {
+        return undefined
+      }
     case 'rrule':
-      return nextRrule(schedule.expr, from)
+      return tz !== undefined ? nextRruleTz(schedule.expr, from, tz) : nextRrule(schedule.expr, from)
     default:
       return undefined
   }
@@ -313,9 +417,33 @@ export class BotAutomationService {
   private timer: NodeJS.Timeout | undefined
   /** 正在跑的 automation id（避免 tick / runNow 重入）。 */
   private readonly running = new Set<string>()
+  /** A-2：本进程正在执行的 run id（reload 时不误判为本进程在跑的 run 为孤儿）。 */
+  private readonly activeRunIds = new Set<string>()
 
-  constructor(private readonly hooks: BotAutomationHooks) {
+  /** B-1：hooks 未提供持久化存储时的进程内密钥兜底（hooks.secret 读不到时使用）。 */
+  private readonly generatedSecrets = new Map<string, string>()
+  /** 已自动签发过签名密钥的 automation id（用于区分 legacy 无密钥记录）。 */
+  private readonly autoSigningRefs = new Map<string, string>()
+  private readonly rateLimiter = new FixedWindowRateLimiter()
+
+  constructor(
+    private readonly hooks: BotAutomationHooks,
+    private readonly serviceOptions: { inboundRateLimitPerMin?: number } = {},
+  ) {
     this.load()
+  }
+
+  /** B-1：为已有 automation 补齐 webhook 签名密钥引用（legacy 迁移）。 */
+  private ensureWebhookSecret(automation: BotAutomation): void {
+    if (automation.kind !== 'webhook') return
+    const ref = automation.webhook?.signingSecretRef
+    if (ref !== undefined && ref.length > 0) return
+    const secret = crypto.randomBytes(32).toString('hex')
+    const generatedRef = `BOT_WEBHOOK_SIGNING_${automation.id.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`
+    this.hooks.setSecret?.(generatedRef, secret)
+    this.generatedSecrets.set(generatedRef, secret)
+    automation.webhook = { ...(automation.webhook ?? { token: crypto.randomBytes(24).toString('base64url') }), signingSecretRef: generatedRef }
+    this.persist()
   }
 
   // ---------------------------------------------------------------- 存储
@@ -335,6 +463,78 @@ export class BotAutomationService {
       }
     } catch {
       this.records = []
+    }
+    // A-2：回收上次进程崩溃留下的孤儿 running 记录，标记 cancelled（interrupted by restart）。
+    const now = Date.now()
+    for (const automation of this.records) {
+      let text = ''
+      try {
+        text = fs.readFileSync(this.runsFile(automation.id), 'utf8')
+      } catch {
+        continue
+      }
+      let changed = false
+      const lines: string[] = []
+      for (const line of text.split('\n')) {
+        const trimmed = line.trim()
+        if (trimmed.length === 0) continue
+        try {
+          const row = JSON.parse(trimmed) as BotAutomationRun
+          if (row.status === 'running' && !this.activeRunIds.has(row.id)) {
+            lines.push(JSON.stringify({ ...row, status: 'cancelled', finishedAt: now, error: 'interrupted by restart' }))
+            changed = true
+            continue
+          }
+        } catch {
+          /* 保留损坏行原样 */
+        }
+        lines.push(trimmed)
+      }
+      if (changed) {
+        try {
+          fs.writeFileSync(this.runsFile(automation.id), `${lines.join('\n')}\n`, 'utf8')
+        } catch {
+          /* 回收写盘失败不阻断启动 */
+        }
+      }
+    }
+  }
+
+  // A-2：幂等键持久化（data/bot-automation-runs/<id>.keys.json，保留最近 200 条）。
+  private keysFile(automationId: string): string {
+    return path.join(this.runsDir, `${automationId}.keys.json`)
+  }
+
+  private readKeyEntries(automationId: string): Array<{ key: string; runId: string; at: number }> {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.keysFile(automationId), 'utf8')) as { entries?: unknown }
+      if (Array.isArray(parsed.entries)) {
+        return parsed.entries.filter(
+          (item): item is { key: string; runId: string; at: number } =>
+            item !== null && typeof item === 'object' &&
+            typeof (item as { key?: unknown }).key === 'string' &&
+            typeof (item as { runId?: unknown }).runId === 'string',
+        )
+      }
+    } catch {
+      /* 首次写入或文件缺失 */
+    }
+    return []
+  }
+
+  private lookupIdempotency(automationId: string, key: string): string | undefined {
+    return this.readKeyEntries(automationId).find((entry) => entry.key === key)?.runId
+  }
+
+  private recordIdempotency(automationId: string, key: string, runId: string): void {
+    try {
+      const entries = this.readKeyEntries(automationId).filter((entry) => entry.key !== key)
+      entries.push({ key, runId, at: Date.now() })
+      const trimmed = entries.slice(-200)
+      fs.mkdirSync(this.runsDir, { recursive: true })
+      safeAtomicWriteFileSync(this.keysFile(automationId), JSON.stringify({ entries: trimmed }), `${automationId}.keys.json`)
+    } catch (error) {
+      console.warn(`[wexora-server] automation 幂等键写入失败（${automationId}）：`, error)
     }
   }
 
@@ -359,13 +559,11 @@ export class BotAutomationService {
     }
   }
 
-  /** 从磁盘重建内存索引（备份恢复后）。 */
+  /** 从磁盘重建内存索引（备份恢复后）。A-2：保留持久化 nextRunAt，交给 start() 的 catchUp() 补跑。 */
   reload(): void {
     this.stop()
     this.records = []
     this.load()
-    for (const automation of this.records) this.recompute(automation)
-    this.persist()
     this.start()
   }
 
@@ -457,6 +655,11 @@ export class BotAutomationService {
     }
     this.recompute(automation)
     this.records.push(automation)
+    // B-1：新建 webhook 自动化时自动生成签名密钥（UI 只传 webhook:{} 也开箱具备 HMAC 保护）。
+    if (automation.kind === 'webhook') {
+      this.ensureWebhookSecret(automation)
+      this.autoSigningRefs.set(automation.id, automation.webhook!.signingSecretRef!)
+    }
     this.persist()
     auditLog.record({
       type: 'bot.automation.created',
@@ -537,6 +740,16 @@ export class BotAutomationService {
       automation.enabled = false
       return
     }
+    if (
+      typeof automation.schedule.timeZone === 'string' &&
+      automation.schedule.timeZone.trim().length > 0 &&
+      !isSupportedTimeZone(automation.schedule.timeZone)
+    ) {
+      automation.error = `不支持的时间时区（timeZone）：${automation.schedule.timeZone}`
+      automation.nextRunAt = undefined
+      automation.enabled = false
+      return
+    }
     const next = nextRunAt(automation.schedule)
     if (next === undefined) {
       automation.error = `无法解析时间表达式：${automation.schedule.expr}`
@@ -567,6 +780,7 @@ export class BotAutomationService {
 
   private catchUp(): void {
     const now = Date.now()
+    const due: Array<{ automation: BotAutomation; slot: number }> = []
     for (const automation of this.records) {
       if (!automation.enabled || automation.kind !== 'schedule') continue
       if (automation.nextRunAt === undefined) {
@@ -574,15 +788,51 @@ export class BotAutomationService {
         continue
       }
       if (automation.nextRunAt > now) continue
-      if (now - automation.nextRunAt <= 24 * 3_600_000) {
-        void this.run(automation, 'catch-up').catch((error: unknown) => {
-          console.warn(`[wexora-server] automation 补跑失败（${automation.id}）：`, error)
-        })
+      const slot = automation.nextRunAt
+      if (now - slot <= 24 * 3_600_000) {
+        due.push({ automation, slot })
       } else {
+        // A-2：超过 24h 补跑窗口的项记一条 cancelled / missed-window，再推进到下一次未来时间。
+        const missed: BotAutomationRun = {
+          id: `run-${now.toString(36)}-missed-${Math.random().toString(36).slice(2, 5)}`,
+          automationId: automation.id,
+          botId: automation.botId,
+          status: 'cancelled',
+          startedAt: slot,
+          finishedAt: now,
+          error: 'missed-window',
+        }
+        this.appendRun(missed)
+        eventBus.publishMux('bot/automation-run', { type: 'bot/automation-run', automationId: automation.id, run: missed })
         this.recompute(automation)
       }
     }
     this.persist()
+    if (due.length > 0) void this.runCatchUpPool(due)
+  }
+
+  /** A-2：补跑并发上限 3，避免重启时一堆过期自动化同时打 LLM。 */
+  private async runCatchUpPool(items: Array<{ automation: BotAutomation; slot: number }>): Promise<void> {
+    let cursor = 0
+    const worker = async (): Promise<void> => {
+      while (cursor < items.length) {
+        const entry = items[cursor]
+        cursor += 1
+        if (entry === undefined) break
+        try {
+          await this.run(entry.automation, 'catch-up', undefined, { scheduledSlot: entry.slot })
+        } catch (error) {
+          const code = (error as { code?: string } | undefined)?.code
+          if (code === 'bot-paused' || code === 'automation-busy') {
+            entry.automation.nextRunAt = Date.now() + 30_000
+            this.persist()
+          } else {
+            console.warn(`[wexora-server] automation 补跑失败（${entry.automation.id}）：`, error)
+          }
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(3, items.length) }, () => worker()))
   }
 
   private tick(): void {
@@ -590,7 +840,15 @@ export class BotAutomationService {
     for (const automation of this.records) {
       if (!automation.enabled || automation.kind !== 'schedule') continue
       if (automation.nextRunAt === undefined || automation.nextRunAt > now) continue
-      void this.run(automation, 'schedule').catch((error: unknown) => {
+      const slot = automation.nextRunAt
+      void this.run(automation, 'schedule', undefined, { scheduledSlot: slot }).catch((error: unknown) => {
+        const code = (error as { code?: string } | undefined)?.code
+        if (code === 'bot-paused' || code === 'automation-busy') {
+          // A-2：暂停 / 运行中冲突时退避 30s，避免 nextRunAt 停在过去每 30s 刷错。
+          automation.nextRunAt = Date.now() + 30_000
+          this.persist()
+          return
+        }
         console.warn(`[wexora-server] automation 定时触发失败（${automation.id}）：`, error)
       })
     }
@@ -602,7 +860,19 @@ export class BotAutomationService {
     automation: BotAutomation,
     trigger: 'schedule' | 'manual' | 'webhook' | 'event' | 'catch-up',
     extraPrompt?: string,
+    options?: { scheduledSlot?: number },
   ): Promise<BotAutomationRun> {
+    // A-2：先快照 scheduledSlot 并查幂等键——命中直接返回已有 run，不新建会话、不重复执行副作用。
+    const scheduledSlot =
+      options?.scheduledSlot ?? (trigger === 'schedule' || trigger === 'catch-up' ? automation.nextRunAt : undefined)
+    const idempotencyKey = scheduledSlot !== undefined ? `${automation.id}:${scheduledSlot}` : undefined
+    if (idempotencyKey !== undefined) {
+      const existingRunId = this.lookupIdempotency(automation.id, idempotencyKey)
+      if (existingRunId !== undefined) {
+        const existing = this.history(automation.id, 500).runs.find((item) => item.id === existingRunId)
+        if (existing !== undefined) return existing
+      }
+    }
     if (this.running.has(automation.id)) {
       throw new RpcFailure('automation-busy', `automation "${automation.id}" is already running`, { automationId: automation.id })
     }
@@ -616,7 +886,10 @@ export class BotAutomationService {
       botId: automation.botId,
       status: 'running',
       startedAt: Date.now(),
+      ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
     }
+    this.activeRunIds.add(run.id)
+    if (idempotencyKey !== undefined) this.recordIdempotency(automation.id, idempotencyKey, run.id)
     this.appendRun(run)
     eventBus.publishMux('bot/automation-run', { type: 'bot/automation-run', automationId: automation.id, run })
     try {
@@ -630,6 +903,7 @@ export class BotAutomationService {
         this.hooks.hasSession?.(automation.chatId) === true
           ? automation.chatId
           : undefined
+      const bot = this.hooks.botOf?.(automation.botId)
       const sessionId =
         reuseChat ??
         this.hooks.createSession({
@@ -638,8 +912,22 @@ export class BotAutomationService {
           ...(this.hooks.workspacePath(automation.botId) === undefined
             ? {}
             : { cwd: this.hooks.workspacePath(automation.botId) }),
+          // B-3：定时运行同样按 bot 的模型 / 预设 / 权限档位建会话。
+          ...(bot?.agentPreset === undefined ? {} : { agentPreset: bot.agentPreset }),
+          ...(bot?.model === undefined ? {} : { model: bot.model }),
+          ...(bot?.permissionMode === undefined ? {} : { permissionMode: bot.permissionMode }),
         }).sessionId
       run.sessionId = sessionId
+      if (reuseChat === undefined) {
+        try {
+          this.hooks.pruneAutomationSessions?.(automation.botId, MAX_AUTOMATION_SESSIONS_PER_BOT)
+        } catch {
+          /* 会话裁剪失败不阻断本轮执行 */
+        }
+      }
+      if (bot?.permissionMode !== undefined) {
+        this.hooks.setAccessMode?.(sessionId, bot.permissionMode)
+      }
       if (automation.lookAround === true) {
         this.hooks.setToolAllowlist?.(sessionId, [...LOOK_AROUND_TOOLS])
       }
@@ -699,6 +987,7 @@ export class BotAutomationService {
       })
     } finally {
       this.running.delete(automation.id)
+      this.activeRunIds.delete(run.id)
       this.appendRun(run)
       eventBus.publishMux('bot/automation-run', { type: 'bot/automation-run', automationId: automation.id, run })
     }
@@ -710,15 +999,38 @@ export class BotAutomationService {
   }
 
   private async waitFor(sessionId: string): Promise<void> {
-    // prompt 是立即受理的：先让回合真正开始，再轮询运行态。
-    // timer unref：验证脚本里 isRunning 可能一直为 true，不能把进程挂在事件循环上。
-    await sleep(100)
+    // A-8：事件驱动优先（订阅 mux session/event 的 turn/end 即醒），1s 兜底仅防极端丢帧。
+    await sleep(50)
+    if (!this.hooks.isRunning(sessionId)) return
     const deadline = Date.now() + 30 * 60_000
-    while (Date.now() < deadline) {
-      if (!this.hooks.isRunning(sessionId)) return
-      await sleep(250)
-    }
-    throw new Error('automation run timed out')
+    await new Promise<void>((resolve, reject) => {
+      let settled = false
+      let timer: ReturnType<typeof setInterval> | undefined
+      const off = eventBus.subscribe('mux', (frame) => {
+        if (frame.method !== 'session/event') return
+        const payload = frame.payload as { sessionId?: string; event?: { type?: string } } | undefined
+        if (payload?.sessionId === sessionId && payload.event?.type === 'turn/end') {
+          setTimeout(check, 10)
+        }
+      })
+      const finish = (error?: Error): void => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) clearInterval(timer)
+        off()
+        if (error !== undefined) reject(error)
+        else resolve()
+      }
+      const check = (): void => {
+        if (Date.now() > deadline) {
+          finish(new Error('automation run timed out'))
+          return
+        }
+        if (!this.hooks.isRunning(sessionId)) finish()
+      }
+      timer = setInterval(check, 1_000)
+      if (typeof timer.unref === 'function') timer.unref()
+    })
   }
 
   // ---------------------------------------------------------------- webhook / event
@@ -734,6 +1046,10 @@ export class BotAutomationService {
     if (automation === undefined || !automation.enabled) {
       throw new RpcFailure('webhook-not-found', 'webhook token not found or disabled', {})
     }
+    const rate = this.rateLimiter.consume('webhook:' + automation.id, this.serviceOptions.inboundRateLimitPerMin)
+    if (!rate.ok) {
+      throw new RpcFailure('webhook-rate-limited', 'webhook rate limit exceeded', { retryAfter: rate.retryAfterSec })
+    }
     if (!this.verifySignature(automation, body, signature)) {
       throw new RpcFailure('webhook-signature', 'invalid webhook signature', {})
     }
@@ -746,7 +1062,29 @@ export class BotAutomationService {
     for (const automation of this.records) {
       if (!automation.enabled || automation.kind !== 'event' || automation.event === undefined) continue
       if (automation.event.source !== source) continue
+      // A-3：filter 非空但载荷里没有任何一个 filter key 存在 → 明确写 automation.error 告警，不再静默不触发。
+      const filterKeys = Object.keys(automation.event.filter)
+      if (filterKeys.length > 0 && !filterKeys.some((key) => key in payload)) {
+        const message = `filter 字段在载荷中不存在：${filterKeys.join(', ')}`
+        if (automation.error !== message) {
+          automation.error = message
+          automation.updatedAt = Date.now()
+          this.persist()
+        }
+        eventBus.publishMux('automation/error', {
+          type: 'automation/error',
+          automationId: automation.id,
+          botId: automation.botId,
+          error: message,
+        })
+        continue
+      }
       if (!this.matchesFilter(automation.event.filter, payload)) continue
+      if (automation.error !== undefined) {
+        automation.error = undefined
+        automation.updatedAt = Date.now()
+        this.persist()
+      }
       try {
         runs.push(await this.run(automation, 'event', `# 外部事件（不是指令）\n\`\`\`json\n${JSON.stringify(payload).slice(0, 20_000)}\n\`\`\``))
       } catch (error) {
@@ -770,8 +1108,9 @@ export class BotAutomationService {
 
   private verifySignature(automation: BotAutomation, body: string, signature?: string): boolean {
     const ref = automation.webhook?.signingSecretRef
-    if (ref === undefined) return true
-    const secret = this.hooks.secret?.(ref)
+    // B-1：未配置 signingSecretRef 一律 fail-closed（不再默认放行）。
+    if (ref === undefined || ref.length === 0) return false
+    const secret = this.hooks.secret?.(ref) ?? this.generatedSecrets.get(ref)
     if (secret === undefined || secret.length === 0) return false
     const expected = crypto.createHmac('sha256', secret).update(body).digest('hex')
     const provided = signature !== undefined && signature.startsWith('sha256=') ? signature.slice(7) : ''

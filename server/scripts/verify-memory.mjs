@@ -72,8 +72,12 @@ await test('技能：触发词命中 + 注入系统提示', async () => {
   skills.create({ name: '周报', triggers: ['周报'], instruction: '按步骤汇总本周提交' })
   const prompt = skills.buildPrompt('帮我写周报')
   assert.ok(prompt.includes('技能：周报'), '应包含命中技能')
-  assert.ok(prompt.includes('按步骤汇总本周提交'), '应包含技能正文')
-  assert.equal(skills.buildPrompt('今天天气如何'), '', '未命中应返回空串')
+  // P6-09 渐进式披露：系统提示只放摘要，正文通过 skill 工具（skills.load）按需加载。
+  assert.ok(!prompt.includes('按步骤汇总本周提交'), '摘要模式不直接内联技能正文')
+  assert.ok(skills.load('周报').content.includes('按步骤汇总本周提交'), '技能正文可按需加载')
+  // P1-13：未命中触发词时注入紧凑技能目录（不展开具体技能块），让模型知道可用技能。
+  const catalog = skills.buildPrompt('今天天气如何')
+  assert.ok(catalog.includes('# 可用技能目录') && !catalog.includes('## 技能：周报'), '未命中时给紧凑目录而非空串或展开正文')
 })
 
 await test('技能：排序按 priority → hit_count → last_used_at', async () => {
@@ -266,10 +270,16 @@ await test('会话：skillsPrompt + memoryPrompt 都进系统提示', async () =
     toolList: () => [],
   }
   const sessions = new SessionService(executor, base, () => ({ provider: 'mock', model: 'mock' }))
+  // sessions.prompt 返回 { accepted: true } 只是入队，需等后台回合真正调到 chatStream。
+  const waitSeen = async () => {
+    for (let i = 0; i < 60 && !seen; i += 1) await new Promise((r) => setTimeout(r, 50))
+  }
   const first = sessions.create({})
   await sessions.prompt(first.sessionId, { content: [{ type: 'text', text: '帮我写周报' }] })
+  await waitSeen()
   assert.ok(seen.includes('技能：周报'), '技能片段应进系统提示')
   assert.equal(seen.includes('周报要用三段式'), false, '未接 memoryPrompt 时不应有记忆段')
+  seen = ''
 
   // index.ts 的接线方式：enhancements 里多一个 memoryPrompt，
   // sessions.ts 把它拼在 skillsPrompt 之后（见交付说明）。
@@ -279,6 +289,7 @@ await test('会话：skillsPrompt + memoryPrompt 都进系统提示', async () =
   }, () => ({ provider: 'mock', model: 'mock' }))
   const second = wired.create({})
   await wired.prompt(second.sessionId, { content: [{ type: 'text', text: '帮我写周报' }] })
+  await waitSeen()
   assert.ok(seen.includes('技能：周报'), '技能片段应进系统提示')
   assert.ok(seen.includes('周报要用三段式'), '记忆片段应进系统提示')
   assert.ok(seen.indexOf('可用技能') < seen.indexOf('相关记忆'), '技能段应在记忆段之前')

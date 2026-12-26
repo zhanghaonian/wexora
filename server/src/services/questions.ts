@@ -124,6 +124,15 @@ export class QuestionError extends Error {
 /** 挂起等人工作答的默认超时（与审批同一量级）。 */
 export const DEFAULT_QUESTION_TIMEOUT_MS = 10 * 60_000
 
+/**
+ * B3：非阻塞提问的前台等待窗口。窗口内用户作答则直接回给工具循环；
+ * 超时或用户主动点「后台作答」后工具立即带 deferred 结果继续跑，提问卡仍保留。
+ */
+export const DEFAULT_QUESTION_GRACE_MS = 60_000
+
+/** B3：转入后台后仍保留在收件箱的最长时长（24h 后自动清理卡片）。 */
+export const DETACHED_QUESTION_TTL_MS = 24 * 60 * 60_000
+
 // ------------------------------------------------------------------ 会话上下文
 
 /**
@@ -144,6 +153,12 @@ export function getCurrentQuestionSession(): string | undefined {
 
 // ------------------------------------------------------------------ 服务
 
+/** B3：非阻塞提问工具的最终归宿。 */
+export type QuestionToolOutcome =
+  | { kind: 'answered'; answer: AskUserQuestionAnswer }
+  | { kind: 'deferred' }
+  | { kind: 'skipped' }
+
 interface PendingQuestion {
   rpcId: string
   sessionId: string
@@ -154,11 +169,38 @@ interface PendingQuestion {
   onAbort?: () => void
   timeout?: ReturnType<typeof setTimeout>
   createdAt: number
+  /** B3：非阻塞工具提问专属——直接以 outcome 结算工具 Promise。 */
+  resolveTool?: (outcome: QuestionToolOutcome) => void
+  /** B3：工具已带 deferred 结果继续运行，卡片仍在等待用户稍后作答。 */
+  detached?: boolean
 }
 
 export class QuestionService {
   /** rpcId → 未决问答（框架的 pendingQuestions）。 */
   private readonly pending = new Map<string, PendingQuestion>()
+  /** B3：后台提问被作答后，把答案作为后续输入投递回会话的回调（index.ts 接线）。 */
+  private answerSink: ((sessionId: string, text: string) => void) | undefined
+
+  setAnswerSink(sink: ((sessionId: string, text: string) => void) | undefined): void {
+    this.answerSink = sink
+  }
+
+  /** B3：Needs Me 收件箱聚合读取全部会话的未决问答。 */
+  allPendingQuestions(): Array<{
+    rpcId: string
+    sessionId: string
+    questions: AskUserQuestionItem[]
+    createdAt: number
+    detached: boolean
+  }> {
+    return [...this.pending.values()].map((row) => ({
+      rpcId: row.rpcId,
+      sessionId: row.sessionId,
+      questions: row.questions.map(cloneQuestion),
+      createdAt: row.createdAt,
+      detached: row.detached === true,
+    }))
+  }
 
   /** 该 rpcId 是否是已登记的待答问题帧。 */
   isPending(rpcId: string): boolean {
@@ -245,8 +287,111 @@ export class QuestionService {
     if (parsed === undefined) return { accepted: false, reason: 'bad-response' }
     const payload = { sessionId: parsed.sessionId, answer: parsed.answer }
     if (!matchesQuestions(payload, pending)) return { accepted: false, reason: 'bad-response' }
+    const wasDetached = pending.detached === true
     this.claim(pending, 'answered')
     pending.resolve(payload.answer)
+    if (pending.resolveTool !== undefined) {
+      pending.resolveTool({ kind: 'answered', answer: payload.answer })
+      if (wasDetached) {
+        // B3：工具早已带着 deferred 结果继续执行，用户此刻的作答改走会话消息投递，
+        // 在下一个工具边界（运行中）或新回合（空闲时）送进模型上下文。
+        const text = formatDeferredAnswerMessage(pending.questions, payload.answer)
+        try {
+          this.answerSink?.(pending.sessionId, text)
+        } catch (error) {
+          console.warn('[wexora-server] 后台问答答案投递回调失败：', error)
+        }
+      }
+    }
+    return { accepted: true }
+  }
+
+  /**
+   * B3：非阻塞提问工具入口（仅用于非 plan-review 的 `ask_user_question`）。
+   * 前台 `graceMs` 内作答 → 立即把答案交回当前工具循环；超时未答 → 工具带
+   * `{ kind: 'deferred' }` 继续执行，卡片与未决登记保留，稍后作答由 answerSink 投递。
+   */
+  askForTool(
+    sessionId: string,
+    questions: AskUserQuestionItem[],
+    opts: { signal?: AbortSignal; graceMs?: number } = {},
+  ): Promise<QuestionToolOutcome> {
+    const id = requireSession(sessionId)
+    if (opts.signal?.aborted === true) {
+      return Promise.reject(new QuestionError('ask_user_question was aborted before the user answered', 'ASK_ABORTED'))
+    }
+    const normalized = normalizeQuestions(questions)
+    // 计划审批（plan-review）属于必须当场决策的门禁，保持严格阻塞语义。
+    if (normalized.some((q) => q.intent !== undefined)) {
+      return this.ask(sessionId, normalized, opts.signal !== undefined ? { signal: opts.signal } : {}).then((answer) => ({
+        kind: 'answered' as const,
+        answer,
+      }))
+    }
+    const envGrace = Number(process.env.WEXORA_QUESTION_GRACE_MS)
+    const graceMs = opts.graceMs ?? (Number.isFinite(envGrace) && envGrace >= 0 && process.env.WEXORA_QUESTION_GRACE_MS !== undefined ? envGrace : DEFAULT_QUESTION_GRACE_MS)
+    return new Promise<QuestionToolOutcome>((resolve, reject) => {
+      const pending: PendingQuestion = {
+        rpcId: nextQuestionRpcId(),
+        sessionId: id,
+        questions: normalized.map(cloneQuestion),
+        resolve: (answer) => resolve({ kind: 'answered', answer }),
+        reject,
+        resolveTool: (outcome) => resolve(outcome),
+        ...(opts.signal === undefined ? {} : { signal: opts.signal }),
+        createdAt: Date.now(),
+      }
+      const onAbort = (): void => {
+        if (pending.detached === true) return
+        this.claim(pending, 'cancelled')
+        pending.reject(new QuestionError('ask_user_question was aborted before the user answered', 'ASK_ABORTED'))
+      }
+      if (opts.signal !== undefined) {
+        pending.onAbort = onAbort
+        opts.signal.addEventListener('abort', onAbort, { once: true })
+      }
+      // 前台计时器到期即转后台，不 reject、不发 resolved 帧。
+      const timeout = setTimeout(() => {
+        if (pending.detached !== true) this.detachTool(pending.rpcId)
+      }, graceMs)
+      if (typeof timeout.unref === 'function') timeout.unref()
+      pending.timeout = timeout
+      this.pending.set(pending.rpcId, pending)
+      const frame: QuestionRequestedFrame = {
+        type: 'question/requested',
+        sessionId: id,
+        questions: normalized.map(cloneQuestion),
+      }
+      eventBus.publish('mux', 'question/requested', frame, pending.rpcId)
+      if (graceMs === 0) this.detachTool(pending.rpcId)
+    })
+  }
+
+  /** B3：把仍在挂起的非阻塞工具提问立即转为「后台待答」，释放模型继续干活。 */
+  detachTool(rpcId: string): boolean {
+    const pending = this.pending.get(rpcId)
+    if (pending === undefined || pending.resolveTool === undefined || pending.detached === true) return false
+    pending.detached = true
+    if (pending.timeout !== undefined) clearTimeout(pending.timeout)
+    const ttl = setTimeout(() => {
+      this.claim(pending, 'cancelled')
+    }, DETACHED_QUESTION_TTL_MS)
+    if (typeof ttl.unref === 'function') ttl.unref()
+    pending.timeout = ttl
+    pending.resolveTool({ kind: 'deferred' })
+    return true
+  }
+
+  /** B3：Skip all——立即释放模型按默认假设继续（返回非错误结果），并关闭提问卡。 */
+  skip(rpcId: string): { accepted: boolean } {
+    const pending = this.pending.get(rpcId)
+    if (pending === undefined) return { accepted: false }
+    this.claim(pending, 'answered')
+    if (pending.resolveTool !== undefined) {
+      pending.resolveTool({ kind: 'skipped' })
+    } else {
+      pending.reject(new QuestionError('the user skipped ask_user_question', 'ASK_CANCELLED'))
+    }
     return { accepted: true }
   }
 
@@ -454,6 +599,21 @@ function parseAnswerPayload(value: unknown): { sessionId: string; answer: AskUse
 
 // ------------------------------------------------------------------ 工具
 
+/** B3：把后台作答整理成清晰的用户补充消息（与常规 user/message 格式一致）。 */
+export function formatDeferredAnswerMessage(questions: AskUserQuestionItem[], answer: AskUserQuestionAnswer): string {
+  const byId = new Map(answer.answers.map((item) => [item.id, item]))
+  const lines = ['关于之前的提问，我稍后作答的选择如下：']
+  questions.forEach((question, index) => {
+    const item = byId.get(question.id)
+    const parts: string[] = []
+    if (item !== undefined && item.selected.length > 0) parts.push(item.selected.join('、'))
+    if (item?.custom !== undefined && item.custom.trim().length > 0) parts.push(item.custom.trim())
+    lines.push(`${index + 1}. ${question.question}`)
+    lines.push(`   回答：${parts.length > 0 ? parts.join('；') : '（未填写）'}`)
+  })
+  return lines.join('\n')
+}
+
 function questionFailure(error: unknown): ToolResult {
   const message = error instanceof Error ? error.message : String(error)
   const code = error instanceof QuestionError ? error.code : 'ASK_FAILED'
@@ -474,7 +634,8 @@ export const QUESTION_TOOL: ToolDefinition = {
   name: 'ask_user_question',
   description:
     'Ask the user a concise question when you need confirmation, a choice, or missing information before proceeding. ' +
-    'Send one or more questions, each with a stable id that will be echoed in the answer.',
+    'Send one or more questions, each with a stable id that will be echoed in the answer. ' +
+    'Non-blocking for clarification questions: if deferred, continue with reasonable assumptions instead of waiting, and never re-ask the same question.',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
@@ -539,7 +700,20 @@ export const QUESTION_TOOL: ToolDefinition = {
       return questionFailure(new QuestionError('ask_user_question requires an active session', 'NO_SESSION'))
     }
     try {
-      const answer = await questionService.ask(sessionId, questions)
+      const outcome = await questionService.askForTool(sessionId, questions)
+      if (outcome.kind === 'deferred') {
+        // B3：非阻塞语义——模型继续干活，不返回 isError，避免把「等用户」伪装成工具故障。
+        const content =
+          '用户暂时未作答，提问卡已保留在界面上。请基于合理假设继续完成不依赖该回答的工作（或先做其他独立步骤），不要停下等待，也不要重复调用 ask_user_question 追问同样的问题；用户稍后作答会作为新消息自动送达。'
+        return { output: { status: 'deferred', answered: false }, content }
+      }
+      if (outcome.kind === 'skipped') {
+        return {
+          output: { status: 'skipped', answered: false },
+          content: '用户选择跳过这批问题。请按现有上下文与合理默认值继续推进任务，不要重复追问。',
+        }
+      }
+      const answer = outcome.answer
       // 成功结果与 dsh-tool-ask-user 同款：紧凑 JSON（不含 output 之外的装饰）。
       const output: AskUserQuestionAnswer = {
         answers: answer.answers.map((item) => ({

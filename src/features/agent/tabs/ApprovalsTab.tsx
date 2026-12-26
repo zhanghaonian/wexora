@@ -6,9 +6,10 @@
  * 用户关掉请求或会话取消时用得上。
  */
 
+import { useT } from '../../i18n-bridge'
+import { AGENT_NS } from '../locales'
 import React from 'react'
 import type { AgentHost, PendingApproval } from '../host'
-import { notifyIfBackground } from '@/features/chat/notify'
 import {
   AgentButton,
   EmptyState,
@@ -35,15 +36,13 @@ function formatTime(timestamp: number): string {
 }
 
 export function ApprovalsTab(props: ApprovalsTabProps): React.ReactNode {
+  const tUi = useT(AGENT_NS);
   const { host, t, sessionId } = props
   const [rows, setRows] = React.useState<PendingApproval[]>([])
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState('')
   const [notice, setNotice] = React.useState('')
   const [busy, setBusy] = React.useState(false)
-  /** 已通知过的审批 id：避免每次轮询都弹一次。 */
-  const notified = React.useRef<Set<string>>(new Set())
-
   const load = React.useCallback(async (): Promise<void> => {
     if (sessionId === undefined) {
       setRows([])
@@ -54,15 +53,7 @@ export function ApprovalsTab(props: ApprovalsTabProps): React.ReactNode {
     try {
       const pending = await host.approvalPending(sessionId)
       setRows(pending)
-      // P3-8：新出现的审批在窗口不在前台时发系统通知。
-      for (const row of pending) {
-        if (notified.current.has(row.approvalId)) continue
-        notified.current.add(row.approvalId)
-        void notifyIfBackground({
-          title: '等待审批',
-          body: `${row.toolName}${row.reason === undefined ? '' : `：${row.reason}`}`,
-        })
-      }
+      // 全局审批通知由 notification-monitor 跨会话监听并去重，这里不再重复弹（也避免首次打开把存量审批全弹一遍）。
       setError('')
     } catch (cause) {
       setError(messageOf(cause, t))

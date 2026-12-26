@@ -17,6 +17,8 @@ import { eventBus } from './events.js'
 import { ensureDataDir } from '../store/paths.js'
 import { migrateFile, withSchemaVersion } from '../store/schema.js'
 import { startStateSync } from './state-persist.js'
+import { auditLog } from './audit.js'
+import { sessionProjections } from './sessionProjections.js'
 
 export interface GoalRef {
   id: string
@@ -267,13 +269,7 @@ export class GoalService {
   publishProjection(sessionId: string): void {
     const seq = this.watermark(sessionId)
     // 帧载荷必须是完整的 MuxFrame（含 type 判别位），否则客户端 schema 解析失败即丢弃。
-    eventBus.publishMux('session/projection', {
-      type: 'session/projection',
-      sessionId,
-      key: 'goal',
-      value: this.projection(sessionId),
-      seq,
-    })
+    sessionProjections.publishExternal('goal', sessionId, this.projection(sessionId), seq)
   }
 
   /** 会话的 goal/change 事件（按 seq 升序）。 */
@@ -456,6 +452,39 @@ export class GoalService {
       record,
     )
     return { ref: { id: record.id, revision: record.revision } }
+  }
+
+  /**
+   * A-1：归还一个已预留但未真正进入 user/message 的轮次号（队列暂停 / 派发失败时回滚）。
+   * 不校验 revision（并发推进导致 ref 过期时仍应归还轮次号）。
+   */
+  releaseRound(sessionId: string, goalId: string): { roundsStarted: number } {
+    const record = this.records(sessionId).find((item) => item.id === goalId && item.cleared !== true)
+    if (record === undefined) return { roundsStarted: 0 }
+    if (record.roundsStarted > 0) record.roundsStarted -= 1
+    record.updatedAt = Date.now()
+    this.commit(
+      sessionId,
+      {
+        kind: 'goal/change',
+        version: 1,
+        operation: 'edit',
+        goal: projectionOf(record)!.goal,
+        roundsStarted: record.roundsStarted,
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+      },
+      record,
+    )
+    auditLog.record({
+      type: 'goal.round-released',
+      actor: 'system',
+      target: goalId,
+      outcome: 'rolled-back',
+      sessionId,
+      data: { roundsStarted: record.roundsStarted },
+    })
+    return { roundsStarted: record.roundsStarted }
   }
 
   /**

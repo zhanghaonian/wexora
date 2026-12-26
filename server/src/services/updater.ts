@@ -14,7 +14,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { createHash } from 'node:crypto'
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { ensureDataDir } from '../store/paths.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 import { auditLog } from './audit.js'
@@ -49,20 +49,76 @@ interface Journal {
   committed?: boolean
 }
 
+const VERSION_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/
+
+function normalizeVersion(value: string): string {
+  return value.trim().replace(/^v/i, '')
+}
+
+/** 符合 SemVer 优先级：正式版高于同号预发布版（1.0.0-beta.1 < 1.0.0）。 */
 function compareVersions(a: string, b: string): number {
-  const parse = (value: string): number[] =>
-    value
-      .replace(/^v/i, '')
-      .split(/[.+-]/)
-      .slice(0, 3)
-      .map((part) => Number.parseInt(part, 10) || 0)
+  const parse = (value: string): { core: number[]; pre: string[] | null } => {
+    const cleaned = normalizeVersion(value).split('+')[0]
+    const dash = cleaned.indexOf('-')
+    const coreText = dash >= 0 ? cleaned.slice(0, dash) : cleaned
+    const preText = dash >= 0 ? cleaned.slice(dash + 1) : ''
+    const core = coreText.split('.').slice(0, 3).map((part) => Number.parseInt(part, 10) || 0)
+    while (core.length < 3) core.push(0)
+    return { core, pre: dash >= 0 && preText.length > 0 ? preText.split('.') : null }
+  }
   const left = parse(a)
   const right = parse(b)
   for (let index = 0; index < 3; index += 1) {
-    const diff = (left[index] ?? 0) - (right[index] ?? 0)
+    const diff = (left.core[index] ?? 0) - (right.core[index] ?? 0)
     if (diff !== 0) return diff
   }
+  if (left.pre === null && right.pre === null) return 0
+  if (left.pre === null) return 1
+  if (right.pre === null) return -1
+  const len = Math.max(left.pre.length, right.pre.length)
+  for (let i = 0; i < len; i += 1) {
+    const l = left.pre[i]
+    const r = right.pre[i]
+    if (l === undefined) return -1
+    if (r === undefined) return 1
+    if (l === r) continue
+    const ln = /^\d+$/.test(l)
+    const rn = /^\d+$/.test(r)
+    if (ln && rn) return Number.parseInt(l, 10) - Number.parseInt(r, 10)
+    if (ln) return -1
+    if (rn) return 1
+    return l < r ? -1 : 1
+  }
   return 0
+}
+
+function assertHttpUrl(raw: string, label: string): URL {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    throw new Error(`${label} 不是合法 URL`)
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error(`${label} 仅允许 http/https（收到 ${url.protocol}）`)
+  }
+  return url
+}
+
+async function sha256File(filePath: string): Promise<string> {
+  // 流式哈希，避免 readFileSync 在 ~150MB 包上同步阻塞整个服务端事件循环。
+  const hash = createHash('sha256')
+  for await (const chunk of fs.createReadStream(filePath)) {
+    hash.update(chunk as Buffer)
+  }
+  return hash.digest('hex')
+}
+
+function sha256Matches(actualHex: string, expectedHex: string): boolean {
+  const expected = expectedHex.trim().toLowerCase()
+  const actual = actualHex.toLowerCase()
+  if (!/^[0-9a-f]{64}$/.test(expected) || actual.length !== expected.length) return false
+  return timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(expected, 'hex'))
 }
 
 export class Updater {
@@ -107,12 +163,16 @@ export class Updater {
     this.statusValue.checking = true
     this.statusValue.error = undefined
     try {
-      const response = await fetch(this.options.manifestUrl, { signal: AbortSignal.timeout(10_000) })
+      assertHttpUrl(this.options.manifestUrl, 'manifestUrl')
+      const response = await fetch(this.options.manifestUrl, { signal: AbortSignal.timeout(10_000), redirect: 'follow' })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const manifest = (await response.json()) as UpdateManifest
       if (typeof manifest.version !== 'string' || typeof manifest.url !== 'string' || typeof manifest.sha256 !== 'string') {
         throw new Error('manifest 缺少 version / url / sha256')
       }
+      if (!VERSION_RE.test(manifest.version.trim())) throw new Error(`manifest version 非法：${manifest.version}`)
+      assertHttpUrl(manifest.url, 'manifest.url')
+      if (!/^[0-9a-fA-F]{64}$/.test(manifest.sha256.trim())) throw new Error('manifest sha256 必须是 64 位十六进制')
       this.statusValue.lastCheckedAt = Date.now()
       this.manifest = manifest
       const newer = compareVersions(manifest.version, this.options.version) > 0
@@ -149,40 +209,45 @@ export class Updater {
     this.statusValue.downloading = true
     this.statusValue.error = undefined
     try {
+      assertHttpUrl(url, '更新包 url')
       fs.mkdirSync(this.cacheDir, { recursive: true })
-      const target = path.join(this.cacheDir, `wexora-${manifest.version}.zip`)
+      const target = path.join(this.cacheDir, `wexora-${normalizeVersion(manifest.version)}.zip`)
       const part = `${target}.part`
-      const received = fs.existsSync(part) ? fs.statSync(part).size : 0
-      const response = await fetch(url, {
-        headers: received > 0 ? { range: `bytes=${received}-` } : {},
-        signal: AbortSignal.timeout(10 * 60_000),
-      })
-      if (!response.ok && response.status !== 206) throw new Error(`HTTP ${response.status}`)
-      const total = Number(response.headers.get('content-length') ?? 0) + received
-      const file = fs.openSync(part, 'a')
-      try {
-        if (response.body === null) throw new Error('响应没有 body')
-        const reader = response.body.getReader()
-        let done = received
-        for (;;) {
-          const { done: finished, value } = await reader.read()
-          if (finished) break
-          fs.writeSync(file, value)
-          done += value.length
-          this.statusValue.progress = { received: done, total }
-          onProgress?.(done, total)
+
+      // 目标文件已完整缓存时直接复用（重启后重复触发下载不必再拉一次）。
+      if (fs.existsSync(target)) {
+        const cachedHash = await sha256File(target)
+        if (sha256Matches(cachedHash, manifest.sha256)) {
+          this.statusValue.progress = undefined
+          return { path: target, sha256: cachedHash }
         }
-      } finally {
-        fs.closeSync(file)
+        fs.rmSync(target, { force: true })
       }
-      const hash = createHash('sha256').update(fs.readFileSync(part)).digest('hex')
-      if (hash !== manifest.sha256) {
-        fs.rmSync(part, { force: true })
-        throw new Error(`SHA-256 校验失败：期望 ${manifest.sha256.slice(0, 12)}…，实际 ${hash.slice(0, 12)}…`)
+
+      // 最多尝试两次：若断点偏移超出文件导致 416，清空 .part 后整包重下。
+      let lastError: unknown
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const priorSize = fs.existsSync(part) ? fs.statSync(part).size : 0
+        try {
+          await this.downloadAttempt(url, part, priorSize, onProgress)
+          const hash = await sha256File(part)
+          if (!sha256Matches(hash, manifest.sha256)) {
+            fs.rmSync(part, { force: true })
+            throw new Error(`SHA-256 校验失败：期望 ${manifest.sha256.slice(0, 12)}…，实际 ${hash.slice(0, 12)}…`)
+          }
+          fs.renameSync(part, target)
+          this.statusValue.progress = undefined
+          return { path: target, sha256: hash }
+        } catch (error) {
+          lastError = error
+          if (error instanceof RangeNotSatisfiableError && attempt === 0) {
+            fs.rmSync(part, { force: true })
+            continue
+          }
+          throw error
+        }
       }
-      fs.renameSync(part, target)
-      this.statusValue.progress = undefined
-      return { path: target, sha256: hash }
+      throw lastError instanceof Error ? lastError : new Error(String(lastError))
     } catch (error) {
       this.statusValue.error = error instanceof Error ? error.message : String(error)
       throw error
@@ -191,10 +256,64 @@ export class Updater {
     }
   }
 
+  /** 单次下载请求：空闲超时 60s（慢速但持续有数据时不误杀），正确处理 206 续传 / 200 重下 / 416 偏移溢出。 */
+  private async downloadAttempt(
+    url: string,
+    part: string,
+    priorSize: number,
+    onProgress?: (received: number, total: number) => void,
+  ): Promise<void> {
+    const controller = new AbortController()
+    let idleTimer = setTimeout(() => controller.abort(), 60_000)
+    const bumpIdle = (): void => {
+      clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => controller.abort(), 60_000)
+    }
+    try {
+      const response = await fetch(url, {
+        headers: priorSize > 0 ? { range: `bytes=${priorSize}-` } : {},
+        signal: controller.signal,
+        redirect: 'follow',
+      })
+      bumpIdle()
+      if (response.status === 416) throw new RangeNotSatisfiableError()
+      if (!response.ok && response.status !== 206) throw new Error(`HTTP ${response.status}`)
+      // 关键：只有服务端回 206 才真正追加；若忽略 Range 回 200，必须截断重写，否则拼成损坏包。
+      const resumed = response.status === 206 && priorSize > 0
+      const startOffset = resumed ? priorSize : 0
+      const contentLength = Number.parseInt(response.headers.get('content-length') ?? '0', 10) || 0
+      const total = contentLength > 0 ? contentLength + startOffset : 0
+      const file = fs.openSync(part, resumed ? 'a' : 'w')
+      try {
+        if (response.body === null) throw new Error('响应没有 body')
+        const reader = response.body.getReader()
+        let done = startOffset
+        for (;;) {
+          const { done: finished, value } = await reader.read()
+          if (finished) break
+          bumpIdle()
+          fs.writeSync(file, value)
+          done += value.length
+          this.statusValue.progress = { received: done, total }
+          onProgress?.(done, total)
+        }
+      } finally {
+        fs.closeSync(file)
+      }
+    } finally {
+      clearTimeout(idleTimer)
+    }
+  }
+
   /** 暂存：写 journal，标记 restartRequired。 */
   stage(downloaded: { path: string; sha256: string }): { version: string; path: string } {
     const version = this.statusValue.available?.version ?? 'unknown'
-    const journal: Journal = { version, path: downloaded.path, sha256: downloaded.sha256, stagedAt: Date.now() }
+    if (version === 'unknown' || !VERSION_RE.test(version)) throw new Error('没有可暂存的已校验版本')
+    const expectedPath = path.join(this.cacheDir, `wexora-${normalizeVersion(version)}.zip`)
+    if (path.resolve(downloaded.path) !== path.resolve(expectedPath) || !fs.existsSync(expectedPath)) {
+      throw new Error('暂存文件不在更新缓存目录或尚未完成下载')
+    }
+    const journal: Journal = { version, path: expectedPath, sha256: downloaded.sha256, stagedAt: Date.now() }
     safeAtomicWriteFileSync(this.journalFile, JSON.stringify(journal), 'update-journal')
     this.statusValue.staged = { version, path: downloaded.path, sha256: downloaded.sha256 }
     this.statusValue.restartRequired = true
@@ -226,6 +345,13 @@ export class Updater {
     this.statusValue.restartRequired = false
     auditLog.record({ type: 'update.rollback', actor: 'system', target: journal.version, outcome: 'ok' })
     return { restored: true }
+  }
+}
+
+class RangeNotSatisfiableError extends Error {
+  constructor() {
+    super('HTTP 416')
+    this.name = 'RangeNotSatisfiableError'
   }
 }
 

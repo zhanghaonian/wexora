@@ -9,9 +9,9 @@
  * 同一条流：卡片圆角 12、标题 15/22、说明 12.5/19、空态虚线框。
  */
 
+import { useT } from '../i18n-bridge'
+import { AGENT_NS , AgentKey } from './locales'
 import React from 'react'
-import { AGENT_NS } from './locales'
-import type { AgentKey } from './locales'
 import type { AgentHost } from './host'
 import { PlansTab } from './tabs/PlansTab'
 import { TasksTab } from './tabs/TasksTab'
@@ -28,6 +28,8 @@ import { TraceTab } from './tabs/TraceTab'
 import { GoalTab } from './tabs/GoalTab'
 import { SubagentsTab } from './tabs/SubagentsTab'
 import { MemoryTab } from './tabs/MemoryTab'
+import { RulesTab } from './tabs/RulesTab'
+import { HooksTab } from './tabs/HooksTab'
 import { PresetsTab } from './tabs/PresetsTab'
 import {
   AGENT_CSS,
@@ -52,9 +54,14 @@ export interface AgentSectionInjected {
   projectionFace: ProjectionFaceResolver
 }
 
-export interface AgentSectionProps extends Partial<AgentSectionInjected> {}
+export interface AgentSectionProps extends Partial<AgentSectionInjected> {
+  /** 外部（如命令面板 / 页面跳转）请求打开的具体标签 id。 */
+  requestedTab?: string
+  /** 请求序号：重复打开同一标签时也能重新触发同步。 */
+  requestedTabSeq?: number
+}
 
-type TabId = 'plans' | 'tasks' | 'goals' | 'subagents' | 'tools' | 'permissions' | 'approvals' | 'audit' | 'backup' | 'workflow' | 'usage' | 'trace' | 'memory' | 'compare' | 'git' | 'presets'
+type TabId = 'plans' | 'tasks' | 'goals' | 'subagents' | 'tools' | 'permissions' | 'approvals' | 'audit' | 'backup' | 'workflow' | 'usage' | 'trace' | 'memory' | 'rules' | 'hooks' | 'compare' | 'git' | 'presets'
 
 /** P3-46：标签按「概览 / 行为 / 安全 / 数据」分组，避免平铺（P1-2 起 16 个）。 */
 const GROUPS: ReadonlyArray<{ id: string; label: string }> = [
@@ -74,6 +81,8 @@ const TABS: Array<{ id: TabId; key: AgentKey; group: string }> = [
   { id: 'tools', key: 'tabTools', group: 'behavior' },
   { id: 'permissions', key: 'tabPermissions', group: 'behavior' },
   { id: 'approvals', key: 'tabApprovals', group: 'behavior' },
+  { id: 'rules', key: 'tabRules', group: 'behavior' },
+  { id: 'hooks', key: 'tabHooks', group: 'behavior' },
   { id: 'memory', key: 'tabMemory', group: 'behavior' },
   { id: 'git', key: 'tabGit', group: 'security' },
   { id: 'audit', key: 'tabAudit', group: 'security' },
@@ -86,6 +95,7 @@ const TABS: Array<{ id: TabId; key: AgentKey; group: string }> = [
 const noopSubscribe = (): (() => void) => () => {}
 
 export function AgentSection(props: AgentSectionProps): React.ReactNode {
+  const tUi = useT(AGENT_NS);
   const locale = props.getLocale?.() ?? 'zh'
   const t = props.t ?? translateFactory(locale)
   const host = props.host
@@ -96,6 +106,11 @@ export function AgentSection(props: AgentSectionProps): React.ReactNode {
   const sessionId = React.useSyncExternalStore(subscribe, getSessionId, getSessionId)
   const workspaceId = React.useSyncExternalStore(subscribe, getWorkspaceId, getWorkspaceId)
   const [tab, setTab] = React.useState<TabId>('plans')
+
+  React.useEffect(() => {
+    const req = props.requestedTab
+    if (req !== undefined && TABS.some((item) => item.id === req)) setTab(req as TabId)
+  }, [props.requestedTab, props.requestedTabSeq])
 
   return (
     <div className="wx-agent-page">
@@ -108,36 +123,28 @@ export function AgentSection(props: AgentSectionProps): React.ReactNode {
         </div>
       </div>
 
-      <div className="wx-agent-tabs" role="tablist" aria-label="智能体管理">
+      <div className="wx-agent-tabs" role="tablist" aria-label={tUi('agentManagement')}>
         {GROUPS.map((group) => {
           const items = TABS.filter((item) => item.group === group.id)
           if (items.length === 0) return null
           return (
-            <div key={group.id} className="wx-agent-tab-group" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-              <span
-                style={{
-                  fontSize: 11,
-                  lineHeight: '20px',
-                  color: 'var(--wx-label-tertiary)',
-                  padding: '0 4px',
-                  flex: 'none',
-                }}
-              >
-                {group.label}
-              </span>
-              {items.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === item.id}
-                  className="wx-agent-tab"
-                  data-active={tab === item.id}
-                  onClick={() => setTab(item.id)}
-                >
-                  {t(item.key)}
-                </button>
-              ))}
+            <div key={group.id} className="wx-agent-tab-group" role="group" aria-label={group.label}>
+              <span className="wx-agent-tab-group__label">{group.label}</span>
+              <div className="wx-agent-tab-group__items">
+                {items.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === item.id}
+                    className="wx-agent-tab"
+                    data-active={tab === item.id}
+                    onClick={() => setTab(item.id)}
+                  >
+                    {t(item.key)}
+                  </button>
+                ))}
+              </div>
             </div>
           )
         })}
@@ -168,7 +175,7 @@ export function AgentSection(props: AgentSectionProps): React.ReactNode {
       ) : tab === 'trace' ? (
         <TraceTab host={host} t={t} sessionId={sessionId} />
       ) : tab === 'tools' ? (
-        <ToolsTab host={host} t={t} />
+        <ToolsTab host={host} t={t} {...(sessionId === undefined ? {} : { sessionId })} />
       ) : tab === 'permissions' ? (
         <PermissionsTab host={host} t={t} />
       ) : tab === 'approvals' ? (
@@ -177,6 +184,10 @@ export function AgentSection(props: AgentSectionProps): React.ReactNode {
         <AuditTab host={host} t={t} />
       ) : tab === 'backup' ? (
         <BackupTab host={host} t={t} />
+      ) : tab === 'rules' ? (
+        <RulesTab {...(sessionId === undefined ? {} : { sessionId })} {...(workspaceId === undefined ? {} : { workspaceId })} />
+      ) : tab === 'hooks' ? (
+        <HooksTab {...(sessionId === undefined ? {} : { sessionId })} {...(workspaceId === undefined ? {} : { workspaceId })} />
       ) : (
         <MemoryTab host={host} t={t} sessionId={sessionId} workspaceId={workspaceId} />
       )}

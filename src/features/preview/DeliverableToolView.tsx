@@ -11,6 +11,8 @@
  *   - 失败：错误态 + 失败文案。
  */
 
+import { useT , translate } from '../i18n-bridge'
+import { WEXORA_PREVIEW_NS } from './locales'
 import React from 'react'
 import { FileCard } from './FileCard'
 import { getCurrentSession, openPreviewTab } from './right-panel-store'
@@ -19,10 +21,10 @@ import { baseName } from './deliverable-meta'
 
 /** 工具名 → 运行中的动词（「正在编写…」）。 */
 const RUNNING_VERBS: Record<string, string> = {
-  write_file: '正在编写',
-  edit_file: '正在编辑',
-  write: '正在编写',
-  edit: '正在编辑',
+  write_file: 'writing',
+  edit_file: 'editing',
+  write: 'writing',
+  edit: 'editing',
 }
 
 interface ToolCallOwnerProps {
@@ -100,8 +102,9 @@ function diffOf(block: SettledBlock): string | undefined {
 }
 
 export function DeliverableToolView(props: ToolCallOwnerProps): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const { toolName, block, sessionId } = props
-  const verb = RUNNING_VERBS[toolName] ?? '正在生成'
+  const verb = tUi(RUNNING_VERBS[toolName] ?? 'generating')
   // 改动默认折叠：过程组里一次会话可能有几十处补丁，整段 diff 会把正文
   // 冲得看不清。用户点「查看改动」再展开。
   const [showDiff, setShowDiff] = React.useState(false)
@@ -111,7 +114,7 @@ export function DeliverableToolView(props: ToolCallOwnerProps): React.JSX.Elemen
   const argsRaw = settled ? (block.call?.argsRaw ?? '') : running ? block.argsRaw : ''
   const path = parsePath(argsRaw)
   const failed = settled && block.isError
-  const name = failed ? '生成失败' : settled ? (path === undefined ? '交付物' : baseName(path)) : `${verb}…`
+  const name = failed ? translate(WEXORA_PREVIEW_NS, 'generationFailed') : settled ? (path === undefined ? translate(WEXORA_PREVIEW_NS, 'deliverables2') : baseName(path)) : `${verb}…`
   const description = failed ? resultText(block) || '请检查参数后重试' : undefined
   const canOpen = settled && !failed && path !== undefined
   const activeSessionId = sessionId ?? getCurrentSession()
@@ -120,7 +123,7 @@ export function DeliverableToolView(props: ToolCallOwnerProps): React.JSX.Elemen
   return (
     <>
       <FileCard
-        path={path ?? '交付物'}
+        path={path ?? tUi('deliverables')}
         name={name}
         description={description}
         compact
@@ -138,7 +141,7 @@ export function DeliverableToolView(props: ToolCallOwnerProps): React.JSX.Elemen
             aria-expanded={showDiff}
             onClick={() => setShowDiff((value) => !value)}
           >
-            {showDiff ? '收起改动' : '查看改动'}
+            {showDiff ? tUi('collapseChanges') : tUi('viewChanges')}
           </button>
           {showDiff && (
             <pre data-deliverable-diff="" style={diffStyle}>

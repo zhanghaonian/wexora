@@ -8,12 +8,58 @@
  *      X-Frame-Options / CSP frame-ancestors、解压 gzip、拒绝非 http(s)。
  *
  * 运行：`node scripts/verify-browser-http.mjs`
+ *
+ * 说明（C-2 之后）：
+ *   - 用 esbuild 在内存里打包 `.ts` 源码再 import，和 `verify-tool-sandbox.mjs`
+ *     同一套做法。直接 `import '../x.ts'` 在 Node 原生 type-stripping 下走不通：
+ *     `browserFetch.ts` 现在有相对导入（`./urlGuard.js`），strip-types 不会把
+ *     `.js` 重写成 `.ts`。
+ *   - fixture 服务器在 `127.0.0.1`，而 SSRF 守卫按设计拦内网。这里显式打开
+ *     `WEXORA_TOOL_ALLOW_PRIVATE_HOSTS`：本脚本测的是 `browserFetch` 自身的
+ *     重定向 / 头检测 / 解压逻辑，不是守卫（守卫另有 `verify-url-guard.mjs`）。
  */
 import http from 'node:http'
 import zlib from 'node:zlib'
-import { normalizeUrl } from '../src/features/preview/browser-url.ts'
-import { normalizeBrowserUrl } from '../server/src/services/browser.ts'
-import { fetchPage, inspectUrl } from '../server/src/services/browserFetch.ts'
+import path from 'node:path'
+import { createRequire } from 'node:module'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+// 必须在 import 被测模块之前设好：fixture 是回环地址。
+process.env.WEXORA_TOOL_ALLOW_PRIVATE_HOSTS = '1'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = path.resolve(HERE, '..')
+const require = createRequire(import.meta.url)
+let esbuild
+try {
+  esbuild = require(require.resolve('esbuild', { paths: [REPO_ROOT] }))
+} catch {
+  console.error('找不到 esbuild（仓库 devDependencies 经 vite 间接安装）。请先 `npm install`。')
+  process.exit(2)
+}
+
+const bundled = esbuild.buildSync({
+  stdin: {
+    contents:
+      "export { normalizeUrl } from './src/features/preview/browser-url.ts';\n" +
+      "export { normalizeBrowserUrl } from './server/src/services/browser.ts';\n" +
+      "export { fetchPage, inspectUrl } from './server/src/services/browserFetch.ts';\n",
+    resolveDir: REPO_ROOT,
+    loader: 'ts',
+    sourcefile: 'verify-browser-http-entry.ts',
+  },
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  write: false,
+  external: ['node:*'],
+  target: 'node20',
+  logLevel: 'silent',
+  define: { 'import.meta.url': JSON.stringify(pathToFileURL(path.join(REPO_ROOT, 'server', 'dist', 'index.js')).href) },
+})
+const { normalizeUrl, normalizeBrowserUrl, fetchPage, inspectUrl } = await import(
+  `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`
+)
 
 const PAGE = '<!doctype html><html><head><title>t</title></head><body>WEXORA-HTTP-OK</body></html>'
 const FINAL = '<!doctype html><html><body>WEXORA-FINAL</body></html>'

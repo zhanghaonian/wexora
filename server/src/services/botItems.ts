@@ -29,7 +29,7 @@ export type BotItemStatus = 'planned' | 'working' | 'waiting' | 'needs_you' | 'd
 export type BotItemChatKind = 'home' | 'chat' | 'thread' | 'automation' | 'worker' | 'room'
 export type BotItemEventKind =
   | 'made' | 'edited' | 'status' | 'commented' | 'linked'
-  | 'reassigned' | 'snoozed' | 'unsnoozed' | 'wait_ended'
+  | 'reassigned' | 'snoozed' | 'unsnoozed' | 'wait_ended' | 'removed'
 export type BotItemLinkKind = 'dispatch' | 'pr' | 'url' | 'file' | 'automation'
 
 export type BotItemActor =
@@ -331,6 +331,20 @@ export class BotItemService {
     return { items: page, hasMore: cursor + limit < filtered.length }
   }
 
+  /** A-9：跨 bot 汇总工作项（供任务中心统一视图消费）。 */
+  allItems(limit = 500): Array<{ botId: string; item: BotItem }> {
+    const out: Array<{ botId: string; item: BotItem }> = []
+    const cap = Math.max(1, Math.floor(limit))
+    for (const [botId, rows] of this.items.entries()) {
+      for (const item of rows) {
+        out.push({ botId, item })
+        if (out.length >= cap) return out
+      }
+    }
+    return out
+  }
+
+
   get(itemUid: string): { item: BotItem; botId: string } {
     const botId = this.index.get(itemUid)
     if (botId === undefined) {
@@ -344,7 +358,19 @@ export class BotItemService {
   }
 
   eventsFor(itemUid: string, limit = LIMITS.events): BotItemEvent[] {
-    const { botId } = this.get(itemUid)
+    // B-4：item 被 remove 后快照与 index 已删，但审计事件仍在——允许按事件流定位 botId。
+    let botId = this.index.get(itemUid)
+    if (botId === undefined) {
+      for (const [candidate, rows] of this.events) {
+        if (rows.some((event) => event.itemUid === itemUid)) {
+          botId = candidate
+          break
+        }
+      }
+    }
+    if (botId === undefined) {
+      throw new RpcFailure('item-not-found', `item "${itemUid}" not found`, { itemUid })
+    }
     const rows = (this.events.get(botId) ?? []).filter((event) => event.itemUid === itemUid)
     return rows.slice(-Math.max(1, Math.min(LIMITS.events, limit)))
   }
@@ -631,11 +657,13 @@ export class BotItemService {
     return { item }
   }
 
-  remove(itemUid: string): { removed: true } {
-    const { botId } = this.get(itemUid)
+  remove(itemUid: string, options?: { actor?: BotItemActor }): { removed: true } {
+    const { item, botId } = this.get(itemUid)
+    // B-4：先落 removed 审计事件再删快照，事件流不留「幽灵 item」。
+    this.appendEvent(botId, item, 'removed', options?.actor ?? { kind: 'owner' }, { title: item.title })
     this.items.set(
       botId,
-      (this.items.get(botId) ?? []).filter((item) => item.uid !== itemUid),
+      (this.items.get(botId) ?? []).filter((entry) => entry.uid !== itemUid),
     )
     this.index.delete(itemUid)
     this.persist(botId)

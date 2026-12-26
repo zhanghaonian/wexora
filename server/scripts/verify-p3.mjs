@@ -8,21 +8,21 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SERVER_ROOT = path.resolve(HERE, '..')
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wexora-p3-'))
 process.env.WEXORA_SERVER_DATA = tmp
 
-const { unifiedDiff } = await import(path.join(SERVER_ROOT, 'dist', 'utils', 'diff.js'))
-const { classifyCommand } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'toolPermissions.js'))
-const { isHostAllowed, setNetworkAllowlist } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'networkPolicy.js'))
-const { createMacro, runMacro } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'toolMacros.js'))
+const { unifiedDiff } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'utils', 'diff.js')).href)
+const { classifyCommand } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'toolPermissions.js')).href)
+const { isHostAllowed, setNetworkAllowlist } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'networkPolicy.js')).href)
+const { createMacro, runMacro } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'toolMacros.js')).href)
 const { applyPermissionTemplate, setToolPermission, toolPermissionView } = await import(
-  path.join(SERVER_ROOT, 'dist', 'services', 'toolPermissions.js')
+  pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'toolPermissions.js')).href
 )
-const { ToolRegistry } = await import(path.join(SERVER_ROOT, 'dist', 'tools', 'registry.js'))
+const { ToolRegistry } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'tools', 'registry.js')).href)
 
 const results = []
 function check(name, ok, detail = '') {

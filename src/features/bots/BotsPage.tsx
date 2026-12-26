@@ -9,6 +9,8 @@
  * SOUL.md / MEMORY.md 是 bot home 里的真实文件，保存即写盘。
  */
 
+import { useT } from '../i18n-bridge'
+import { BOTS_NS } from './locales'
 import React from 'react'
 import type { BotFolder, BotPermissionMode, BotRecord, BotSearchResult } from './host'
 import type { BotsSectionInjected } from './client'
@@ -69,12 +71,12 @@ const PERMISSION_LABEL: Record<BotPermissionMode, BotsKey> = {
 const UNGROUPED = '__ungrouped__'
 
 const ITEM_STATUS_LABEL: Record<string, string> = {
-  planned: '计划中',
-  working: '进行中',
-  waiting: '等待外部',
-  needs_you: '需要你',
-  done: '已完成',
-  canceled: '已取消',
+  planned: 'planned',
+  working: 'inProgress',
+  waiting: 'waitingOnExternal',
+  needs_you: 'needsYou2',
+  done: 'done',
+  canceled: 'canceled',
 }
 
 interface Group {
@@ -578,6 +580,7 @@ function SearchResults(props: {
   onSelectBot: (botId: string) => void
   onOpenChat: (sessionId: string) => void
 }): React.JSX.Element {
+  const tUi = useT(BOTS_NS);
   const { results, t, onSelectBot, onOpenChat } = props
   const empty = results.bots.length + results.items.length + results.chats.length === 0
   if (empty) return <div className="wx-bots-empty">{t('noResults')}</div>
@@ -620,7 +623,7 @@ function SearchResults(props: {
             >
               <span className="wx-bots-row-text">
                 <span className="wx-bots-row-name">#{item.number} {item.title}</span>
-                <span className="wx-bots-row-purpose">{ITEM_STATUS_LABEL[item.status] ?? item.status}</span>
+                <span className="wx-bots-row-purpose">{ITEM_STATUS_LABEL[item.status] ? tUi(ITEM_STATUS_LABEL[item.status]) : item.status}</span>
               </span>
             </button>
           ))}

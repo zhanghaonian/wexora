@@ -54,3 +54,42 @@
 .wx-topbar__btn:active {
   background: var(--wx-interactive-bg-active);
 }
+
+.wx-topbar__update {
+  box-sizing: border-box;
+  height: 26px;
+  margin-right: 10px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--wx-state-business-primary) 28%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--wx-state-business-primary) 10%, transparent);
+  color: var(--wx-state-business-primary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  -webkit-app-region: no-drag;
+}
+
+.wx-topbar__update[data-phase='downloaded'] {
+  border-color: color-mix(in srgb, var(--wx-success) 34%, transparent);
+  background: color-mix(in srgb, var(--wx-success) 12%, transparent);
+  color: var(--wx-success);
+  font-weight: 550;
+}
+
+.wx-topbar__update:hover {
+  filter: brightness(1.05);
+}
+
+.wx-topbar__updateDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}

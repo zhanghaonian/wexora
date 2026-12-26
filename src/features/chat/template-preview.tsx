@@ -6,6 +6,8 @@
  * 全部用 DOM/CSS 绘制，不依赖图片资源，主题色与服务端 pptx.ts 保持一致。
  */
 
+import { useT } from '../i18n-bridge'
+import { WEXORA_CHAT_NS } from './locales'
 import React from 'react'
 import { createPortal } from 'react-dom'
 import * as P from '@deepseek-ai/dsh-client-ui-primitives'
@@ -24,8 +26,9 @@ function pptBackground(theme: ReturnType<typeof pptTheme>): string {
 
 /** PPT 单页缩略图。 */
 function PptSlide({ item, variant }: { item: TemplateItem; variant: 'cover' | 'content' | 'timeline' }) {
+  const tUi = useT(WEXORA_CHAT_NS);
   const theme = pptTheme(item)
-  const title = variant === 'cover' ? item.name : variant === 'content' ? '核心内容' : '关键流程'
+  const title = variant === 'cover' ? item.name : variant === 'content' ? tUi('coreContent') : tUi('keyFlow')
   return (
     <div
       className="wx-template-slide"
@@ -80,11 +83,12 @@ function PptSlide({ item, variant }: { item: TemplateItem; variant: 'cover' | 'c
 
 /** Word 文档缩略图。 */
 function WordPage({ item, large }: { item: TemplateItem; large?: boolean }) {
+  const tUi = useT(WEXORA_CHAT_NS);
   const sections = item.preview.sections ?? []
   return (
     <div className="wx-template-doc" data-large={large || undefined}>
       <div className="wx-template-doc__title">{item.name}</div>
-      <div className="wx-template-doc__meta">WEXORA · 正式文档</div>
+      <div className="wx-template-doc__meta">{tUi('wexoraDocument')}</div>
       {sections.slice(0, large ? 6 : 4).map((section, index) => (
         <div key={section} className="wx-template-doc__section">
           <div className="wx-template-doc__heading">
@@ -157,6 +161,7 @@ export function TemplatePreviewModal({
   onClose: () => void
   onUse: (item: TemplateItem) => void
 }): React.JSX.Element | null {
+  const tUi = useT(WEXORA_CHAT_NS);
   React.useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') onClose()
@@ -167,7 +172,7 @@ export function TemplatePreviewModal({
 
   if (typeof document === 'undefined') return null
   return createPortal(
-    <div className="wx-template-preview" role="dialog" aria-modal="true" aria-label={`${item.name} 预览`}>
+    <div className="wx-template-preview" role="dialog" aria-modal="true" aria-label={tUi('p0Preview', { p0: (item.name) })}>
       <div className="wx-template-preview__backdrop" onClick={onClose} />
       <div className="wx-template-preview__dialog">
         <div className="wx-template-preview__header">
@@ -175,7 +180,7 @@ export function TemplatePreviewModal({
             <div className="wx-template-preview__name">{item.name}</div>
             <div className="wx-template-preview__desc">{item.description}</div>
           </div>
-          <button type="button" className="wx-template-preview__close" onClick={onClose} aria-label="关闭预览">
+          <button type="button" className="wx-template-preview__close" onClick={onClose} aria-label={tUi('closePreview')}>
             <P.IconCloseOutline16 size={16} />
           </button>
         </div>
@@ -199,10 +204,9 @@ export function TemplatePreviewModal({
         </div>
 
         <div className="wx-template-preview__footer">
-          <span className="wx-template-preview__hint">预览为版式示意，实际内容由智能体按你的要求生成。</span>
+          <span className="wx-template-preview__hint">{tUi('previewShowsLayoutOnlyActual')}</span>
           <button type="button" className="wx-template-preview__use" onClick={() => onUse(item)}>
-            使用此模板
-          </button>
+            {tUi('useThisTemplate')}</button>
         </div>
       </div>
     </div>,

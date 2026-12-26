@@ -122,7 +122,7 @@ P3 六项已全部落地，验证脚本：`npm run p3:verify`（18 项，含门�
 
 ### E2E 扩矩阵
 
-`e2e/run.mjs` 从 8 个用例扩到 **12 个**：新增 E09 工具循环（`WEXORA_E2E_MOCK=1` 的 mock executor 先调 `read_file` 再收尾）、E10 插件安装、E11 备份、E12 更新状态。
+`e2e/run.mjs` 从 8 个用例扩到 **12 个**：E01–E08 基础链路、E09 工具循环（`WEXORA_E2E_MOCK=1` 的 mock executor 先调 `read_file` 再收尾）、E10 会话导出与检索、E11 备份、E12 更新状态（编号 E01–E12 连续无缺口，由 `check-docs.mjs` 校验）。
 
 ### 验证
 

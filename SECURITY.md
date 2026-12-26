@@ -65,7 +65,7 @@ Wexora 是**本地优先**的桌面应用：数据不出门，后端只监听 `1
 
 ## 依赖
 
-- 后端依赖在 `server/package.json`，前端在根 `package.json`。
+- 后端与前端的运行时依赖都声明在**根** `package.json`；`server/package.json` 仅包含构建期 `devDependencies`（无运行时 `dependencies`）。
 - 打包时 `collect-server-deps.mjs` 会把后端依赖收进 `resources/server/node_modules`。
 - 发现依赖漏洞时，优先升级到修复版本；无法升级时在 Issue 里说明影响面。
 

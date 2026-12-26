@@ -1,57 +1,134 @@
 /**
- * 系统通知（P3-8）。
+ * 系统通知渲染进程入口。
  *
- * 走壳桥 `window.wexora.notify`（主进程 `new Notification`）。浏览器 dev
- * 模式下桥不存在，退化为控制台日志——不静默失败，也不弹网页通知
- * （网页通知需要额外权限，且与「桌面应用」的定位不一致）。
- *
- * 开关存在 localStorage：用户可以在设置里关掉，避免每个回合都弹。
+ * 真正的投递、前台抑制、免打扰、分类与 TTL 去重都在主进程通知中心执行；
+ * 这里只维护一份内存快照缓存（持久化在壳的 userData JSON，而不是随随机端口
+ * 变化的 localStorage origin），并保留旧 localStorage 键的迁移兼容。
  */
+import {
+  DEFAULT_NOTIFICATION_SETTINGS,
+  normalizeNotificationSettings,
+  type NotificationSettings,
+  type NotificationSettingsPatch,
+  type NotifyPayload,
+} from '../../../shell/src/notification-policy'
 
-const KEY = 'wexora-notifications'
+const LEGACY_KEY = 'wexora-notifications'
 
-export function notificationsEnabled(): boolean {
-  try {
-    return localStorage.getItem(KEY) !== '0'
-  } catch {
-    return true
-  }
+export type { NotificationCategory, NotificationAction, NotificationSettings, NotificationSettingsPatch, NotifyPayload } from '../../../shell/src/notification-policy'
+export { DEFAULT_NOTIFICATION_SETTINGS } from '../../../shell/src/notification-policy'
+
+interface NotificationBridge {
+  notify?: (payload: NotifyPayload) => Promise<boolean>
+  getNotificationSettings?: () => Promise<NotificationSettings>
+  setNotificationSettings?: (patch: NotificationSettingsPatch) => Promise<NotificationSettings>
+  onNotificationSettings?: (callback: (settings: NotificationSettings) => void) => () => void
 }
 
-export function setNotificationsEnabled(enabled: boolean): void {
+function bridge(): NotificationBridge {
+  if (typeof window === 'undefined') return {}
+  return (window as unknown as { wexora?: NotificationBridge }).wexora ?? {}
+}
+
+function initialSettings(): NotificationSettings {
   try {
-    localStorage.setItem(KEY, enabled ? '1' : '0')
+    if (localStorage.getItem(LEGACY_KEY) === '0') {
+      return { ...DEFAULT_NOTIFICATION_SETTINGS, enabled: false, categories: { ...DEFAULT_NOTIFICATION_SETTINGS.categories } }
+    }
   } catch {
     /* ignore */
   }
+  return normalizeNotificationSettings(DEFAULT_NOTIFICATION_SETTINGS)
 }
 
-export interface NotifyPayload {
-  title: string
-  body: string
+let cached: NotificationSettings = initialSettings()
+let syncStarted = false
+const listeners = new Set<() => void>()
+
+function applySnapshot(next: NotificationSettings): void {
+  cached = normalizeNotificationSettings(next)
+  for (const listener of [...listeners]) listener()
+}
+
+/** 拉取壳侧持久化设置并订阅跨窗口广播；幂等。 */
+export function ensureNotificationSettingsSync(): void {
+  if (syncStarted || typeof window === 'undefined') return
+  syncStarted = true
+  const b = bridge()
+  if (b.getNotificationSettings !== undefined) {
+    void b.getNotificationSettings().then(applySnapshot, () => undefined)
+  }
+  b.onNotificationSettings?.((settings) => applySnapshot(settings))
+}
+
+export function getNotificationSettingsSnapshot(): NotificationSettings {
+  ensureNotificationSettingsSync()
+  return cached
+}
+
+export function subscribeNotificationSettings(listener: () => void): () => void {
+  ensureNotificationSettingsSync()
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+export function notificationsEnabled(): boolean {
+  return getNotificationSettingsSnapshot().enabled
+}
+
+export function updateNotificationSettings(patch: NotificationSettingsPatch): Promise<NotificationSettings> {
+  const optimistic = normalizeNotificationSettings({
+    ...cached,
+    ...patch,
+    categories: { ...cached.categories, ...patch.categories },
+  })
+  applySnapshot(optimistic)
+  const b = bridge()
+  if (b.setNotificationSettings === undefined) {
+    try {
+      if (typeof patch.enabled === 'boolean') localStorage.setItem(LEGACY_KEY, patch.enabled ? '1' : '0')
+    } catch {
+      /* ignore */
+    }
+    return Promise.resolve(cached)
+  }
+  return b.setNotificationSettings(patch).then(
+    (saved) => {
+      applySnapshot(saved)
+      return cached
+    },
+    () => cached,
+  )
+}
+
+export function setNotificationsEnabled(enabled: boolean): void {
+  void updateNotificationSettings({ enabled })
 }
 
 /** 发一条系统通知；返回是否真的发出去了。 */
 export async function notify(payload: NotifyPayload): Promise<boolean> {
   if (!notificationsEnabled()) return false
-  const bridge = (window as unknown as { wexora?: { notify?: (p: NotifyPayload) => Promise<boolean> } }).wexora
-  if (bridge?.notify === undefined) {
-    console.info(`[wexora:notify] ${payload.title} — ${payload.body}`)
+  const b = bridge()
+  if (b.notify === undefined) {
+    console.info(`[wexora:notify] ${payload.title ?? 'Wexora'} — ${payload.body}`)
     return false
   }
   try {
-    return await bridge.notify(payload)
+    return await b.notify(payload)
   } catch {
     return false
   }
 }
 
 /**
- * 只在窗口不在前台时通知。
- *
- * 用户正看着应用时弹系统通知是噪音；切到别的应用时才需要被叫回来。
+ * 后台事件提醒：主进程会按窗口前台状态与「前台也通知」设置统一判定；
+ * 浏览器 dev（无壳桥）下额外避免在前台打印噪音日志。
  */
 export async function notifyIfBackground(payload: NotifyPayload): Promise<boolean> {
-  if (document.visibilityState === 'visible' && document.hasFocus()) return false
+  if (typeof window !== 'undefined' && bridge().notify === undefined) {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible' && document.hasFocus()) return false
+  }
   return await notify(payload)
 }

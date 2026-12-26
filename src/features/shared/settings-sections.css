@@ -1,0 +1,356 @@
+/* 设置弹窗各分区共用对齐规范：一级标题与「模型 / Agent 预设」同基线、同字阶，
+ * 卡片全宽、行距一致、按钮与表单控件不自相拉伸。 */
+
+/* 官方各 section 根节点的首个一级标题（模型、Agent 预设等）统一到 16/24/500。 */
+[role='dialog'] [data-slot='settings.section'] > div:first-child > h2:first-child {
+  margin: 0;
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--dsw-alias-label-primary);
+}
+
+.wx-settings-section {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  color: var(--dsw-alias-label-primary, var(--wx-label-primary));
+}
+
+.wx-settings-section__head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+}
+
+.wx-settings-section__headrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.wx-settings-statusline {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary, var(--wx-label-tertiary));
+}
+
+.wx-settings-section__title {
+  margin: 0;
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--dsw-alias-label-primary, var(--wx-label-primary));
+}
+
+.wx-settings-section__subtitle {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary, var(--wx-label-tertiary));
+}
+
+.wx-settings-card {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--dsw-alias-border-l1, var(--wx-border-l1));
+  border-radius: 12px;
+  background: var(--dsw-alias-bg-layer-1, var(--wx-bg-layer-1));
+}
+
+.wx-settings-card--flush {
+  padding: 0;
+  overflow: hidden;
+}
+
+.wx-settings-card-body {
+  box-sizing: border-box;
+  padding: 14px 16px;
+}
+
+.wx-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-width: 0;
+  padding: 14px 0;
+}
+
+.wx-settings-card--flush > .wx-settings-row {
+  padding: 14px 16px;
+}
+
+.wx-settings-row + .wx-settings-row {
+  border-top: 1px solid var(--dsw-alias-border-l1, var(--wx-border-l1));
+}
+
+.wx-settings-row__main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.wx-settings-row__title {
+  font-size: 13.5px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary, var(--wx-label-primary));
+}
+
+.wx-settings-row__desc {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary, var(--wx-label-tertiary));
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+.wx-settings-row__aside {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 60%;
+}
+
+.wx-settings-actions {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin-top: 12px;
+}
+
+.wx-settings-actions > .wx-agent-btn,
+.wx-settings-row__aside > .wx-agent-btn {
+  flex: 0 0 auto;
+  width: auto;
+  align-self: auto;
+}
+
+.wx-settings-field {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid var(--dsw-alias-border-l2, var(--wx-border-l2));
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-base, var(--wx-bg-base));
+  color: var(--dsw-alias-label-primary, var(--wx-label-primary));
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  outline: none;
+}
+
+.wx-settings-field:focus {
+  border-color: var(--dsw-alias-state-business-primary, var(--wx-state-business-primary));
+}
+
+textarea.wx-settings-field {
+  min-height: 124px;
+  padding: 10px 12px;
+  line-height: 20px;
+  resize: vertical;
+}
+
+.wx-settings-select {
+  box-sizing: border-box;
+  min-width: 128px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--dsw-alias-border-l2, var(--wx-border-l2));
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-base, var(--wx-bg-base));
+  color: var(--dsw-alias-label-primary, var(--wx-label-primary));
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  outline: none;
+}
+
+.wx-settings-pill {
+  box-sizing: border-box;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--dsw-alias-border-l2, var(--wx-border-l2));
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, var(--wx-label-secondary));
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 26px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.wx-settings-pill:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.1));
+}
+
+.wx-settings-pill:focus {
+  outline: none;
+}
+
+.wx-settings-pill:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary, #4d6bfe) 35%, transparent);
+}
+
+.wx-settings-pill[data-active='true'],
+.wx-settings-pill[data-active='true']:disabled {
+  border-color: var(--dsw-alias-state-business-primary, var(--wx-state-business-primary));
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4d6bfe) 12%, transparent);
+  color: var(--dsw-alias-label-primary, var(--wx-label-primary));
+  opacity: 1;
+}
+
+.wx-settings-pill:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.wx-settings-switch {
+  box-sizing: border-box;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  width: 40px;
+  height: 24px;
+  padding: 2px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.35));
+  cursor: pointer;
+  transition: background 0.18s ease;
+}
+
+.wx-settings-switch[data-on='true'] {
+  background: var(--dsw-alias-state-success-primary, var(--wx-success));
+}
+
+.wx-settings-switch:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.wx-settings-switch__dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  transition: transform 0.18s ease;
+}
+
+.wx-settings-switch[data-on='true'] .wx-settings-switch__dot {
+  transform: translateX(16px);
+}
+
+/* 通用设置里的外观补充行：与官方 settings.general.item 的行高、14px 标题与胶囊控件对齐。 */
+.wx-appearance-settings {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.wx-appearance-settings .wx-settings-row {
+  padding: 16px 0;
+  border-bottom: 1px solid var(--dsw-alias-border-l1, var(--wx-border-l1));
+}
+
+.wx-appearance-settings .wx-settings-row__title {
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 22px;
+}
+
+.wx-appearance-settings .wx-settings-row__desc {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary, var(--wx-label-tertiary));
+}
+
+.wx-appearance-settings .wx-settings-select,
+.wx-appearance-settings .wx-settings-field {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: 17px;
+  background: var(--dsw-alias-bg-layer-3, #353638);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.wx-appearance-settings .wx-settings-select:focus,
+.wx-appearance-settings .wx-settings-field:focus {
+  border-color: var(--dsw-alias-state-business-primary, var(--wx-state-business-primary));
+}
+
+.wx-appearance-settings .wx-appearance-codefont {
+  width: 248px;
+  max-width: 100%;
+  font-size: 12px;
+}
+
+.wx-appearance-saved {
+  font-size: 12px;
+  color: var(--dsw-alias-label-caption, var(--wx-label-tertiary));
+  white-space: nowrap;
+}
+
+.wx-appearance-settings .wx-settings-row:last-child {
+  border-bottom: none;
+}
+
+/* 各分区内的 AgentButton 与系统设置按钮高度对齐（32px、8px 圆角）。 */
+.wx-settings-section .wx-agent-btn {
+  height: 32px;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+.wx-settings-section .wx-agent-btn-danger:not(:disabled) {
+  border-color: color-mix(in srgb, var(--wx-error) 25%, transparent);
+}
+
+@media (max-width: 640px) {
+  .wx-settings-row {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .wx-settings-row__aside {
+    justify-content: flex-start;
+    max-width: 100%;
+  }
+}

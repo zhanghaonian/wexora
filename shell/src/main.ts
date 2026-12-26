@@ -19,7 +19,7 @@
  *
  * 后端解析顺序见 `resolveBackend()`。
  */
-import { app, BrowserWindow, Menu, Tray, dialog, nativeImage, screen, ipcMain, shell, globalShortcut, Notification } from 'electron'
+import { app, BrowserWindow, Menu, Tray, dialog, nativeImage, screen, ipcMain, shell, globalShortcut } from 'electron'
 import { spawn, type ChildProcess } from 'child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -27,19 +27,71 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { startBrowserProxy, type BrowserProxy } from './browserProxy'
+import { registerBrowserControlIpc } from './browserControl'
 
-// 注：Chromium 沙箱在受限 Windows 环境下的启动兼容由打包后的 Rust 启动器
-// （shell/launcher/main.rs）在进程启动前设置 ELECTRON_DISABLE_SANDBOX 处理；
-// 这里调用 appendSwitch 太晚（main.js 执行时沙箱已初始化），故不再重复。
-// 想恢复沙箱：设 WEXORA_ENABLE_SANDBOX=1 后启动。
+// U-3：默认启用 Chromium 沙箱（preload 只用 contextBridge / ipcRenderer，兼容 sandbox:true）。
+// 显式退出开关：WEXORA_DISABLE_SANDBOX=1 或 WEXORA_ENABLE_SANDBOX=0（launcher 会同步设置
+// ELECTRON_DISABLE_SANDBOX=1；直接跑 main.js 时这里也补 appendSwitch('no-sandbox')，且须在
+// app.whenReady 之前执行）。受限 Windows 若仍出现沙箱初始化崩溃（0x80000003 / exitCode
+// -2147483645），由下方 attemptSandboxFallback 一次性带 --no-sandbox 重启并告警。
+
+// E-7：结构化启动分段计时（bench-e2e-startup.mjs 消费 [wexora-startup] JSON 行）。
+const shellBootAt = Date.now()
+function markShellStartup(stage: string, extra?: Record<string, unknown>): void {
+  console.log('[wexora-startup] ' + JSON.stringify({ stage, atMs: Date.now() - shellBootAt, ...extra }))
+}
+markShellStartup('process:start')
 
 // 诊断开关：禁用硬件加速（GPU 合成异常时页面可能只显示背景色）。
 if (process.env.WEXORA_DISABLE_HW_ACCEL === '1') {
   app.disableHardwareAcceleration()
 }
+// Windows Toast 通知身份：必须与安装包 build.appId 一致，否则系统通知可能挂到默认 Electron 身份下或被系统拦截。
+if (process.platform === 'win32') app.setAppUserModelId('com.wexora.app')
+
+const argvNoSandbox = process.argv.includes('--no-sandbox') || process.argv.includes('--disable-sandbox')
+const sandboxDisabledByEnv = process.env.WEXORA_DISABLE_SANDBOX === '1' || process.env.WEXORA_ENABLE_SANDBOX === '0'
+if (sandboxDisabledByEnv || argvNoSandbox) {
+  process.env.ELECTRON_DISABLE_SANDBOX = '1'
+  app.commandLine.appendSwitch('no-sandbox')
+}
+
+let sandboxFallbackDone = argvNoSandbox || sandboxDisabledByEnv
+const shellBootMs = Date.now()
+
+/** U-3：检测到沙箱初始化失败时一次性带 --no-sandbox 回退重启（防循环）并告警。 */
+function attemptSandboxFallback(reason: string): void {
+  if (sandboxFallbackDone) return
+  sandboxFallbackDone = true
+  console.error(`[wexora-sandbox-fallback] Chromium 沙箱初始化异常，回退 --no-sandbox 重启：${reason}`)
+  try {
+    fs.writeFileSync(
+      path.join(app.getPath('userData'), 'sandbox-fallback.json'),
+      JSON.stringify({ at: Date.now(), reason }),
+      'utf8',
+    )
+  } catch {
+    /* userData 不可写时尽力即可 */
+  }
+  const nextArgs = [...process.argv.slice(1).filter((arg) => arg !== '--no-sandbox' && arg !== '--disable-sandbox'), '--no-sandbox']
+  try {
+    app.relaunch({ args: nextArgs })
+    app.exit(0)
+  } catch (error) {
+    console.error('[wexora-sandbox-fallback] relaunch 失败：', error)
+  }
+}
+
+app.on('child-process-gone', (_event, details) => {
+  // 0x80000003（STATUS_BREAKPOINT，沙箱初始化失败常见码）在 Windows 有符号 int32 下为 -2147483645。
+  if (details.exitCode === -2147483645 && Date.now() - shellBootMs < 120_000) {
+    attemptSandboxFallback(`${details.type} exitCode=${details.exitCode} reason=${details.reason}`)
+  }
+})
 import { buildBrandScript, TITLE_BAR_HEIGHT } from './brand'
 import { popupMenu, setCommandBroadcaster } from './menu'
-import { checkForUpdates, initUpdater } from './updater'
+import { checkForUpdates, initUpdater, markCleanExit, setUpdateNotificationSender } from './updater'
+import { initNotifications, sendNativeNotification } from './notifications'
 
 /** 源码态在 shell 的上一级；打包态是 app.asar 里的 shell/dist/main.js，同样上跳两级。 */
 const WEB_ROOT = path.join(__dirname, '..', '..', 'web')
@@ -141,7 +193,22 @@ function applyWindowTheme(
   }
 }
 
+/** U-8：全部打开的窗口（mainWindow 仅作「最后活跃窗口」缓存，广播遍历集合）。 */
+const openWindows = new Set<BrowserWindow>()
 let mainWindow: BrowserWindow | null = null
+
+function allOpenWindows(): BrowserWindow[] {
+  const list = [...openWindows].filter((w) => !w.isDestroyed())
+  if (mainWindow !== null && !mainWindow.isDestroyed() && !list.includes(mainWindow)) list.push(mainWindow)
+  return list
+}
+
+function lastActiveWindow(): BrowserWindow | null {
+  if (mainWindow !== null && !mainWindow.isDestroyed()) return mainWindow
+  const alive = [...openWindows].filter((w) => !w.isDestroyed())
+  mainWindow = alive[alive.length - 1] ?? null
+  return mainWindow
+}
 let tray: Tray | null = null
 /** 本进程拉起的 sidecar（外部宿主）；复用的服务不在此列，退出时不动它。 */
 let serverProc: ChildProcess | null = null
@@ -746,6 +813,12 @@ function sendFile(res: http.ServerResponse, file: string, status = 200): void {
 
 /** 静态资源：`/` 给 index.html，`/static/*` 映射到 web/*，`/brand/*` 给 shell/assets，其余 SPA 回退。 */
 function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): void {
+  // U-10：HMR SSE 端点绝不 SPA 回退成 index.html（否则 EventSource 拿到 text/html 每 ~3s 无限重连）。
+  if (pathname === '/plugins/events') {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('not found')
+    return
+  }
   if (pathname === '/' || pathname === '') {
     sendFile(res, path.join(WEB_ROOT, 'index.html'))
     return
@@ -774,21 +847,49 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
 }
 
 /**
+ * 判定请求是否来自壳自己的 UI（同源页面）。
+ *
+ * 用 `Sec-Fetch-Site` 判定，**不能**用 `Origin`：`Origin` 由发起方自行填写，
+ * 攻击者页面可以随便伪造；`Sec-Fetch-Site` 是 Fetch 规范里的 forbidden
+ * header，页面脚本（fetch / XHR / WebSocket / sendBeacon）都无法设置，
+ * 只能由浏览器按真实发起方填写。
+ *
+ * 本地静态服务与 `/api` 同端口同源（页面是 `http://127.0.0.1:<localPort>/`，
+ * 见 createWindow 的 loadURL），所以壳 UI 的请求恒为 `same-origin`；
+ * `none` 是用户直接导航（地址栏 / 外部跳转）时的取值。
+ *
+ * 其余情况一律不注入 token：`cross-site` / `same-site`（其它端口或站点的
+ * 页面，例如内置浏览器代理端口里的预览页）、以及缺失该头的非浏览器请求
+ * （curl 等）——后端会返回 401。
+ */
+function isTrustedUiRequest(incoming: http.IncomingHttpHeaders): boolean {
+  const site = incoming['sec-fetch-site']
+  return site === 'same-origin' || site === 'none'
+}
+
+/**
  * 把浏览器请求头改写成「以后端自己的 origin 发起」的样子。
  *
  * 宿主有 origin fence：请求头里的 `Origin` 必须等于后端自身的 origin，
  * 否则一律 403 `forbidden`。Wexora 的前端由本地静态服务（另一个端口）提供，
  * 浏览器会带上 `Origin: http://127.0.0.1:<本地端口>`（同源 POST 也会带），
  * 直接透传就会被宿主拒掉，表现为前端永远连不上后端、全部功能不可用。
- * 因此这里把 `Origin` / `Referer` 改写成后端同源，并去掉 `Sec-Fetch-Site`
- * （跨源打开页面时它是 `cross-site`，宿主的 fence 会据此直接拒掉）。
+ * 因此对**壳自己 UI 的请求**把 `Origin` / `Referer` 改写成后端同源，并去掉
+ * `Sec-Fetch-Site`（跨源打开页面时它是 `cross-site`，宿主的 fence 会据此直接拒掉）。
+ *
+ * 非壳 UI 的请求（`trusted === false`）原样透传：既不改写 Origin，也不注入
+ * token（见 withBackendToken 的调用点），由后端返回 401/403。否则任意能在
+ * 本机端口上执行的页面都能借壳的 token 打通后端。
  */
 function rewriteSameOriginHeaders(
   incoming: http.IncomingHttpHeaders,
   target: URL,
+  trusted: boolean,
 ): http.OutgoingHttpHeaders {
   const headers: http.OutgoingHttpHeaders = { ...(incoming as http.OutgoingHttpHeaders) }
+  // Host 必须指向后端，否则后端按 Host 解析 URL 会失败；这不是安全边界。
   headers.host = target.host
+  if (!trusted) return headers
   headers.origin = target.origin
   delete headers['referer']
   delete headers['sec-fetch-site']
@@ -814,6 +915,21 @@ function withBackendToken(headers: http.OutgoingHttpHeaders): http.OutgoingHttpH
   return headers
 }
 
+/**
+ * 按「来源」组装上游请求头：只有壳自己 UI 的请求才改写 Origin 并注入 token。
+ *
+ * 跨源页面（内置浏览器代理端口里的预览页、任意网站）拿不到 token，
+ * 后端会返回 401；缺失 `Sec-Fetch-Site` 的非浏览器请求同样拿不到。
+ */
+function upstreamHeaders(
+  incoming: http.IncomingHttpHeaders,
+  target: URL,
+): http.OutgoingHttpHeaders {
+  const trusted = isTrustedUiRequest(incoming)
+  const headers = rewriteSameOriginHeaders(incoming, target, trusted)
+  return trusted ? withBackendToken(headers) : headers
+}
+
 function proxyApi(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): void {
   if (!backendUrl) {
     res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' })
@@ -821,7 +937,7 @@ function proxyApi(req: http.IncomingMessage, res: http.ServerResponse, pathname:
     return
   }
   const target = new URL(req.url || '/', backendUrl)
-  const headers = withBackendToken(rewriteSameOriginHeaders(req.headers, target))
+  const headers = upstreamHeaders(req.headers, target)
   // 普通 HTTP 转发去掉逐跳头；WebSocket 升级路径必须保留 connection/upgrade。
   for (const name of HOP_BY_HOP_HEADERS) delete headers[name]
   const upstream = http.request(
@@ -862,6 +978,11 @@ function startLocalServer(): Promise<number> {
     })
     // 客户端的下行是两条只发不收的 WebSocket（/api/events.mux、/api/events.host），
     // 必须把 upgrade 请求原样转发给后端，否则页面永远收不到事件。
+    //
+    // 断线续传（C-5）：后端的续传游标走握手 URL 的 `?since=<seq>`，与 SSE 的
+    // `Last-Event-ID` 是同一套契约。代理按 `pathname + search` 重建目标 URL，
+    // 查询参数原样透传，所以这里不需要（也不应该）自己改写 `since`——游标
+    // 只由客户端持有。
     server.on('upgrade', (req, socket, head) => {
       let pathname = '/'
       try {
@@ -875,7 +996,7 @@ function startLocalServer(): Promise<number> {
         return
       }
       const target = new URL(pathname + (new URL(req.url || '/', 'http://127.0.0.1').search), backendUrl)
-      const headers = withBackendToken(rewriteSameOriginHeaders(req.headers, target))
+      const headers = upstreamHeaders(req.headers, target)
       const upstream = http.request({
         hostname: target.hostname,
         port: target.port,
@@ -981,10 +1102,11 @@ function watchTitleBarOverlay(win: BrowserWindow): void {
 
 /** 聚焦主窗口（全局快捷键 / 通知点击 / 二次启动）。 */
 function focusMainWindow(): void {
-  if (mainWindow === null || mainWindow.isDestroyed()) return
-  if (mainWindow.isMinimized()) mainWindow.restore()
-  mainWindow.show()
-  mainWindow.focus()
+  const target = lastActiveWindow()
+  if (target === null || target.isDestroyed()) return
+  if (target.isMinimized()) target.restore()
+  target.show()
+  target.focus()
 }
 
 /**
@@ -1009,7 +1131,7 @@ function createWindow(sessionId?: string): void {
   const winWidth = Math.min(1440, Math.max(1024, Math.round(width * 0.82)))
   const winHeight = Math.min(900, Math.max(640, Math.round(height * 0.84)))
 
-  mainWindow = new BrowserWindow({
+  const createdWindow: BrowserWindow = new BrowserWindow({
     width: winWidth,
     height: winHeight,
     minWidth: 1024,
@@ -1029,7 +1151,7 @@ function createWindow(sessionId?: string): void {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: !(sandboxDisabledByEnv || argvNoSandbox),
       // 不要在这里关闭 webSecurity：面板页面的 origin 是
       // `http://127.0.0.1:<localPort>/`（见下方 loadURL），http iframe 与它同
       // 为 http，不属于 mixed content，默认策略即可正常加载。关闭 webSecurity
@@ -1037,12 +1159,20 @@ function createWindow(sessionId?: string): void {
       // 若将来改成 https 加载前端，http 内嵌才会被拦截，此时应走
       // `browser.fetch` 的本地代理，而不是关掉 webSecurity。
       webSecurity: true,
+      // 后台任务完成 / 审批提问通知依赖定时器与 WS 事件持续运行；最小化或被遮挡时不节流渲染进程。
+      backgroundThrottling: false,
     },
+  })
+
+  createdWindow.webContents.on('render-process-gone', (_event, details) => {
+    if (details.exitCode === -2147483645 && Date.now() - shellBootMs < 120_000) {
+      attemptSandboxFallback(`Renderer exitCode=${details.exitCode} reason=${details.reason}`)
+    }
   })
 
   // dsh 客户端 UI 会把 document.title 改成自己的品牌名（DeepSeek Harness），
   // 桌面窗口标题固定为 Wexora，不让页面标题顶掉。
-  mainWindow.on('page-title-updated', (event) => {
+  createdWindow.on('page-title-updated', (event) => {
     event.preventDefault()
   })
 
@@ -1052,9 +1182,25 @@ function createWindow(sessionId?: string): void {
   //   WEXORA_MAXIMIZE=1   配合屏幕截图，确认最大化时按钮与品牌仍在
   //   WEXORA_BRAND_DEBUG=1 打印品牌注入的 DOM 摘要
   //   WEXORA_DIAG=<file>  到点后在渲染进程执行该 JS（DOM / 命中测试诊断）
-  mainWindow.once('ready-to-show', () => {
+  // E-7：渲染进程首次绘制后打点（仅在执行 first-paint 标记时注入，不改变页面行为）。
+  let firstPaintMarked = false
+  createdWindow.webContents.on('did-finish-load', () => {
+    if (firstPaintMarked) return
+    const url = createdWindow?.webContents.getURL() ?? ''
+    if (!url.startsWith('http://') && !url.startsWith('file://')) return
+    firstPaintMarked = true
+    // E-7：渲染进程 console.info 不会稳定回到主进程 stdout，所以在主进程 resolve 时打点。
+    void createdWindow?.webContents.executeJavaScript(
+      "new Promise(function(r){requestAnimationFrame(function(){requestAnimationFrame(r)})}).then(function(){performance.mark('wexora:first-paint');return true})",
+      true,
+    ).then(() => {
+      markShellStartup('renderer:first-paint')
+    }).catch(() => {})
+  })
+  createdWindow.once('ready-to-show', () => {
+    markShellStartup('window:ready-to-show')
     log('窗口就绪，显示中')
-    mainWindow?.show()
+    createdWindow?.show()
     const diagScript = process.env.WEXORA_DIAG
     if (diagScript) {
       // 执行上下文可能是 about:blank（页面还没导航）：此时切到目标 URL，
@@ -1062,16 +1208,16 @@ function createWindow(sessionId?: string): void {
       const scripts = diagScript.split(',').map((item) => item.trim()).filter(Boolean)
       const delays = (process.env.WEXORA_DIAG_MS || '20000').split(',').map((item) => Number(item.trim()) || 20000)
       let navigated = false
-      const targetUrl = mainWindow?.webContents.getURL() ?? ''
+      const targetUrl = createdWindow?.webContents.getURL() ?? ''
       if (!targetUrl.startsWith('http')) {
         navigated = true
         const onNav = (): void => {
-          mainWindow?.webContents.off('did-finish-load', onNav)
-          mainWindow?.webContents.off('did-navigate', onNav)
+          createdWindow?.webContents.off('did-finish-load', onNav)
+          createdWindow?.webContents.off('did-navigate', onNav)
           runDiag()
         }
-        mainWindow?.webContents.once('did-finish-load', onNav)
-        mainWindow?.webContents.once('did-navigate', onNav)
+        createdWindow?.webContents.once('did-finish-load', onNav)
+        createdWindow?.webContents.once('did-navigate', onNav)
       }
       const runDiag = (): void => {
         const run = (index: number): void => {
@@ -1082,7 +1228,7 @@ function createWindow(sessionId?: string): void {
           const delayMs = delays[index] ?? delays[delays.length - 1] ?? 20000
           setTimeout(() => {
             const source = fs.readFileSync(scripts[index], 'utf8')
-            void mainWindow?.webContents
+            void createdWindow?.webContents
               .executeJavaScript(source)
               .then(() => {
                 log(`诊断脚本已执行：${scripts[index]}`)
@@ -1105,8 +1251,8 @@ function createWindow(sessionId?: string): void {
           return
         }
         setTimeout(() => {
-          mainWindow?.focus()
-          mainWindow?.webContents.invalidate()
+          createdWindow?.focus()
+          createdWindow?.webContents.invalidate()
           const shot = (image: Electron.NativeImage, file: string): void => {
             fs.mkdirSync(path.dirname(file), { recursive: true })
             fs.writeFileSync(file, image.toPNG())
@@ -1114,7 +1260,7 @@ function createWindow(sessionId?: string): void {
             app.quit()
           }
           if (pageShot) {
-            void mainWindow?.webContents
+            void createdWindow?.webContents
               .capturePage()
               .then((image) => shot(image, pageShot))
               .catch((error: unknown) => {
@@ -1148,7 +1294,7 @@ function createWindow(sessionId?: string): void {
     if (screenShot) {
       setTimeout(() => {
         const maximize = process.env.WEXORA_MAXIMIZE === '1'
-        if (maximize) mainWindow?.maximize()
+        if (maximize) createdWindow?.maximize()
         setTimeout(() => {
           const { desktopCapturer } = require('electron') as typeof import('electron')
           void desktopCapturer
@@ -1179,10 +1325,10 @@ function createWindow(sessionId?: string): void {
       const delayMs = Number(process.env.WEXORA_SHOT_DELAY_MS || '1500')
       setTimeout(() => {
         // 强制合成器出一帧新画面，否则 capturePage 可能拿到旧帧。
-        mainWindow?.focus()
-        mainWindow?.webContents.invalidate()
+        createdWindow?.focus()
+        createdWindow?.webContents.invalidate()
         if (process.env.WEXORA_DEBUG_CONSOLE === '1') {
-          void mainWindow?.webContents
+          void createdWindow?.webContents
             .executeJavaScript(
               `JSON.stringify({title:document.title,root:document.getElementById('root')?.children.length??-1,text:document.body.innerText.slice(0,300)})`,
             )
@@ -1190,7 +1336,7 @@ function createWindow(sessionId?: string): void {
             .catch((error) => warn(`DOM 诊断失败：${String(error)}`))
         }
         setTimeout(() => {
-          void mainWindow?.webContents
+          void createdWindow?.webContents
             .capturePage()
             .then((image) => {
               fs.mkdirSync(path.dirname(shot), { recursive: true })
@@ -1217,40 +1363,50 @@ function createWindow(sessionId?: string): void {
     sessionId === undefined || sessionId.length === 0
       ? target
       : `${target}${target.includes('?') ? '&' : '?'}session=${encodeURIComponent(sessionId)}`
-  void mainWindow.loadURL(targetWithSession)
+  void createdWindow.loadURL(targetWithSession)
 
   // 诊断：把渲染进程的 console / 加载失败转发到主进程日志。
   if (process.env.WEXORA_DEBUG_CONSOLE === '1') {
-    mainWindow.webContents.on('console-message', (...args) => {
+    createdWindow.webContents.on('console-message', (...args) => {
       log(`[renderer] ${args.slice(1).join(' ')}`)
     })
-    mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
+    createdWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
       warn(`加载失败：${code} ${desc} ${url}`)
     })
   }
 
   // logo 走 data URL：宿主页面跨源，直接引用本地静态服务的图片加载不出来。
   const logoRef = brandLogoDataUrl() || `http://127.0.0.1:${localPort}/brand/logo.png`
-  installBranding(mainWindow.webContents, logoRef)
-  watchTitleBarOverlay(mainWindow)
+  installBranding(createdWindow.webContents, logoRef)
+  watchTitleBarOverlay(createdWindow)
 
-  // 外部链接一律交给系统浏览器，不在应用内打开。
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url)
+  // 外部链接一律交给系统浏览器，不在应用内打开；非 http(s) 协议直接拒绝，
+  // 不让 `file:` / `smb:` / `javascript:` 之类的 URL 被默认处理器执行。
+  createdWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isExternalHttpUrl(url)) void shell.openExternal(url)
     return { action: 'deny' }
   })
-  mainWindow.webContents.on('will-navigate', (event, url) => {
+  createdWindow.webContents.on('will-navigate', (event, url) => {
     if (devUrl && url.startsWith(devUrl)) return
     if (url.startsWith(`http://127.0.0.1:${localPort}/`)) return
     event.preventDefault()
-    void shell.openExternal(url)
+    if (isExternalHttpUrl(url)) void shell.openExternal(url)
   })
 
-  mainWindow.on('closed', () => {
-    mainWindow = null
+  mainWindow = createdWindow
+  openWindows.add(createdWindow)
+  createdWindow.on('focus', () => {
+    if (!createdWindow.isDestroyed()) mainWindow = createdWindow
+  })
+  createdWindow.on('show', () => {
+    if (!createdWindow.isDestroyed()) mainWindow = createdWindow
+  })
+  createdWindow.on('closed', () => {
+    openWindows.delete(createdWindow)
+    if (mainWindow === createdWindow) mainWindow = lastActiveWindow()
   })
 
-  if (process.env.WEXORA_DEV === '1') mainWindow.webContents.openDevTools({ mode: 'detach' })
+  if (process.env.WEXORA_DEV === '1') createdWindow.webContents.openDevTools({ mode: 'detach' })
 }
 
 function buildTray(): void {
@@ -1263,6 +1419,15 @@ function buildTray(): void {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: '打开 Wexora', click: () => showMainWindow() },
+      {
+        label: '检查更新',
+        click: () => {
+          showMainWindow()
+          mainWindow?.webContents.send('wexora:open-settings', 'system')
+          void checkForUpdates('menu')
+        },
+      },
+      { label: `当前版本 v${app.getVersion()}`, enabled: false },
       { type: 'separator' },
       { label: '退出', click: () => app.quit() },
     ]),
@@ -1271,10 +1436,11 @@ function buildTray(): void {
 }
 
 function showMainWindow(): void {
-  if (!mainWindow) return
-  if (mainWindow.isMinimized()) mainWindow.restore()
-  mainWindow.show()
-  mainWindow.focus()
+  const target = lastActiveWindow()
+  if (!target || target.isDestroyed()) return
+  if (target.isMinimized()) target.restore()
+  target.show()
+  target.focus()
 }
 
 // --------------------------------------------------------------------------
@@ -1283,9 +1449,11 @@ function showMainWindow(): void {
 /** 更新启动页状态行（`index.html` 内联 splash 的 #wx-splash-status）。 */
 function setSplashStatus(text: string): void {
   const source = `(() => { const e = document.getElementById('wx-splash-status'); if (e) e.textContent = ${JSON.stringify(text)} })()`
-  void mainWindow?.webContents.executeJavaScript(source).catch(() => {
-    /* 页面还没好，忽略 */
-  })
+  for (const target of allOpenWindows()) {
+    void target.webContents.executeJavaScript(source).catch(() => {
+      /* 页面还没好，忽略 */
+    })
+  }
 }
 
 /** 后端就绪后通知渲染进程一次，让前端摘掉启动页。 */
@@ -1299,7 +1467,8 @@ function notifyBackendReady(): void {
     localPort,
     managed: serverProc !== null,
   }
-  mainWindow?.webContents.send('wexora:backend-ready', info)
+  // U-8：后端就绪广播给全部窗口（此前只发最后一个窗口，其余窗口只能等 25s 兜底超时）。
+  for (const target of allOpenWindows()) target.webContents.send('wexora:backend-ready', info)
 }
 
 /**
@@ -1361,15 +1530,65 @@ function writeState(patch: WexoraState): void {
   }
 }
 
+/**
+ * 只允许 http(s) 交给系统浏览器。
+ *
+ * `setWindowOpenHandler` / `will-navigate` 拿到的 URL 来自页面，可能是
+ * `file:`（读本地文件）、`smb:` / `\\host\share`（把本机 NTLM 凭据送给远端）、
+ * `javascript:` 等；这些一律 deny，不交给默认处理器。
+ */
+function isExternalHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 校验「在文件管理器里打开」的目标路径，返回规范化后的绝对路径或 null。
+ *
+ * 渲染进程传什么就打开什么本身就是本地攻击面：
+ *   - UNC 路径（`\\host\share`）会让系统把本机 NTLM 凭据发给远端主机；
+ *   - `file:` 之外的协议（`smb:`、`javascript:`、`http:` …）会被默认处理器
+ *     当成别的东西执行；
+ *   - 控制字符可以让路径在日志 / 终端里伪造显示。
+ * 因此只接受本地绝对路径：拒绝 UNC、拒绝带协议前缀的写法、拒绝控制字符、
+ * 拒绝相对路径（相对路径会被解析到主进程的 CWD，等于让渲染进程指定
+ * 任意基准目录），最后用 `path.resolve` 规范化。
+ *
+ * 注意：技能目录由后端给出，位置可被 `WEXORA_SERVER_DATA` 改到任意磁盘
+ * （默认 `~/.wexora-server/data` 或仓库内 `server/data`），所以这里不做
+ * 「必须落在某个根目录内」的硬限制，否则「打开技能目录」会静默失效。
+ */
+function resolveOpenPath(target: unknown): string | null {
+  if (typeof target !== 'string') return null
+  const raw = target.trim()
+  if (raw.length === 0 || raw.length > 4096) return null
+  if (/[\u0000-\u001f]/.test(raw)) return null
+  // UNC / 网络路径：`\\host\share`、`//host/share`、`\\?\UNC\host\share`。
+  if (/^[\\/]{2}/.test(raw)) return null
+  // 带协议前缀的写法（`file:`、`smb:`、`http:` …）；Windows 盘符 `C:\` 不算。
+  if (/^[A-Za-z][A-Za-z\d+.-]*:/.test(raw) && !/^[A-Za-z]:[\\/]/.test(raw)) return null
+  // 只接受绝对路径：相对路径会被解析到主进程 CWD，基准目录不可控。
+  if (!path.isAbsolute(raw)) return null
+  return path.resolve(raw)
+}
+
 function bindIpc(): void {
-  ipcMain.on('wexora:minimize', () => mainWindow?.minimize())
-  ipcMain.on('wexora:toggle-maximize', () => {
-    if (!mainWindow) return
-    if (mainWindow.isMaximized()) mainWindow.unmaximize()
-    else mainWindow.maximize()
+  // U-8：用 BrowserWindow.fromWebContents(event.sender) 定位来源窗口，避免作用到别的窗口。
+  const sourceWindow = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): BrowserWindow | null =>
+    BrowserWindow.fromWebContents(event.sender) ?? lastActiveWindow()
+  ipcMain.on('wexora:minimize', (event) => sourceWindow(event)?.minimize())
+  ipcMain.on('wexora:toggle-maximize', (event) => {
+    const target = sourceWindow(event)
+    if (!target || target.isDestroyed()) return
+    if (target.isMaximized()) target.unmaximize()
+    else target.maximize()
   })
-  ipcMain.on('wexora:close', () => mainWindow?.close())
-  ipcMain.handle('wexora:is-maximized', () => (mainWindow ? mainWindow.isMaximized() : false))
+  ipcMain.on('wexora:close', (event) => sourceWindow(event)?.close())
+  ipcMain.handle('wexora:is-maximized', (event) => sourceWindow(event)?.isMaximized() ?? false)
   ipcMain.handle('wexora:server-info', () => ({
     baseUrl: backendUrl,
     kind: backendKind,
@@ -1379,6 +1598,8 @@ function bindIpc(): void {
     managed: serverProc !== null,
     browserProxyPort: browserProxy?.port ?? 0,
   }))
+  // 内嵌浏览器局部批注：跨源 iframe 选取脚本执行与区域像素截图。
+  registerBrowserControlIpc({ ipcMain, getWindow: () => mainWindow })
   // 启动失败时用户点「重试」：重跑一次后端解析并再次广播。
   ipcMain.on('wexora:retry-backend', () => {
     backendReadySent = false
@@ -1394,7 +1615,7 @@ function bindIpc(): void {
   // 主题（亮 / 暗 / 跟随系统）变化：渲染进程从 --wx-* 计算得出实色并回报，
   // 主进程据此同步窗口背景与 Windows caption 按钮色。
   ipcMain.on('wexora:theme-mode', (_event, mode: { background: string; foreground: string }) => {
-    applyWindowTheme(mainWindow, mode)
+    for (const target of allOpenWindows()) applyWindowTheme(target, mode)
   })
   // 首次运行引导弹框的「已看过」标记。
   ipcMain.handle('wexora:onboarding-seen', () => Boolean(readState().onboardingSeen))
@@ -1431,24 +1652,16 @@ function bindIpc(): void {
     return pickDialog(options)
   })
   ipcMain.handle('wexora:open-path', async (_event, target: string) => {
-    if (typeof target !== 'string' || target.trim().length === 0) return false
-    return (await shell.openPath(target)) === ''
+    const allowed = resolveOpenPath(target)
+    if (allowed === null) return false
+    return (await shell.openPath(allowed)) === ''
   })
 
-  // P3-8：系统通知。前端在「回合完成 / 审批待处理 / 子任务失败」时调用。
-  ipcMain.handle('wexora:notify', (_event, payload?: unknown) => {
-    const record = (payload ?? {}) as { title?: unknown; body?: unknown }
-    const title = typeof record.title === 'string' && record.title.length > 0 ? record.title : 'Wexora'
-    const body = typeof record.body === 'string' ? record.body : ''
-    if (body.length === 0) return false
-    try {
-      const notification = new Notification({ title, body, silent: false })
-      notification.on('click', () => focusMainWindow())
-      notification.show()
-      return true
-    } catch (error) {
-      warn(`通知失败：${String(error)}`)
-      return false
+  // 系统通知由 ./notifications.ts 统一注册与投递（偏好持久化 / 免打扰 / 去重 / 点击深链）。
+  ipcMain.handle('wexora:open-settings', (event, section?: unknown) => {
+    const target = BrowserWindow.fromWebContents(event.sender) ?? lastActiveWindow()
+    if (target !== null && !target.isDestroyed()) {
+      target.webContents.send('wexora:open-settings', typeof section === 'string' ? section : undefined)
     }
   })
 
@@ -1467,6 +1680,18 @@ function bindIpc(): void {
   ipcMain.handle('wexora:open-window', (_event, sessionId: unknown) => {
     const id = typeof sessionId === 'string' ? sessionId : ''
     createWindow(id)
+    if (backendReadySent) {
+      const latest = lastActiveWindow()
+      if (latest !== null) {
+        latest.webContents.send('wexora:backend-ready', {
+          baseUrl: backendUrl,
+          kind: backendKind,
+          port: backendUrl ? Number(new URL(backendUrl).port) || 0 : 0,
+          localPort,
+          managed: serverProc !== null,
+        })
+      }
+    }
     return { ok: true }
   })
 
@@ -1498,12 +1723,12 @@ function runShellCommand(command: string): void {
   if (command === 'check-update') {
     // 打开「系统」分区（更新 UI 在那里），并立即触发一次检查；
     // 结果经 wexora:update-state 推给前端。
-    mainWindow?.webContents.send('wexora:open-settings', '系统')
-    void checkForUpdates()
+    lastActiveWindow()?.webContents.send('wexora:open-settings', 'system')
+    void checkForUpdates('menu')
     return
   }
   if (command === 'settings') {
-    mainWindow?.webContents.send('wexora:open-settings')
+    lastActiveWindow()?.webContents.send('wexora:open-settings')
     return
   }
 }
@@ -1561,6 +1786,7 @@ if (!gotLock) {
 }
 
 app.whenReady().then(async () => {
+  markShellStartup('app:when-ready')
   log(
     `Wexora 启动：version=${app.getVersion()} packaged=${app.isPackaged ? '1' : '0'} ` +
     `execPath=${process.execPath}`,
@@ -1587,12 +1813,23 @@ app.whenReady().then(async () => {
   }
   if (devUrl) log(`开发界面：${devUrl}`)
   createWindow()
-  if (mainWindow !== null) initUpdater(mainWindow, { log, warn })
+  initNotifications({
+    getWindows: () => allOpenWindows(),
+    getPreferredWindow: () => lastActiveWindow(),
+    iconPath: path.join(ASSET_DIR, fs.existsSync(path.join(ASSET_DIR, 'logo.png')) ? 'logo.png' : 'app.ico'),
+    onAttentionCount: (count) => {
+      tray?.setToolTip(count > 0 ? `Wexora（${count} 项待处理）` : 'Wexora')
+      if (process.platform === 'darwin' || process.platform === 'linux') app.setBadgeCount(count)
+    },
+    log,
+    warn,
+  })
+  setUpdateNotificationSender(sendNativeNotification)
+  initUpdater(() => allOpenWindows(), { log, warn })
   buildTray()
   registerGlobalShortcuts()
   void resolveBackendWithNotify()
-  // 启动后静默检查一次（不弹窗）；有更新时「系统」分区会显示，用户自行决定。
-  if (app.isPackaged) setTimeout(() => { void checkForUpdates() }, 60_000)
+  // 自动检查（启动 60s / 每 4h / 唤醒补查）统一由 initUpdater 内部调度，避免重复定时器并发检查。
 })
 
 app.on('window-all-closed', () => {
@@ -1602,6 +1839,7 @@ app.on('window-all-closed', () => {
 app.on('before-quit', (event) => {
   if (cleaningUp) return
   cleaningUp = true
+  markCleanExit()
   try {
     globalShortcut.unregisterAll()
   } catch {

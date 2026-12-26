@@ -20,9 +20,12 @@
  * 这是雏形：真正的 UI renderer / slot / mesh 图仍需 Host 下发的 bundle。
  */
 
+import { useT } from '../features/i18n-bridge'
+import { WEXORA_CHAT_NS } from '../features/chat/locales'
 import React, { useEffect, useRef, useState } from 'react'
 import ReactDOM from 'react-dom/client'
 import { Context } from '@deepseek-ai/cordis'
+import { ResumableWebApiClient } from './resumable-api-client'
 
 // ---------------------------------------------------------------------------
 // 0. 与客户端 bundle 的全局契约
@@ -139,15 +142,27 @@ export function installWexoraGlobals(info: WexoraConnectionInfo): void {
       __registrations: registrations,
     }
   }
-  // 不要给 __DSH_TRANSPORT__ 写入只有 streamBaseUrl 的对象：
-  // dsh-client-connection 的 apply 会执行 `transport?.createApiClient()`，
-  // 只要 transport 是个没有 createApiClient 的对象就会抛 TypeError，导致
-  // ctx.connection 永远不提供，后续 remote / slots / sessions / uiRenderer
-  // 整条依赖链全部挂起（表现为“等待服务 uiRenderer 超时”）。
-  // served-web 的正确做法是完全不设置它，走 location.origin 的默认载体。
-  // ?host= 跨 origin 场景需要真正的 createApiClient / fetch 替换整个载体，
-  // 否则默认 WebApiClient 固定打 location.origin（可经 vite.config.ts 的 /api 代理）。
-  // info 仍由 resolveConnection() 推导并回传，供装配状态栏展示端点。
+  // C-5：挂上带断线续传的 createApiClient（?since= 游标 + event/gap 全量重建），
+  // 同时提供完整 fetch，保证 connection 的 apply 拿到的是完整载体而不是半残对象
+  // （半残对象会让 createApiClient() 抛错，整条 slots/sessions/uiRenderer 链挂起）。
+  // 宿主若已注入自己的 __DSH_TRANSPORT__（如 worker postMessage 隧道），不覆盖。
+  if (window.__DSH_TRANSPORT__ === undefined) {
+    const base = info.base.replace(/\/+$/, '')
+    const withBase = (input: URL | RequestInfo): URL => {
+      const raw = input instanceof URL ? input.href : String(input)
+      const u = new URL(raw, window.location.origin)
+      const b = new URL(base)
+      u.protocol = b.protocol
+      u.host = b.host
+      u.pathname = b.pathname.replace(/\/+$/, '') + u.pathname
+      return u
+    }
+    window.__DSH_TRANSPORT__ = {
+      createApiClient: () => new ResumableWebApiClient(base),
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) =>
+        globalThis.fetch(input instanceof URL ? withBase(input) : input instanceof Request ? input : withBase(input), init)) as typeof fetch,
+    }
+  }
   // 传了跨 origin 的 host/url 却无法替换 transport 时，明确警告，避免用户
   // 以为真的连上了远程后端、出了问题却往后端排查。
   if (info.raw.length > 0 && info.source !== 'same-origin' && info.base !== window.location.origin) {
@@ -207,11 +222,17 @@ export const CLIENT_PLUGINS: readonly ClientPluginDescriptor[] = [
     inject: ['slots', 'locale', 'connection', 'remote', 'settingsScope'],
     load: () => import('@deepseek-ai/dsh-client-ui-theme/client'),
   },
-  {
-    id: '@deepseek-ai/dsh-client-hmr',
-    inject: ['loader', 'modules'],
-    load: () => import('@deepseek-ai/dsh-client-hmr/client'),
-  },
+  // U-10：HMR 仅在 dev 装配；生产构建 import.meta.env.DEV 被静态替换为 false，
+  // Rollup 死代码消除整段动态 import，dsh-client-hmr 不进生产包、不再周期连 /plugins/events。
+  ...(import.meta.env.DEV
+    ? [
+        {
+          id: '@deepseek-ai/dsh-client-hmr',
+          inject: ['loader', 'modules'],
+          load: () => import('@deepseek-ai/dsh-client-hmr/client'),
+        },
+      ]
+    : []),
   {
     id: '@deepseek-ai/dsh-cordis-client-runner',
     inject: ['remote.dynamic'],
@@ -282,6 +303,7 @@ const S: React.CSSProperties = {
  * 客户端外壳组件。由主会话接入 App.tsx / main.tsx（本子任务无权改动）。
  */
 export function WexoraClientBootstrap(): React.JSX.Element {
+  const tUi = useT(WEXORA_CHAT_NS);
   const [state, setState] = useState<BootState>({ phase: 'booting' })
   const alive = useRef(true)
 
@@ -298,30 +320,28 @@ export function WexoraClientBootstrap(): React.JSX.Element {
     return () => { alive.current = false }
   }, [])
 
-  if (state.phase === 'booting') return <Shell><p style={S}>正在装配 cordis 客户端…</p></Shell>
-  if (state.phase === 'error') return <Shell><p style={{ ...S, color: '#ff9d9d' }}>装配失败：{state.message}</p></Shell>
+  if (state.phase === 'booting') return <Shell><p style={S}>{tUi('bootstrappingCordisClient')}</p></Shell>
+  if (state.phase === 'error') return <Shell><p style={{ ...S, color: '#ff9d9d' }}>{tUi('bootstrapFailed')}{state.message}</p></Shell>
 
   const { connection, loaded, failed, registered } = state.result
   return (
     <Shell>
       <header style={{ marginBottom: 18 }}>
         <h1 style={{ margin: 0, fontSize: 20, fontWeight: 650, color: '#f2f5fa' }}>
-          客户端运行时
-        </h1>
+          {tUi('clientRuntime')}</h1>
         <p style={{ margin: '6px 0 0', color: '#8c98ab' }}>
-          cordis 客户端外壳已渲染 · 当前未连接宿主（离线态）
-        </p>
+          {tUi('cordisClientShellRenderedOffline')}</p>
       </header>
 
-      <Card title="连接推导">
-        <Row label="来源" value={sourceLabel(connection.source)} />
-        <Row label="Host 根" value={connection.base} mono />
+      <Card title={tUi('connectionResolution')}>
+        <Row label={tUi('source')} value={sourceLabel(connection.source)} />
+        <Row label={tUi('hostOrigin')} value={connection.base} mono />
         <Row label="HTTP RPC" value={`POST ${connection.apiBase}/<method>`} mono />
-        <Row label="下行 mux" value={connection.muxUrl} mono />
-        <Row label="下行 host" value={connection.hostEventsUrl} mono />
+        <Row label={tUi('downstreamMux')} value={connection.muxUrl} mono />
+        <Row label={tUi('downstreamHost')} value={connection.hostEventsUrl} mono />
       </Card>
 
-      <Card title={`装配的 client bundle（${loaded.length}/${CLIENT_PLUGINS.length}）`}>
+      <Card title={tUi('loadedClientBundlesP0P1', { p0: (loaded.length), p1: (CLIENT_PLUGINS.length) })}>
         <ol style={{ margin: 0, paddingLeft: 20, color: '#aab6c8' }}>
           {CLIENT_PLUGINS.map((plugin) => {
             const ok = loaded.includes(plugin.id)
@@ -339,15 +359,13 @@ export function WexoraClientBootstrap(): React.JSX.Element {
           })}
         </ol>
         <p style={{ ...S, color: '#6f7c90', marginBottom: 0 }}>
-          模块门面已登记 {registered.length} 个 factory（{registered.join(', ') || '无'}）。
+          {tUi('registeredInModuleFacade')}{' '}{registered.length} {tUi('factories')}{registered.join(', ') || tUi('none')}）。
         </p>
       </Card>
 
-      <Card title="如何连上真正的 host">
+      <Card title={tUi('howToConnectToA')}>
         <p style={{ ...S, marginTop: 0 }}>
-          当前页面没有 <code>window.__DSH_BOOT__</code> / 完整模块系统，所以只渲染外壳，
-          不会加载 UI renderer。请启动宿主后重新打开：
-        </p>
+          {tUi('thisPageDoesNotHave')}{' '}<code>window.__DSH_BOOT__</code> {tUi('soOnlyTheShellIs')}</p>
         <pre style={{
           margin: 0, padding: 12, borderRadius: 8, background: '#111722',
           color: '#c9d6ea', overflowX: 'auto', fontSize: 12,
@@ -359,11 +377,7 @@ dsh web --host 127.0.0.1 --port 8000
 ${window.location.pathname}?host=ws://127.0.0.1:8000`}
         </pre>
         <p style={{ ...S, color: '#6f7c90', marginBottom: 0 }}>
-          协议：unary 走 <code>POST /api/&lt;method&gt;</code>（JSON-RPC 信封），
-          下行走两条只发不收的 WebSocket <code>/api/events.mux</code> 与
-          <code> /api/events.host</code>；就绪要求两条 socket 都打开且
-          <code> host.describe</code> 成功。
-        </p>
+          {tUi('protocolUnaryCallsGoOver')}{' '}<code>POST /api/&lt;method&gt;</code>{tUi('jsonRpcEnvelopesDownstreamUses')}{' '}<code>/api/events.mux</code> {tUi('and')}<code> /api/events.host</code>{tUi('readyRequiresBothSocketsTo')}<code> host.describe</code> {tUi('toSucceed')}</p>
       </Card>
     </Shell>
   )

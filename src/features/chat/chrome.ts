@@ -6,21 +6,21 @@
  *   1. `conversation.session.header.actions` 的模式 chip 兜底 —— Wexora host
  *      不回报会话的 `agentPreset`，框架自带的 AgentPresetLabel 因此不渲染；
  *      这里在缺失时读名册默认预设，按框架的 chip 形态显示（如「默认助手」）。
- *   2. `conversation.session.header.utilities` 的「布局控制组」—— 对齐
- *      dsh 0.2.3「开始」页右上角的三钮组：左栏开关 / 专注模式（全屏）/
- *      右侧面板开关，控制框架侧栏与 `preview` 的「开始」面板。
- *   3. `conversation.view` 的 `agent-bridge` —— 让头部出现「对话 / Agent Bridge」
- *      tabs（0.1.1 只在 View 多于一个时渲染 tabs 行）。
+ *   2. `conversation.session.header.utilities` 的「布局控制组」—— 支线聊天 /
+ *      专注模式（全屏）/ 右侧面板开关。
  *
- * 标题、面包屑、预设 label 与 View 切换仍由框架自己负责。
+ * 不再注册额外的 `conversation.view`（只保留框架默认对话视图，头部不渲染
+ * 「对话 / Agent Bridge」切换行）；标题、面包屑、预设 label 仍由框架负责。
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { AgentBridgeView, HeaderUtilities, ModeChip } from './chrome-components'
-import type { AgentPresetApi } from './chrome-components'
+import { HeaderUtilities, ModeChip , AgentPresetApi } from './chrome-components'
 import type { ConversationLayoutService } from './header-types'
-import { setLocaleBridge, setOpenSessionBridge, setRpcBridge } from './rpc-bridge'
+import { setLocaleBridge, setOpenSessionBridge, setResyncSessionBridge, setRpcBridge, setThemeBridge } from './rpc-bridge'
 import { SystemSection } from './system-section'
+import { translate } from '../i18n-bridge'
+import { WEXORA_CHAT_NS } from './locales'
+import { AppearanceSection } from './appearance-section'
 
 /** cordis 服务依赖（服务名，不是包名）。 */
 export const inject = ['slots', 'layout', 'connection', 'locale', 'sessions'] as const
@@ -36,8 +36,21 @@ export function apply(ctx: Context): void {
   if (rpc !== undefined) {
     setRpcBridge((endpoint, payload) => rpc.call('/api', endpoint, payload))
   }
-  const sessions = ctx.get('sessions') as { open?: (id: string) => void } | undefined
+  const sessions = ctx.get('sessions') as
+    | {
+        open?: (id: string) => void
+        binding?: (id: string) => { session?: { resync?: () => Promise<void> } } | undefined
+      }
+    | undefined
   if (sessions?.open !== undefined) setOpenSessionBridge((id) => sessions.open?.(id))
+  setResyncSessionBridge(async (id) => {
+    await sessions?.binding?.(id)?.session?.resync?.()
+  })
+  // 明 / 暗 / 跟随系统交给官方 theme 运行时（懒取，避免强制 cordis 依赖顺序）。
+  setThemeBridge((mode) => {
+    const theme = ctx.get('theme') as { setTheme?: (id: string) => void } | undefined
+    theme?.setTheme?.(mode)
+  })
   // P5-6：语言运行时切换（框架的 locale 服务支持，不必整页刷新）。
   const locale = ctx.locale as unknown as { setLocale?: (id: string) => void } | undefined
   if (locale?.setLocale !== undefined) {
@@ -76,15 +89,15 @@ export function apply(ctx: Context): void {
     ),
   )
 
-  ctx.slots.inject('conversation.view', () =>
+  // 密度 / 字号 / 代码字体并入官方「通用设置」的 settings.general.item（排在官方外观行 order 10 之后）。
+  ctx.slots.inject('settings.general.item', () =>
     ctx.slots.register(
       {
-        name: 'conversation.view',
-        id: 'agent-bridge',
-        order: 10,
-        label: () => 'Agent Bridge',
+        name: 'settings.general.item',
+        id: 'wexora-appearance',
+        order: 15,
       },
-      AgentBridgeView as never,
+      AppearanceSection as never,
     ),
   )
 
@@ -96,7 +109,7 @@ export function apply(ctx: Context): void {
         name: 'settings.section',
         id: 'system',
         order: 6,
-        label: () => '系统',
+        label: () => translate(WEXORA_CHAT_NS, 'system'),
       },
       SystemSection as never,
     ),

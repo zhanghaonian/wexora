@@ -5,6 +5,8 @@
  * 标题 + 模型 + PTC 模式 chip + 新建会话 / 设置按钮。
  * PTC 模式复用 `session.accessMode.get/set`（与 composer 的访问模式同一份状态）。
  */
+import { useT } from '../i18n-bridge'
+import { WEXORA_CHAT_NS } from './locales'
 import React from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 
@@ -23,9 +25,9 @@ interface ConnectionLike {
 }
 
 const MODE_LABEL: Record<Mode, string> = {
-  'read-only': '仅可查看',
-  'workspace-write': '工作区内修改',
-  'danger-full-access': '完全权限',
+  'read-only': 'readOnly',
+  'workspace-write': 'workspaceWrite',
+  'danger-full-access': 'fullAccess',
 }
 
 const MODE_COLOR: Record<Mode, string> = {
@@ -35,6 +37,7 @@ const MODE_COLOR: Record<Mode, string> = {
 }
 
 export function SessionHeader(props: { ctx: Context }): React.ReactNode {
+  const tUi = useT(WEXORA_CHAT_NS);
   const { ctx } = props
   const sessions = ctx.get('sessions') as unknown as SessionsLike | undefined
   const connection = ctx.get('connection') as unknown as ConnectionLike | undefined
@@ -118,7 +121,7 @@ export function SessionHeader(props: { ctx: Context }): React.ReactNode {
         background: 'var(--wx-bg-base)',
       }}
       role="banner"
-      aria-label="会话头"
+      aria-label={tUi('sessionHeader')}
     >
       <span style={{ fontSize: 13, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 320 }}>
         {title || current}
@@ -129,7 +132,7 @@ export function SessionHeader(props: { ctx: Context }): React.ReactNode {
       <button
         type="button"
         onClick={cycle}
-        aria-label={`访问模式：${MODE_LABEL[mode]}，点击切换`}
+        aria-label={tUi('accessModeP0ClickTo', { p0: tUi(MODE_LABEL[mode]) })}
         style={{
           height: 22,
           padding: '0 8px',
@@ -141,7 +144,7 @@ export function SessionHeader(props: { ctx: Context }): React.ReactNode {
           fontSize: 11,
         }}
       >
-        {MODE_LABEL[mode]}
+        {tUi(MODE_LABEL[mode])}
       </button>
       <span style={{ flex: 1 }} />
       <button
@@ -158,8 +161,7 @@ export function SessionHeader(props: { ctx: Context }): React.ReactNode {
           fontSize: 12,
         }}
       >
-        新建会话
-      </button>
+        {tUi('newChat')}</button>
     </div>
   )
 }

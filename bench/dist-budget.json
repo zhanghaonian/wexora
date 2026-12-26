@@ -1,0 +1,10 @@
+{
+  "winUnpackedMaxMb": 420,
+  "serverNodeModulesMaxMb": 220,
+  "webMaxChunkKb": 900,
+  "lazyChunkCaps": {
+    "vendor-exceljs": 1000
+  },
+  "lazyChunkCapsReason": "exceljs 仅在打开 Excel 预览时动态 import（实测 ~918KB），不进首屏；首屏 index 实测 ~698KB，其余 chunk 一律按 900KB 硬预算。",
+  "e2eFirstPaintMaxMs": 6000
+}

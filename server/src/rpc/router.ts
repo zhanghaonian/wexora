@@ -6,14 +6,41 @@
  * RpcResult。
  */
 import { fromError, ok, RpcFailure } from './protocol.js'
+import { runWithToolTrace } from '../services/toolPermissions.js'
 
 export type MethodHandler = (payload: any, signal?: AbortSignal) => Promise<unknown>
 
 const routes = new Map<string, MethodHandler>()
+const routeSites = new Map<string, string>()
 
-/** 注册一个 unary 方法。 */
+function registrationSite(): string {
+  const lines = new Error().stack?.split('\n') ?? []
+  const frame = lines.find(
+    (line, index) =>
+      index > 1 &&
+      !line.includes('rpc/router.ts') &&
+      !line.includes('rpc\\router.ts') &&
+      !line.includes('rpc/router.js') &&
+      !line.includes('rpc\\router.js'),
+  )
+  return (frame ?? lines[2] ?? 'unknown').trim()
+}
+
+/** 注册一个 unary 方法。E-3：重复注册覆盖时 console.warn 打出两次注册的 file:line，不再静默覆盖。 */
 export function route(method: string, handler: MethodHandler): void {
+  const site = registrationSite()
+  if (routes.has(method)) {
+    console.warn(
+      `[wexora-rpc] duplicate route "${method}": first registered at ${routeSites.get(method) ?? 'unknown'}, overridden at ${site}`,
+    )
+  }
+  routeSites.set(method, site)
   routes.set(method, handler)
+}
+
+/** E-3：返回运行时真实注册的 RPC 方法名列表（供契约门禁读取）。 */
+export function listRoutes(): string[] {
+  return [...routes.keys()]
 }
 
 /** 批量注册。 */
@@ -26,13 +53,13 @@ export function hasMethod(method: string): boolean {
 }
 
 /** 分发一次调用；返回 RpcResult。 */
-export async function dispatch(method: string, payload: unknown, signal?: AbortSignal): Promise<ReturnType<typeof ok>> {
+export async function dispatch(method: string, payload: unknown, signal?: AbortSignal, rpcId?: string | number): Promise<ReturnType<typeof ok>> {
   const handler = routes.get(method)
   if (handler === undefined) {
     return { ok: false, error: { code: 'unknown-method', message: `unknown method "${method}"` } }
   }
   try {
-    return ok(await handler(payload, signal))
+    return ok(await runWithToolTrace(rpcId === undefined ? {} : { rpcId }, () => handler(payload, signal)))
   } catch (error) {
     return fromError(error)
   }

@@ -11,21 +11,67 @@
 
 import React from 'react'
 import './topbar.css'
+import { useT } from '@/features/i18n-bridge'
+import { WEXORA_TOPBAR_NS } from './locales'
 
 export function TopBar(): React.JSX.Element {
+  const t = useT(WEXORA_TOPBAR_NS)
+  const [update, setUpdate] = React.useState<WexoraUpdateState | null>(null)
+
+  React.useEffect(() => {
+    const bridge = window.wexora
+    if (bridge?.getUpdateState === undefined && bridge?.onUpdateState === undefined) return undefined
+    void bridge.getUpdateState?.().then(setUpdate, () => undefined)
+    return bridge.onUpdateState?.(setUpdate)
+  }, [])
+
   const openMenu = (name: 'application' | 'edit', event: React.MouseEvent): void => {
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
     // 主进程菜单弹出失败（窗口已销毁等）不应变成未处理的 rejection。
     void window.wexora?.openMenu(name, rect.left, rect.bottom).catch(() => undefined)
   }
 
+  const phase = update?.phase
+  const showPill = phase === 'available' || phase === 'downloading' || phase === 'downloaded'
+  const pillText = phase === 'available'
+    ? t('updateAvailable', { version: update?.version ?? '' })
+    : phase === 'downloading'
+      ? t('updateDownloading', { percent: Math.round(update?.percent ?? 0) })
+      : t('updateReady')
+
+  const onPillClick = (): void => {
+    const bridge = window.wexora
+    if (bridge === undefined) return
+    if (phase === 'downloaded') {
+      void bridge.installUpdate().then(setUpdate, () => undefined)
+      return
+    }
+    if (bridge.openSettings !== undefined) {
+      void bridge.openSettings('system').catch(() => undefined)
+    } else {
+      void bridge.command('check-update').catch(() => undefined)
+    }
+  }
+
   return (
     <div style={{ flex: 'none' }}>
       <div className="wx-topbar">
         <div className="wx-topbar__drag">
-          <BarButton label="应用" onClick={(e) => void openMenu('application', e)} />
-          <BarButton label="编辑" onClick={(e) => void openMenu('edit', e)} />
+          <BarButton label={t('appMenu')} onClick={(e) => void openMenu('application', e)} />
+          <BarButton label={t('editMenu')} onClick={(e) => void openMenu('edit', e)} />
         </div>
+        {showPill ? (
+          <button
+            type="button"
+            className="wx-topbar__update"
+            data-phase={phase}
+            title={phase === 'downloaded' ? t('updateReady') : t('appMenu')}
+            onClick={onPillClick}
+          >
+            <span className="wx-topbar__updateDot" aria-hidden="true" />
+            {pillText}
+          </button>
+        ) : null}
       </div>
     </div>
   )

@@ -26,7 +26,7 @@ export interface ToolLike {
   inputSchema: Record<string, unknown>
 }
 
-export type ContextKind = 'system' | 'tools' | 'history' | 'user'
+export type ContextKind = 'system' | 'tools' | 'history' | 'user' | 'memory'
 
 export interface ContextBreakdown {
   kind: ContextKind
@@ -101,21 +101,26 @@ export interface BuildContextUsageInput {
   tools: readonly ToolLike[]
   model: string
   window: number
+  /** X-9：已包含在 system 内的记忆提示文本，拆出为独立 memory 分项（不重复计入总量）。 */
+  memory?: string
   /** 自动压缩线比例；默认 0.8。 */
   compactRatio?: number
 }
 
 /** 组装一次请求的上下文用量。 */
 export function buildContextUsage(input: BuildContextUsageInput): ContextUsage {
-  const systemTokens = estimateTokens(input.system)
+  const totalSystemTokens = estimateTokens(input.system)
+  const memoryTokens = input.memory !== undefined ? Math.min(totalSystemTokens, estimateTokens(input.memory)) : 0
+  const systemTokens = totalSystemTokens - memoryTokens
   const toolsTokens = estimateTools(input.tools)
   const historyTokens = estimateMessages(input.history)
   const userTokens = estimateTokens(input.userText)
-  const usedTokens = systemTokens + toolsTokens + historyTokens + userTokens
+  const usedTokens = systemTokens + memoryTokens + toolsTokens + historyTokens + userTokens
   const ratio = input.compactRatio ?? 0.8
   const compactAt = Math.max(1_000, Math.floor(input.window * ratio))
   const breakdown: ContextBreakdown[] = ([
     { kind: 'system', tokens: systemTokens },
+    ...(input.memory !== undefined ? [{ kind: 'memory' as const, tokens: memoryTokens }] : []),
     { kind: 'tools', tokens: toolsTokens },
     { kind: 'history', tokens: historyTokens },
     { kind: 'user', tokens: userTokens },

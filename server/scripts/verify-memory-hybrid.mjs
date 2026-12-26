@@ -8,14 +8,14 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SERVER_ROOT = path.resolve(HERE, '..')
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wexora-memory-hybrid-'))
 process.env.WEXORA_SERVER_DATA = tmp
 
-const { MemoryService } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'memory.js'))
+const { MemoryService } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'memory.js')).href)
 const memory = new MemoryService()
 
 const ts = memory.remember({
@@ -32,7 +32,7 @@ function check(name, ok, detail = '') {
 }
 
 const byKeyword = memory.retrieve({ text: '后端用什么语言' })
-check('关键词召回 TypeScript 偏好', byKeyword.items.some((item) => item.id === ts.id), JSON.stringify(byKeyword.items.map((item) => item.text)))
+check('关键词召回 TypeScript 偏好', byKeyword.facts.some((item) => item.id === ts.id), JSON.stringify(byKeyword.facts.map((item) => item.text)))
 
 const profile = memory.profile()
 check('偏好画像包含 preference', profile.facts.some((item) => item.id === ts.id), JSON.stringify(profile.facts.map((item) => item.text)))
@@ -45,7 +45,7 @@ check('导入幂等（去重）', imported.imported >= 1, `imported=${imported.i
 const doc = memory.ingestDocument('架构说明', '后端使用 TypeScript。\n\n前端使用 React。\n\n部署使用 Windows。', 'ws-test')
 check('文档 ingest 切块', doc.chunks >= 1, `chunks=${doc.chunks}`)
 const docSearch = memory.retrieve({ text: '前端使用什么', workspaceId: 'ws-test' })
-check('文档可被检索', docSearch.items.length >= 1, JSON.stringify(docSearch.items.map((item) => item.text)))
+check('文档可被检索', docSearch.facts.length >= 1, JSON.stringify(docSearch.facts.map((item) => item.text)))
 
 const repo = path.join(tmp, 'repo')
 fs.mkdirSync(repo, { recursive: true })
@@ -53,7 +53,7 @@ fs.writeFileSync(path.join(repo, 'README.md'), '这个项目使用 TypeScript �
 const indexed = memory.indexWorkspace(repo)
 check('仓库索引有文件', indexed.files >= 1, JSON.stringify(indexed))
 const repoSearch = memory.retrieve({ text: '项目使用什么技术', workspaceId: repo })
-check('仓库索引可检索', repoSearch.items.length >= 1, JSON.stringify(repoSearch.items.map((item) => item.text)))
+check('仓库索引可检索', repoSearch.facts.length >= 1, JSON.stringify(repoSearch.facts.map((item) => item.text)))
 
 const extracted = memory.extractFromTranscript([
   { role: 'user', content: '以后请始终使用 pnpm，不要用 npm。' },

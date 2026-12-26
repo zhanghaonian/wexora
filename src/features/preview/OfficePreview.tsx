@@ -8,9 +8,12 @@
  * 第三方库按需动态 import，不进首屏包。
  */
 
+import { translate , useT } from '../i18n-bridge'
+import { WEXORA_PREVIEW_NS } from './locales'
 import React, { useEffect, useRef, useState } from 'react'
 import * as P from '@deepseek-ai/dsh-client-ui-primitives'
 import { callPreviewRpc } from './rpc'
+import { SortableTable } from './table-tools'
 
 interface BytesResult {
   path: string
@@ -40,10 +43,10 @@ function isOle2(bytes: Uint8Array): boolean {
 
 /** 旧版 Office 的友好提示（docx-preview / exceljs / pptx-preview 都只吃 OOXML）。 */
 function legacyMessage(ext: string): string {
-  if (ext === 'doc') return '旧版 .doc 文档暂不支持在线预览，请在应用中打开。'
-  if (ext === 'xls') return '旧版 .xls 表格暂不支持在线预览，请在应用中打开。'
-  if (ext === 'ppt') return '旧版 .ppt 演示文稿暂不支持在线预览，请在应用中打开。'
-  return '该 Office 文件暂不支持在线预览，请在应用中打开。'
+  if (ext === 'doc') return translate(WEXORA_PREVIEW_NS, 'legacyDocFilesAreNot')
+  if (ext === 'xls') return translate(WEXORA_PREVIEW_NS, 'legacyXlsSpreadsheetsAreNot')
+  if (ext === 'ppt') return translate(WEXORA_PREVIEW_NS, 'legacyPptPresentationsAreNot')
+  return translate(WEXORA_PREVIEW_NS, 'thisOfficeFileFormatIs')
 }
 
 export interface OfficePreviewProps {
@@ -54,13 +57,15 @@ export interface OfficePreviewProps {
 }
 
 export function OfficePreview({ path, sessionId, ext }: OfficePreviewProps): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   if (ext === 'docx' || ext === 'doc') return <DocxPreview path={path} sessionId={sessionId} />
   if (ext === 'pptx' || ext === 'ppt') return <PptxPreview path={path} sessionId={sessionId} />
   if (ext === 'xlsx' || ext === 'xls') return <ExcelPreview path={path} sessionId={sessionId} />
-  return <div style={loadingStyle}>不支持的办公格式</div>
+  return <div style={loadingStyle}>{tUi('unsupportedOfficeFormat')}</div>
 }
 
 function DocxPreview({ path, sessionId }: { path: string; sessionId?: string }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const hostRef = useRef<HTMLDivElement | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
@@ -136,7 +141,7 @@ function DocxPreview({ path, sessionId }: { path: string; sessionId?: string }):
       <div ref={hostRef} style={{ width: '100%', height: '100%', overflow: 'auto' }} />
       {loading && (
         <div style={officeOverlayStyle}>
-          <Loading label="正在解析 Word 文档…" />
+          <Loading label={tUi('parsingWordDocument')} />
         </div>
       )}
       {error !== null && (
@@ -149,6 +154,7 @@ function DocxPreview({ path, sessionId }: { path: string; sessionId?: string }):
 }
 
 function PptxPreview({ path, sessionId }: { path: string; sessionId?: string }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const hostRef = useRef<HTMLDivElement | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
@@ -194,7 +200,7 @@ function PptxPreview({ path, sessionId }: { path: string; sessionId?: string }):
       <div ref={hostRef} style={{ width: '100%', height: '100%', overflow: 'hidden' }} />
       {loading && (
         <div style={officeOverlayStyle}>
-          <Loading label="正在解析演示文稿…" />
+          <Loading label={tUi('parsingPresentation')} />
         </div>
       )}
       {error !== null && (
@@ -215,6 +221,7 @@ interface SheetData {
 const EXCEL_MAX_ROWS = 500
 
 function ExcelPreview({ path, sessionId }: { path: string; sessionId?: string }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const [sheets, setSheets] = useState<SheetData[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [active, setActive] = useState(0)
@@ -266,7 +273,7 @@ function ExcelPreview({ path, sessionId }: { path: string; sessionId?: string })
   }, [path, sessionId])
 
   if (error !== null) return <Failed error={error} />
-  if (sheets === null) return <Loading label="正在解析表格…" />
+  if (sheets === null) return <Loading label={tUi('parsingSpreadsheet')} />
   if (sheets.length === 0) return <Failed error="工作簿里没有工作表" />
   const sheet = sheets[Math.min(active, sheets.length - 1)]
 
@@ -286,20 +293,16 @@ function ExcelPreview({ path, sessionId }: { path: string; sessionId?: string })
           ))}
         </div>
       )}
-      <div style={{ flex: 1, minHeight: 0, overflow: 'auto', background: '#fff' }}>
-        <table style={excelTableStyle}>
-          <tbody>
-            {sheet.rows.map((row, rowIndex) => (
-              <tr key={rowIndex}>
-                {row.map((cell, cellIndex) => (
-                  <td key={cellIndex} style={excelCellStyle}>{cell}</td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <div style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+        <SortableTable
+          rows={sheet.rows as string[][]}
+          headerFirst={false}
+          allowHeaderToggle
+          initialPageSize={500}
+          exportName={sheet.name}
+        />
         {sheet.truncated && (
-          <div style={{ padding: 8, color: '#666', fontSize: 12 }}>仅显示前 {EXCEL_MAX_ROWS} 行</div>
+          <div style={{ flex: 'none', padding: '4px 10px', color: '#888', fontSize: 12 }}>{tUi('loadedFirst')}{' '}{EXCEL_MAX_ROWS} {tUi('rowsCanSortExportThe')}</div>
         )}
       </div>
     </div>
@@ -309,16 +312,17 @@ function ExcelPreview({ path, sessionId }: { path: string; sessionId?: string })
 function Loading({ label }: { label: string }): React.JSX.Element {
   return (
     <div style={loadingStyle}>
-      <P.StateDot size={28} />
+      <P.StateDot state="ongoing" size={28} />
       <div style={{ fontSize: 12, color: 'var(--wx-label-tertiary)' }}>{label}</div>
     </div>
   )
 }
 
 function Failed({ error }: { error: string }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   return (
     <div style={loadingStyle}>
-      <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--wx-label-primary)' }}>解析失败</div>
+      <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--wx-label-primary)' }}>{tUi('parseFailed')}</div>
       <div style={{ fontSize: 12, color: 'var(--wx-label-tertiary)' }}>{error}</div>
     </div>
   )

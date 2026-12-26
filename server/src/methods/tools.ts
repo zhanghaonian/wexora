@@ -56,7 +56,7 @@ import {
 } from '../services/toolPermissions.js'
 import { RpcFailure } from '../rpc/protocol.js'
 import { auditLog } from '../services/audit.js'
-import { listToolStats, resetToolStats, toolHealth } from '../services/toolStats.js'
+import { listToolStats, listToolTokenUsage, resetToolStats, toolHealth } from '../services/toolStats.js'
 import {
   circuitSnapshot,
   getRetryConfig,
@@ -86,10 +86,11 @@ import {
 } from '../services/toolMacros.js'
 import {
   createCustomTool,
+  customToolDefinitions,
   listCustomTools,
   removeCustomTool,
-  runCustomTool,
 } from '../services/customTools.js'
+import { runWithAccessModeSession, type PermissionCategory } from '../services/toolPermissions.js'
 import { registerMethods, type MethodHandler } from '../rpc/router.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 
@@ -262,6 +263,12 @@ export function registerToolMethods(deps: ToolMethodDeps): string[] {
 
     // ---------------------------------------------------------- 工具统计
     'toolStats.list': async () => ({ stats: listToolStats() }),
+    // X-6：按工具聚合的结果 token 排行（含 Top sessions）。
+    'tool.tokenUsage': async (payload) => {
+      const limit = Number((payload as { limit?: unknown } | null)?.limit ?? 10)
+      const rows = listToolTokenUsage(Number.isFinite(limit) ? limit : 10)
+      return { tools: rows, items: rows }
+    },
     'toolStats.health': async () => toolHealth(),
     'toolStats.reset': async () => ({ reset: resetToolStats() }),
     'toolStats.circuits': async () => ({ circuits: circuitSnapshot() }),
@@ -437,27 +444,44 @@ export function registerToolMethods(deps: ToolMethodDeps): string[] {
     'customTool.list': async () => ({ tools: listCustomTools() }),
     'customTool.create': async (payload) => {
       const record = (payload ?? {}) as Record<string, unknown>
-      const tool = createCustomTool({
-        name: String(record.name ?? ''),
-        ...(typeof record.description === 'string' ? { description: record.description } : {}),
-        ...(typeof record.method === 'string' ? { method: record.method } : {}),
-        url: String(record.url ?? ''),
-        ...(record.headers !== null && typeof record.headers === 'object'
-          ? { headers: Object.fromEntries(Object.entries(record.headers as Record<string, unknown>).map(([key, value]) => [key, String(value)])) }
-          : {}),
-        ...(typeof record.bodyTemplate === 'string' ? { bodyTemplate: record.bodyTemplate } : {}),
-        ...(record.inputSchema !== null && typeof record.inputSchema === 'object'
-          ? { inputSchema: record.inputSchema as Record<string, unknown> }
-          : {}),
-      })
-      return { tool }
+      const category = typeof record.category === 'string' ? record.category.trim() : undefined
+      if (category !== undefined && !['read', 'write', 'exec', 'network', 'meta'].includes(category)) {
+        throw new RpcFailure('bad-request', `invalid category "${category}"`, { issues: ['invalid category'] })
+      }
+      try {
+        const tool = createCustomTool({
+          name: String(record.name ?? ''),
+          ...(typeof record.description === 'string' ? { description: record.description } : {}),
+          ...(typeof record.method === 'string' ? { method: record.method } : {}),
+          url: String(record.url ?? ''),
+          ...(record.headers !== null && typeof record.headers === 'object'
+            ? { headers: Object.fromEntries(Object.entries(record.headers as Record<string, unknown>).map(([key, value]) => [key, String(value)])) }
+            : {}),
+          ...(typeof record.bodyTemplate === 'string' ? { bodyTemplate: record.bodyTemplate } : {}),
+          ...(record.inputSchema !== null && typeof record.inputSchema === 'object'
+            ? { inputSchema: record.inputSchema as Record<string, unknown> }
+            : {}),
+          ...(category !== undefined ? { category: category as PermissionCategory } : {}),
+        })
+        // 确保 RPC 创建后立即可经 registry.run（含审批 / 只读闸门）调用。
+        if (!tools.has(tool.name)) {
+          const def = customToolDefinitions().find((item) => item.name === tool.name)
+          if (def !== undefined) tools.register(def)
+        }
+        return { tool }
+      } catch (error) {
+        throw new RpcFailure('bad-request', error instanceof Error ? error.message : String(error), { issues: [String(error)] })
+      }
     },
     'customTool.remove': async (payload) => {
       const id = (payload as { id?: unknown } | null)?.id
       if (typeof id !== 'string' || id.trim().length === 0) {
         throw new RpcFailure('bad-request', 'id is required', { issues: ['id is required'] })
       }
-      return { removed: removeCustomTool(id.trim()) }
+      const removedTool = listCustomTools().find((item) => item.id === id.trim())
+      const removed = removeCustomTool(id.trim())
+      if (removed && removedTool !== undefined) tools.unregister(removedTool.name)
+      return { removed }
     },
     'customTool.run': async (payload) => {
       const record = (payload ?? {}) as Record<string, unknown>
@@ -465,7 +489,24 @@ export function registerToolMethods(deps: ToolMethodDeps): string[] {
       if (id.trim().length === 0) {
         throw new RpcFailure('bad-request', 'id is required', { issues: ['id is required'] })
       }
-      return runCustomTool(id.trim(), (record.args ?? {}) as Record<string, unknown>)
+      const custom = listCustomTools().find((item) => item.id === id.trim() || item.name === id.trim())
+      if (custom === undefined) {
+        throw new RpcFailure('bad-request', `custom tool not found: ${id}`, { issues: ['custom tool not found'] })
+      }
+      // T-10：不再直调 runCustomTool 绕过闸门；统一走 ToolRegistry.run 过
+      // 参数校验、会话访问模式（read-only / plan-mode）、权限规则与人工审批。
+      if (!tools.has(custom.name)) {
+        const def = customToolDefinitions().find((item) => item.name === custom.name)
+        if (def !== undefined) tools.register(def)
+      }
+      const args = (record.args ?? {}) as Record<string, unknown>
+      const sessionId = typeof record.sessionId === 'string' && record.sessionId.trim().length > 0
+        ? record.sessionId.trim()
+        : undefined
+      if (sessionId !== undefined) {
+        return runWithAccessModeSession(sessionId, () => tools.run(custom.name, args, { sessionId }))
+      }
+      return tools.run(custom.name, args)
     },
 
     // ---------------------------------------------------------- 参数级规则

@@ -18,6 +18,9 @@ import type { TaskService, TaskItem, TaskStatus } from '../services/tasks.js'
 import { registerMethods } from '../rpc/router.js'
 import { RpcFailure } from '../rpc/protocol.js'
 import { auditLog } from '../services/audit.js'
+import { setPermissionRule, suggestPermissionRule, serializePermissionRules } from '../services/toolPermissions.js'
+import { dataFile } from '../store/paths.js'
+import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 
 export interface AgentExtrasDeps {
   goals: GoalService
@@ -89,6 +92,26 @@ function optionalItems(payload: unknown, key: string): unknown[] | undefined {
 
 export function registerAgentExtrasMethods(deps: AgentExtrasDeps): void {
   const { goals, plans, tasks } = deps
+
+  // B2：审批卡「总是允许（所有会话）」持久化规则钩子——写入内存规则表并原子落盘 tool-rules.json，
+  // 启动时 registerToolMethods 的 restore() 会自动恢复同一份文件。
+  plans.setPersistentAllowHook((suggestion) => {
+    setPermissionRule({
+      tool: suggestion.tool,
+      effect: 'allow',
+      pattern: suggestion.pattern,
+      field: suggestion.field,
+      reason: suggestion.reason,
+    })
+    safeAtomicWriteFileSync(dataFile('tool-rules.json'), serializePermissionRules(), 'tool-rules')
+    auditLog.record({
+      type: 'permission.rule-set',
+      actor: 'user',
+      target: `${suggestion.tool}:allow`,
+      outcome: 'ok',
+      data: { source: 'approval-card-always', pattern: suggestion.pattern, field: suggestion.field },
+    })
+  })
 
   registerMethods({
     // ---------------------------------------------------------- goal（读面）
@@ -242,6 +265,33 @@ export function registerAgentExtrasMethods(deps: AgentExtrasDeps): void {
     'approval.cancel': async (payload) => {
       const sessionId = sessionIdOf(payload)
       return plans.cancelApproval(sessionId, optionalString(payload, 'approvalId') ?? '')
+    },
+
+    // B2：审批卡预览「总是允许同类」会生成的规则文案（只读，不执行、不改规则表）。
+    'approval.rulePreview': async (payload) => {
+      const obj = payload !== null && typeof payload === 'object' ? (payload as Record<string, unknown>) : {}
+      const approvalId = typeof obj.approvalId === 'string' ? obj.approvalId : undefined
+      const sessionId = typeof obj.sessionId === 'string' ? obj.sessionId : undefined
+      let toolName = typeof obj.toolName === 'string' ? obj.toolName : ''
+      let args: Record<string, unknown> | undefined =
+        obj.arguments !== null && typeof obj.arguments === 'object' && !Array.isArray(obj.arguments)
+          ? (obj.arguments as Record<string, unknown>)
+          : undefined
+      if (approvalId !== undefined && sessionId !== undefined) {
+        const found = plans.pendingApprovals(sessionId).find((a) => a.approvalId === approvalId)
+        if (found !== undefined) {
+          toolName = found.toolName
+          if (args === undefined) args = found.arguments
+        }
+      }
+      if (toolName.trim().length === 0) {
+        throw new RpcFailure('bad-request', 'toolName is required', { issues: ['toolName is required'] })
+      }
+      const suggestion = suggestPermissionRule(toolName.trim(), args, 'allow') ?? null
+      return {
+        suggestion,
+        label: suggestion === null ? '' : `${suggestion.tool} · ${suggestion.reason}`,
+      }
     },
 
     // ---------------------------------------------------------- task

@@ -43,6 +43,11 @@ export const AGENT_API_NAMESPACES = {
     approve: 'plan.approve',
     reject: 'plan.reject',
     cancel: 'plan.cancel',
+    dag: 'plan.dag',
+    checkpoint: 'plan.checkpoint',
+    answerCheckpoint: 'plan.answerCheckpoint',
+    reviewContext: 'plan.reviewContext',
+    reviewSave: 'plan.reviewSave',
   },
   /** 任务：计划下的可勾选工作项（tasks 域，后端 `agentExtras.ts`）。 */
   tasks: {
@@ -59,6 +64,14 @@ export const AGENT_API_NAMESPACES = {
     list: 'tool.list',
     get: 'tool.get',
     setEnabled: 'tool.setEnabled',
+    groups: 'tool.groups',
+    dryRun: 'tool.dryRun',
+    diff: 'tool.diff',
+    customCreate: 'customTool.create',
+    customList: 'customTool.list',
+    customRemove: 'customTool.remove',
+    customRun: 'customTool.run',
+    tokenUsage: 'tool.tokenUsage',
   },
   /** 工具权限：按工具的授权档位（toolPermissions 域，后端 `methods/tools.ts`）。 */
   toolPermissions: {
@@ -67,6 +80,12 @@ export const AGENT_API_NAMESPACES = {
     set: 'toolPermission.set',
     reset: 'toolPermission.reset',
     describe: 'toolPermission.describe',
+    templates: 'toolPermission.templates',
+    applyTemplate: 'toolPermission.applyTemplate',
+    listRules: 'toolPermission.listRules',
+    setRule: 'toolPermission.setRule',
+    suggestRule: 'toolPermission.suggestRule',
+    removeRule: 'toolPermission.removeRule',
   },
   /** 网络出站策略（networkPolicy 域，后端 `methods/tools.ts`）。 */
   networkPolicy: {
@@ -84,6 +103,19 @@ export const AGENT_API_NAMESPACES = {
     prompt: 'memory.prompt',
     sessionState: 'memory.sessionState',
     resetStats: 'memory.resetStats',
+    stats: 'memory.stats',
+    merge: 'memory.merge',
+    split: 'memory.split',
+    promote: 'memory.promote',
+    audit: 'memory.audit',
+    prune: 'memory.prune',
+    export: 'memory.export',
+    import: 'memory.import',
+    profile: 'memory.profile',
+    extract: 'memory.extract',
+    ingestDocument: 'memory.ingestDocument',
+    ingestFile: 'memory.ingestFile',
+    indexWorkspace: 'memory.indexWorkspace',
   },
 } as const
 

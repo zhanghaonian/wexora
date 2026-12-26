@@ -16,7 +16,7 @@ jobs:
   test:
     name: 静态检查 + 单测 + 验证脚本
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -27,6 +27,8 @@ jobs:
 
       - name: 安装依赖
         run: npm ci
+      - name: 构建后端（RPC 运行期路由契约检查依赖 dist）
+        run: npm run build:server
 
       - name: 静态检查（分层边界 / 协议兼容 / 依赖闭包 / 类型）
         run: npm run check
@@ -37,35 +39,33 @@ jobs:
       - name: 单元测试 + 覆盖率
         run: npm run test:coverage
 
-      - name: 后端验证脚本
-        working-directory: server
-        run: |
-          node scripts/verify-tools.mjs
-          node scripts/verify-agent-extras.mjs
-          node scripts/verify-audit-chain.mjs
-          node scripts/verify-git.mjs
-          node scripts/verify-tool-sandbox.mjs
-          node scripts/verify-p1-protocols.mjs
-          node scripts/verify-p1-session.mjs
-          node scripts/verify-p2-tools.mjs
-          node scripts/verify-p2-mcp.mjs
-          node scripts/verify-p4.mjs
+      # E-5：聚合 + 逐文件阈值之外再卡一层增量基线（降幅 > 5 个百分点即失败）。
+      - name: 增量覆盖率门禁
+        run: npm run verify:coverage-incremental
 
-      - name: Agent P0-P6 验证（先构建 server）
+      # E-4：三套验证体系（scripts/verify-*.mjs、server/scripts/verify*.mjs、vitest）
+      # 统一到 server/scripts/manifest.mjs 这一份清单，由 scripts/run-verify.mjs 从清单
+      # 生成执行计划并并行执行。以前这里手写 10 行、下面再手写 7 行 agent-p*:verify，
+      # 与 package.json 的 verify:all 三处各自漂移——verify-llm-retry /
+      # verify-llm-timeout / verify-subagent-lifecycle 就是这么写成孤儿、从没被跑过的。
+      # runner 跑之前先做双向覆盖校验：磁盘上有而清单里没有（漏注册）、或清单里有而磁盘上
+      # 没有（幽灵登记），一律 exit 2。隔离项（state: quarantined）照跑照报但不计入退出码。
+      - name: 验证入口全量（单一 manifest + 并行）
         run: |
           npm run build:server
-          npm run agent-p0:verify
-          npm run agent-p1:verify
-          npm run agent-p2:verify
-          npm run agent-p3:verify
-          npm run agent-p4:verify
-          npm run agent-p5:verify
-          npm run agent-p6:verify
+          npm run verify:all
 
       - name: 前端构建（冒烟）
         run: npm run build:web
+        env:
+          WEXORA_CHUNK_WARNING_LIMIT_KB: '900'
 
-      # P5-7：每次 PR 输出启动耗时对比。基线 3000ms，超过即失败。
+      # E-7：chunkSizeWarningLimit 只是警告，真正的硬预算在这里（最大 chunk ≤ 900KB，
+      # exceljs 等按需懒加载库在 bench/dist-budget.json 有显式豁免上限）。
+      - name: 前端产物体积门禁
+        run: npm run verify:web-budget
+
+      # E-7：每次 PR 冷/热分离实测启动耗时，与入库基线 bench/startup-baseline.json 对比（容差 1.25）。
       - name: 启动性能基线
         run: |
           npm run build:server
@@ -93,11 +93,35 @@ jobs:
       - name: 构建
         run: npm run build
 
-      - name: 目录打包（不签名）
-        run: npm run pack
+      # U-2：在一次性 GitHub 托管 runner 上把自签公钥导入 LocalMachine\Root / TrustedPublisher，
+      # 设 WEXORA_REQUIRE_SIGNED=1 让 afterSign 与 verify:signature 真正阻断坏签名；
+      # 不在用户机器上执行任何证书导入。-SkipReleaseGate 仅用于打包冒烟（无 live-eval 证据），
+      # 发布链 release.yml / 正式 dist:publish 从不跳过 strict 门禁。
+      - name: 目录打包（CI 临时 runner 强制签名与验签）
+        shell: pwsh
+        env:
+          WEXORA_REQUIRE_SIGNED: '1'
+        run: |
+          $pfx = & ./scripts/ensure-signing-cert.ps1 | Select-Object -Last 1
+          $pw = ConvertTo-SecureString -String "wexora" -AsPlainText -Force
+          $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, $pw)
+          $cer = Join-Path $env:RUNNER_TEMP "wexora-ci.cer"
+          [IO.File]::WriteAllBytes($cer, $cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+          Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+          npm run pack -- -SkipReleaseGate
 
-      - name: 发布包自检
-        run: npm run verify:dist
+      - name: 主程序签名校验（launcher 与 core 双验）
+        run: npm run verify:signature
+
+      - name: 发布包自检（含体积预算）
+        run: npm run verify:dist -- --budget
+
+      # E-7：端到端启动（进程启动 → 壳 ready → 首屏 first-paint），不是只测后端 RPC。
+      - name: 端到端启动性能门禁
+        run: npm run bench:startup-e2e -- --check-budget
+        env:
+          WEXORA_E2E_TIMEOUT_MS: '90000'
 
       - uses: actions/upload-artifact@v4
         with:

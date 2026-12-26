@@ -7,18 +7,23 @@
  *   - 快捷动作：在系统浏览器打开工作区、打开会话工作区目录。
  */
 
-import { useCallback, useEffect, useState } from 'react'
+import { useT } from '../i18n-bridge'
+import { WEXORA_PREVIEW_NS } from './locales'
+import React, { useCallback, useEffect, useState } from 'react'
 import { callPreviewRpc } from './rpc'
 import {
   openBrowserTab,
+  openChangesTab,
   openDeliverablesTab,
   openFilesTab,
+  openOutlineTab,
   openTerminalTab,
 } from './right-panel-store'
 
 interface ToolEntry {
   title: string
   description: string
+  icon: React.JSX.Element
   action: () => void
 }
 
@@ -33,11 +38,11 @@ interface JobRow {
 }
 
 const STATUS_LABEL: Record<string, string> = {
-  running: '运行中',
-  finished: '已完成',
-  failed: '失败',
-  stopped: '已停止',
-  timeout: '超时',
+  running: 'running2',
+  finished: 'completed',
+  failed: 'failed',
+  stopped: 'stopped',
+  timeout: 'timedOut',
 }
 
 function formatTime(seconds: number): string {
@@ -47,6 +52,7 @@ function formatTime(seconds: number): string {
 
 /** 后台任务面板：列出 agent 起的后台命令，可看输出 / 停止。 */
 function JobsPanel(): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const [jobs, setJobs] = useState<JobRow[] | null>(null)
   const [error, setError] = useState('')
   const [output, setOutput] = useState<{ id: string; text: string } | null>(null)
@@ -86,16 +92,15 @@ function JobsPanel(): React.JSX.Element {
   return (
     <div className="wxrp-toolsSection">
       <div className="wxrp-toolsSectionHead">
-        <span className="wxrp-toolsSectionTitle">后台任务</span>
+        <span className="wxrp-toolsSectionTitle">{tUi('backgroundJobs')}</span>
         <button type="button" className="wxrp-termRun" disabled={busy} onClick={() => void load()}>
-          刷新
-        </button>
+          {tUi('refresh')}</button>
       </div>
       {error.length > 0 && <p className="wxrp-termHint" style={{ color: 'var(--wx-error)' }}>{error}</p>}
       {jobs === null ? (
-        <div className="wxrp-filesEmpty">正在读取后台任务…</div>
+        <div className="wxrp-filesEmpty">{tUi('loadingBackgroundJobs')}</div>
       ) : jobs.length === 0 ? (
-        <div className="wxrp-filesEmpty">还没有后台任务</div>
+        <div className="wxrp-filesEmpty">{tUi('noBackgroundJobsYet')}</div>
       ) : (
         <div className="wxrp-toolsList">
           {jobs.map((job) => (
@@ -107,17 +112,15 @@ function JobsPanel(): React.JSX.Element {
                 {job.name || job.id}
               </span>
               <span className="wxrp-fileMeta">
-                {STATUS_LABEL[job.status] ?? job.status}
+                {STATUS_LABEL[job.status] ? tUi(STATUS_LABEL[job.status]) : job.status}
                 {job.exit_code !== null ? ` · 退出码 ${job.exit_code}` : ''}
                 {formatTime(job.finished_at).length > 0 ? ` · ${formatTime(job.finished_at)}` : ''}
               </span>
               <button type="button" className="wxrp-termRun" disabled={busy} onClick={() => showOutput(job.id)}>
-                输出
-              </button>
+                {tUi('output')}</button>
               {job.status === 'running' && (
                 <button type="button" className="wxrp-termRun" disabled={busy} onClick={() => stop(job.id)}>
-                  停止
-                </button>
+                  {tUi('stop')}</button>
               )}
             </div>
           ))}
@@ -126,10 +129,9 @@ function JobsPanel(): React.JSX.Element {
       {output !== null && (
         <div className="wxrp-toolsOutput">
           <div className="wxrp-toolsSectionHead">
-            <span className="wxrp-toolsSectionTitle">输出 · {output.id}</span>
+            <span className="wxrp-toolsSectionTitle">{tUi('output2')}{' '}{output.id}</span>
             <button type="button" className="wxrp-termRun" onClick={() => setOutput(null)}>
-              收起
-            </button>
+              {tUi('collapse2')}</button>
           </div>
           <pre className="wxrp-toolsPre">{output.text}</pre>
         </div>
@@ -139,25 +141,42 @@ function JobsPanel(): React.JSX.Element {
 }
 
 export function ToolsTab({ sessionId }: { sessionId?: string }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const panelEntries: ToolEntry[] = [
     {
-      title: '工作区文件',
-      description: '浏览会话工作区的文件',
+      title: tUi('workspaceFiles'),
+      description: tUi('browseFilesInTheSession'),
+      icon: <FolderToolIcon />,
       action: () => openFilesTab(sessionId),
     },
     {
-      title: '交付物',
-      description: '本会话产出的文件汇总',
+      title: tUi('deliverables'),
+      description: tUi('summaryOfFilesProducedIn'),
+      icon: <DeliverToolIcon />,
       action: () => openDeliverablesTab(sessionId),
     },
     {
-      title: '终端',
-      description: '在会话工作区运行命令（cmd / PowerShell）',
+      title: tUi('conversationOutline'),
+      description: tUi('jumpToPromptsAndView'),
+      icon: <OutlineToolIcon />,
+      action: () => openOutlineTab(sessionId),
+    },
+    {
+      title: tUi('changesReviewTitle'),
+      description: tUi('changesReviewDesc'),
+      icon: <DiffToolIcon />,
+      action: () => openChangesTab(sessionId),
+    },
+    {
+      title: tUi('terminal'),
+      description: tUi('runCommandsInSessionWorkspace'),
+      icon: <JobIcon />,
       action: () => openTerminalTab(sessionId),
     },
     {
-      title: '浏览器',
-      description: '在面板内浏览网页',
+      title: tUi('browser'),
+      description: tUi('browseWebPagesInsideThe'),
+      icon: <GlobeToolIcon />,
       action: () => openBrowserTab(),
     },
   ]
@@ -166,16 +185,19 @@ export function ToolsTab({ sessionId }: { sessionId?: string }): React.JSX.Eleme
     <div className="wxrp-toolsWrap">
       <div className="wxrp-toolsSection">
         <div className="wxrp-toolsSectionHead">
-          <span className="wxrp-toolsSectionTitle">面板工具</span>
+          <span className="wxrp-toolsSectionTitle">{tUi('panelTools')}</span>
         </div>
-        <div className="wxrp-toolsList">
+        <div className="wxrp-toolsList wxrp-toolsList--cards">
           {panelEntries.map((entry) => (
-            <button key={entry.title} type="button" className="wxrp-fileRow" onClick={entry.action}>
-              <span className="wxrp-fileIcon">
-                <GridIcon />
+            <button key={entry.title} type="button" className="wxrp-guideEntry" onClick={entry.action}>
+              <span className="wxrp-guideEntryIcon">{entry.icon}</span>
+              <span className="wxrp-guideEntryText">
+                <span className="wxrp-guideEntryTitle">{entry.title}</span>
+                <span className="wxrp-guideEntryDescription" title={entry.description}>{entry.description}</span>
               </span>
-              <span className="wxrp-fileName">{entry.title}</span>
-              <span className="wxrp-fileMeta">{entry.description}</span>
+              <svg className="wxrp-toolsEntryChevron" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M6 3.5 10.5 8 6 12.5" />
+              </svg>
             </button>
           ))}
         </div>
@@ -186,13 +208,50 @@ export function ToolsTab({ sessionId }: { sessionId?: string }): React.JSX.Eleme
   )
 }
 
-function GridIcon(): React.JSX.Element {
+
+function FolderToolIcon(): React.JSX.Element {
   return (
-    <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
-      <rect x="3" y="3" width="6" height="6" rx="1.5" />
-      <rect x="11" y="3" width="6" height="6" rx="1.5" />
-      <rect x="3" y="11" width="6" height="6" rx="1.5" />
-      <path d="M14 11v6M11 14h6" />
+    <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" aria-hidden="true">
+      <path d="M2.5 5.5a1.5 1.5 0 0 1 1.5-1.5h3.6l1.6 1.8h6.3a1.5 1.5 0 0 1 1.5 1.5v7.2a1.5 1.5 0 0 1-1.5 1.5h-11a1.5 1.5 0 0 1-1.5-1.5V5.5Z" />
+    </svg>
+  )
+}
+
+function DeliverToolIcon(): React.JSX.Element {
+  return (
+    <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M5 2.8h6.5L16 7.3v8.9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V3.8a1 1 0 0 1 1-1Z" />
+      <path d="M11 3v4.5h4.5M7.2 12.2l1.8 1.8 3.6-3.6" />
+    </svg>
+  )
+}
+
+function OutlineToolIcon(): React.JSX.Element {
+  return (
+    <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden="true">
+      <circle cx="3.6" cy="5.2" r="1" fill="currentColor" stroke="none" />
+      <circle cx="3.6" cy="10" r="1" fill="currentColor" stroke="none" />
+      <circle cx="3.6" cy="14.8" r="1" fill="currentColor" stroke="none" />
+      <path d="M7 5.2h9.5M7 10h9.5M7 14.8h9.5" />
+    </svg>
+  )
+}
+
+function DiffToolIcon(): React.JSX.Element {
+  return (
+    <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden="true">
+      <circle cx="6" cy="5" r="2" />
+      <circle cx="14" cy="15" r="2" />
+      <path d="M6 7v5a3 3 0 0 0 3 3h3M14 13V8a3 3 0 0 0-3-3H8" />
+    </svg>
+  )
+}
+
+function GlobeToolIcon(): React.JSX.Element {
+  return (
+    <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden="true">
+      <circle cx="10" cy="10" r="7.2" />
+      <path d="M2.8 10h14.4M10 2.8c2.2 2 3.2 4.4 3.2 7.2s-1 5.2-3.2 7.2c-2.2-2-3.2-4.4-3.2-7.2s1-5.2 3.2-7.2Z" />
     </svg>
   )
 }

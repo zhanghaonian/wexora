@@ -80,6 +80,8 @@ function enhancements() {
   const run = (name, args) =>
     runWithAccessModeSession('p3', () => runWithToolRoot(workspace, () => registry.run(name, args)))
   fs.writeFileSync(path.join(workspace, 'edit-me.txt'), 'old line\n', 'utf8')
+  // G-5 读前写护栏：未在当前会话观测过的文件拒绝 edit_file，先 read_file。
+  await run('read_file', { path: 'edit-me.txt' })
   const edited = await run('edit_file', { path: 'edit-me.txt', old_string: 'old line', new_string: 'new line' })
   check('edit_file 结果带 diff', String(edited.content).includes('-old line') && String(edited.content).includes('+new line'), String(edited.content).slice(0, 80))
   check('edit_file output 带 diff 字段', typeof edited.output?.diff === 'string')

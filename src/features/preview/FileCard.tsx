@@ -9,9 +9,10 @@
  * 避免三处各画一套。
  */
 
+import { useT } from '../i18n-bridge'
+import { WEXORA_PREVIEW_NS } from './locales'
 import React, { useEffect, useState } from 'react'
-import { baseName, extensionOf, formatSize, kindOf } from './deliverable-meta'
-import type { DeliverableKind } from './deliverable-meta'
+import { baseName, extensionOf, formatSize, kindOf , DeliverableKind } from './deliverable-meta'
 import { callPreviewRpc } from './rpc'
 import './file-card.css'
 
@@ -209,13 +210,14 @@ export interface FileCardProps {
 }
 
 export function FileCard(props: FileCardProps): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const { path, name, size, onClick, onOpenExternal, thumbnail, description, compact, loading, error, title } = props
   const displayName = name ?? baseName(path)
   const dot = displayName.lastIndexOf('.')
   const prefix = dot > 0 ? displayName.slice(0, dot) : displayName
   const suffix = dot > 0 ? displayName.slice(dot) : ''
   const tone = TONES[toneOf(displayName)]
-  const desc = description ?? (size !== undefined && size > 0 ? formatSize(size) : KIND_TEXT[tone.kind])
+  const desc = description ?? (size !== undefined && size > 0 ? formatSize(size) : tUi(KIND_TEXT[tone.kind]))
   const state = error ? 'error' : loading ? 'loading' : 'idle'
   const icon = loading ? (
     <span className="wx-file-card__spinner" aria-hidden="true" />
@@ -240,7 +242,7 @@ export function FileCard(props: FileCardProps): React.JSX.Element {
             <span className="wx-file-card__suffix">{suffix}</span>
           </span>
           <span className="wx-file-card__desc">
-            {state === 'loading' ? '正在读取…' : desc}
+            {state === 'loading' ? tUi('reading') : desc}
           </span>
         </span>
       </button>
@@ -248,8 +250,8 @@ export function FileCard(props: FileCardProps): React.JSX.Element {
         <button
           type="button"
           className="wx-file-card__open"
-          title="在应用中打开"
-          aria-label="在应用中打开"
+          title={tUi('openInApp')}
+          aria-label={tUi('openInApp')}
           onClick={onOpenExternal}
         >
           <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -264,13 +266,13 @@ export function FileCard(props: FileCardProps): React.JSX.Element {
 }
 
 const KIND_TEXT: Record<DeliverableKind, string> = {
-  image: '图片',
-  document: '文档',
-  code: '代码',
-  sheet: '表格',
-  slides: '演示',
+  image: 'image',
+  document: 'document',
+  code: 'code',
+  sheet: 'spreadsheet',
+  slides: 'slides',
   pdf: 'PDF',
-  other: '文件',
+  other: 'file',
 }
 
 /** 一组交付物卡片：横向换行，宽度自适应。 */
@@ -294,6 +296,7 @@ export function DeliverableFileCard(props: {
   onOpenExternal?: () => void
   compact?: boolean
 }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const { path, sessionId, onClick, onOpenExternal, compact } = props
   const [size, setSize] = useState<number | undefined>(undefined)
   const [missing, setMissing] = useState(false)
@@ -349,7 +352,7 @@ export function DeliverableFileCard(props: {
       onOpenExternal={onOpenExternal}
       compact={compact}
       error={missing}
-      description={missing ? '文件不存在或无法读取' : undefined}
+      description={missing ? tUi('fileDoesNotExistOr') : undefined}
     />
   )
 }

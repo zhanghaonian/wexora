@@ -42,7 +42,7 @@ export interface AgentPresetToolsConfig {
 export interface AgentPresetPermissionsConfig {
   sandbox?: PresetSandboxProfile
   writeScope?: string[]
-  network?: string
+  network?: string | string[]
 }
 
 export interface AgentPresetApprovalConfig {
@@ -251,6 +251,10 @@ function normalizePermissions(value: unknown, issues: string[]): AgentPresetPerm
   if (writeScope !== undefined) out.writeScope = writeScope
   const network = asNonEmptyString(value.network)
   if (network !== undefined) out.network = network
+  else {
+    const networkList = asStringArray(value.network)
+    if (networkList !== undefined && networkList.length > 0) out.network = networkList
+  }
   return out
 }
 

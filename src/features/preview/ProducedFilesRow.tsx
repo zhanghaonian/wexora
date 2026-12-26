@@ -7,6 +7,8 @@
  * （点击 → 预览器）。
  */
 
+import { useT } from '../i18n-bridge'
+import { WEXORA_PREVIEW_NS } from './locales'
 import React, { useEffect, useState } from 'react'
 import { ensureProduced, producedForTurn } from './produced'
 import { DeliverableFileCard, FileCardList } from './FileCard'
@@ -25,6 +27,7 @@ function turnNumberOf(turn: ProducedFilesRowProps['turn']): number {
 }
 
 export function ProducedFilesRow({ sessionId, turn, openFile }: ProducedFilesRowProps): React.JSX.Element | null {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const turnNumber = turnNumberOf(turn)
   const [paths, setPaths] = useState<string[] | null>(() => producedForTurn(sessionId, turnNumber))
 
@@ -47,7 +50,7 @@ export function ProducedFilesRow({ sessionId, turn, openFile }: ProducedFilesRow
 
   return (
     <div className="wx-deliverables" data-wexora-produced="">
-      <span className="wx-deliverables__label">产出文件</span>
+      <span className="wx-deliverables__label">{tUi('outputFiles')}</span>
       <FileCardList>
         {paths.map((path) => (
           <DeliverableFileCard

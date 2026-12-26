@@ -10,6 +10,8 @@
  *   - 工具行里的「模板」按钮打开弹层画廊。
  */
 
+import { useT } from '../i18n-bridge'
+import { WEXORA_CHAT_NS } from './locales'
 import React from 'react'
 import { createPortal } from 'react-dom'
 import type { Context } from '@deepseek-ai/cordis'
@@ -64,7 +66,7 @@ function sendPrompt(connection: ConnectionLike | undefined, sessionId: string | 
     .catch(() => undefined)
 }
 
-function useTemplate(item: TemplateItem, session: ZoneSession | undefined, connection: ConnectionLike | undefined): void {
+function applyTemplate(item: TemplateItem, session: ZoneSession | undefined, connection: ConnectionLike | undefined): void {
   const filled = setComposerDraft(item.prompt)
   if (!filled) sendPrompt(connection, session?.sessionId, item.prompt)
 }
@@ -72,7 +74,7 @@ function useTemplate(item: TemplateItem, session: ZoneSession | undefined, conne
 const CATEGORIES: ReadonlyArray<{ id: TemplateCategory; label: string; icon: React.ReactNode }> = [
   {
     id: 'ppt',
-    label: 'PPT 模板',
+    label: 'powerpointTemplates',
     icon: (
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
         <rect x="1.4" y="2.4" width="13.2" height="9.2" rx="1.6" fill="currentColor" opacity="0.10" />
@@ -85,7 +87,7 @@ const CATEGORIES: ReadonlyArray<{ id: TemplateCategory; label: string; icon: Rea
   },
   {
     id: 'word',
-    label: 'Word 模板',
+    label: 'wordTemplates',
     icon: (
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
         <path d="M4 1.8h5.2L12.4 5v9.2H4z" fill="currentColor" opacity="0.08" />
@@ -98,7 +100,7 @@ const CATEGORIES: ReadonlyArray<{ id: TemplateCategory; label: string; icon: Rea
   },
   {
     id: 'excel',
-    label: 'Excel 模板',
+    label: 'excelTemplates',
     icon: (
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
         <rect x="1.6" y="2.2" width="12.8" height="11.6" rx="1.6" fill="currentColor" opacity="0.08" />
@@ -117,16 +119,17 @@ function CategoryIcons({
   category: TemplateCategory
   onChange: (next: TemplateCategory) => void
 }): React.JSX.Element {
+  const tUi = useT(WEXORA_CHAT_NS);
   return (
-    <div className="wx-template-categories" role="tablist" aria-label="模板分类">
+    <div className="wx-template-categories" role="tablist" aria-label={tUi('templateCategories')}>
       {CATEGORIES.map((entry) => (
         <button
           key={entry.id}
           type="button"
           role="tab"
           aria-selected={category === entry.id}
-          aria-label={entry.label}
-          title={entry.label}
+          aria-label={tUi(entry.label)}
+          title={tUi(entry.label)}
           data-active={category === entry.id || undefined}
           className="wx-template-category"
           onClick={() => onChange(entry.id)}
@@ -141,13 +144,13 @@ function CategoryIcons({
 /** 空会话：图标在输入框右上角，画廊在输入框下方。 */
 export function TemplateDock({ session, connection }: TemplateDockProps): React.JSX.Element | null {
   // 只在空会话（hero）显示；已有消息时改用工具行的「模板」按钮 + 弹层。
-  if (session?.blank !== true) return null
-
+  // E-11：所有 Hook 在条件 return 之前无条件执行。
   const [category, setCategory] = React.useState<TemplateCategory>('ppt')
   const [iconHost, setIconHost] = React.useState<HTMLElement | null>(null)
   const [galleryHost, setGalleryHost] = React.useState<HTMLElement | null>(null)
 
   React.useEffect(() => {
+    if (session?.blank !== true) return undefined
     const card = document.querySelector<HTMLElement>('[data-composer-card]')
     const parent = card?.parentElement
     if (card === undefined || card === null || parent === undefined || parent === null) return undefined
@@ -179,14 +182,14 @@ export function TemplateDock({ session, connection }: TemplateDockProps): React.
       setIconHost(null)
       setGalleryHost(null)
     }
-  }, [])
+  }, [session?.blank])
 
-  if (iconHost === null || galleryHost === null) return null
+  if (session?.blank !== true || iconHost === null || galleryHost === null) return null
   return (
     <>
       {createPortal(<CategoryIcons category={category} onChange={setCategory} />, iconHost)}
       {createPortal(
-        <TemplateGallery category={category} onUse={(item) => useTemplate(item, session, connection)} />,
+        <TemplateGallery category={category} onUse={(item) => applyTemplate(item, session, connection)} />,
         galleryHost,
       )}
     </>
@@ -195,6 +198,7 @@ export function TemplateDock({ session, connection }: TemplateDockProps): React.
 
 /** 已有消息：composer 工具行里的「模板」按钮 + 弹层画廊。 */
 export function TemplateButton({ session, connection }: TemplateDockProps): React.JSX.Element {
+  const tUi = useT(WEXORA_CHAT_NS);
   const [open, setOpen] = React.useState(false)
   const [category, setCategory] = React.useState<TemplateCategory>('ppt')
   return (
@@ -205,17 +209,17 @@ export function TemplateButton({ session, connection }: TemplateDockProps): Reac
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
-        title="模板库：PPT / Word / Excel"
+        title={tUi('templatesPowerpointWordExcel')}
       >
         <P.IconChecklistOutline14 size={14} />
-        <span>模板</span>
+        <span>{tUi('template')}</span>
       </button>
       {open ? (
-        <div className="wx-template-modal" role="dialog" aria-modal="true" aria-label="模板库">
+        <div className="wx-template-modal" role="dialog" aria-modal="true" aria-label={tUi('templates')}>
           <div className="wx-template-modal__backdrop" onClick={() => setOpen(false)} />
           <div className="wx-template-modal__dialog">
             <div className="wx-template-modal__header">
-              <span className="wx-template-modal__title">模板库</span>
+              <span className="wx-template-modal__title">{tUi('templates')}</span>
               <div className="wx-template-modal__tabs" role="tablist">
                 {CATEGORIES.map((entry) => (
                   <button
@@ -228,11 +232,11 @@ export function TemplateButton({ session, connection }: TemplateDockProps): Reac
                     onClick={() => setCategory(entry.id)}
                   >
                     {entry.icon}
-                    <span>{entry.label}</span>
+                    <span>{tUi(entry.label)}</span>
                   </button>
                 ))}
               </div>
-              <button type="button" className="wx-template-modal__close" onClick={() => setOpen(false)} aria-label="关闭">
+              <button type="button" className="wx-template-modal__close" onClick={() => setOpen(false)} aria-label={tUi('close')}>
                 <P.IconCloseOutline16 size={16} />
               </button>
             </div>
@@ -240,7 +244,7 @@ export function TemplateButton({ session, connection }: TemplateDockProps): Reac
               <TemplateGallery
                 category={category}
                 onUse={(item) => {
-                  useTemplate(item, session, connection)
+                  applyTemplate(item, session, connection)
                   setOpen(false)
                 }}
               />

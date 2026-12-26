@@ -21,6 +21,8 @@ import React, { useEffect } from 'react'
 import { getPage, openPage, closePage, type PageId } from '@/features/pages/store'
 import { toggleFocusMode, toggleLeftSidebar, toggleRightSidebar } from '@/features/layout/layout-controls'
 import { disposeWorkspaceHeader } from './workspace-header'
+import { useI18nRevision, translate } from '@/features/i18n-bridge'
+import { WEXORA_SIDEBAR_NS, sidebarT } from './locales'
 
 const NAV_CLASS = 'wexora-sidebar-nav'
 
@@ -48,13 +50,15 @@ const ICONS: Record<'agent' | 'mcp' | 'bot', string> = {
     '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4.5" width="11" height="8.5" rx="2"/><path d="M8 2v2.5M5.5 8.5h.01M10.5 8.5h.01M6 11h4"/></svg>',
 }
 
-const ITEMS: Array<{ label: string; icon: 'agent' | 'mcp' | 'bot'; page: PageId }> = [
-  { label: '智能体', icon: 'agent', page: 'agent' },
-  { label: '机器人', icon: 'bot', page: 'bots' },
-  { label: 'MCP 与技能', icon: 'mcp', page: 'mcp-skills' },
+const ITEMS: Array<{ key: 'navAgent' | 'navBots' | 'navMcp'; icon: 'agent' | 'mcp' | 'bot'; page: PageId }> = [
+  { key: 'navAgent', icon: 'agent', page: 'agent' },
+  { key: 'navBots', icon: 'bot', page: 'bots' },
+  { key: 'navMcp', icon: 'mcp', page: 'mcp-skills' },
 ]
 
 export function SidebarNav(): React.JSX.Element | null {
+  // 语言切换时重建 DOM 节点文案（无需任何定时器）。
+  const localeRevision = useI18nRevision()
   useEffect(() => {
     const cssId = 'wexora-sidebar-nav-style'
     if (document.getElementById(cssId) === null) {
@@ -67,7 +71,7 @@ export function SidebarNav(): React.JSX.Element | null {
 .${NAV_CLASS} button{box-sizing:border-box;display:flex;align-items:center;gap:8px;
   width:100%;height:34px;padding:0 10px;border:none;border-radius:12px;background:transparent;
   color:var(--wx-label-secondary);font:14px/22px -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-  text-align:left;cursor:default;}
+  text-align:left;cursor:pointer;}
 .${NAV_CLASS} button:hover{background:var(--wx-sidebar-nav-item-hover,var(--wx-interactive-bg-hover));
   color:var(--wx-label-primary);}
 .${NAV_CLASS} button[data-active="1"]{background:var(--wx-sidebar-nav-item-active,var(--wx-interactive-bg-hover));
@@ -91,11 +95,12 @@ export function SidebarNav(): React.JSX.Element | null {
       nav.setAttribute('data-wexora', '')
       const current = getPage()
       for (const item of ITEMS) {
+        const label = sidebarT(item.key)
         const btn = document.createElement('button')
         btn.type = 'button'
-        btn.setAttribute('aria-label', item.label)
+        btn.setAttribute('aria-label', label)
         btn.setAttribute('data-page', item.page)
-        btn.innerHTML = `${ICONS[item.icon]}<span>${item.label}</span>`
+        btn.innerHTML = `${ICONS[item.icon]}<span>${label}</span>`
         if (current === item.page) btn.setAttribute('data-active', '1')
         // 再点一次当前入口 = 回到对话（框架的导航形态，没有单独的返回按钮）。
         btn.addEventListener('click', () => {
@@ -157,12 +162,15 @@ export function SidebarNav(): React.JSX.Element | null {
       const sidebarCollapsed = document.querySelector('[data-sidebar-collapsed]') !== null
       const focus = document.body.hasAttribute('data-wexora-focus')
       const panelOpen = rightPanelOpen()
-      syncLayoutButton(group, 'sidebar', !sidebarCollapsed, sidebarCollapsed ? '展开左栏' : '收起左栏')
-      syncLayoutButton(group, 'focus', focus, focus ? '退出专注模式' : '专注模式（隐藏左右栏）')
-      syncLayoutButton(group, 'panel', panelOpen, panelOpen ? '收起右侧面板' : '展开右侧面板（开始）')
+      syncLayoutButton(group, 'sidebar', !sidebarCollapsed, sidebarCollapsed ? translate(WEXORA_SIDEBAR_NS, 'expandLeft') : translate(WEXORA_SIDEBAR_NS, 'collapseLeft'))
+      syncLayoutButton(group, 'focus', focus, focus ? translate(WEXORA_SIDEBAR_NS, 'exitFocus') : translate(WEXORA_SIDEBAR_NS, 'focusMode'))
+      syncLayoutButton(group, 'panel', panelOpen, panelOpen ? translate(WEXORA_SIDEBAR_NS, 'collapseRightPanel') : translate(WEXORA_SIDEBAR_NS, 'expandRightPanel'))
     }
 
+    let disposed = false
+    let rafId: number | null = null
     const ensure = (): void => {
+      if (disposed) return
       ensureBlankLayoutGroup()
       const region = document.querySelector('[class*="regionArea"]')
       const parent = region?.parentElement
@@ -188,39 +196,44 @@ export function SidebarNav(): React.JSX.Element | null {
         Boolean(root?.querySelector('[class*="collapsed"]') ?? root?.className.toString().includes('collapsed'))
       nav.setAttribute('data-collapsed', collapsed ? '1' : '0')
 
+      // 清理历史 effect 遗留的重复导航节点，保证全局至多一个实例。
+      for (const extra of Array.from(document.querySelectorAll(`.${NAV_CLASS}`))) {
+        if (extra !== nav) extra.remove()
+      }
     }
 
     ensure()
-    let queued = false
     const observer = new MutationObserver(() => {
-      if (queued) return
-      queued = true
-      requestAnimationFrame(() => {
-        queued = false
+      if (disposed || rafId !== null) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        if (disposed) return
         ensure()
       })
     })
     observer.observe(document.body, { childList: true, subtree: true })
-    const timer = window.setInterval(ensure, 1500)
-    // 点「新建会话」回到对话（插件页不挡着新会话）。捕获阶段先于框架自己的处理没有关系，
-    // 这里只是把页面状态关掉，不影响框架建会话。
+    // 点「新建会话」回到对话（插件页不挡着新会话）。
+    // U-14 / U-15：判据改为框架 CSS module 的稳定语义类片段 newSession（语言无关），
+    // 不再用中文文案匹配（切英文后原逻辑永不触发）。
     const onCaptureClick = (event: MouseEvent): void => {
       const target = event.target as HTMLElement | null
       const btn = target?.closest?.('button')
       if (btn === null || btn === undefined) return
-      const label = btn.getAttribute('aria-label') ?? ''
-      if (label === '新建会话' || (btn.textContent ?? '').trim() === '新建会话') closePage()
+      if (btn.matches('button[class*="newSession"]')) closePage()
     }
     document.addEventListener('click', onCaptureClick, true)
     return () => {
+      disposed = true
+      if (rafId !== null) cancelAnimationFrame(rafId)
+      rafId = null
       document.removeEventListener('click', onCaptureClick, true)
       observer.disconnect()
-      window.clearInterval(timer)
       nav?.remove()
+      for (const node of Array.from(document.querySelectorAll(`.${NAV_CLASS}`))) node.remove()
       for (const node of Array.from(document.querySelectorAll(`.${BLANK_LAYOUT_CLASS}`))) node.remove()
       disposeWorkspaceHeader()
     }
-  }, [])
+  }, [localeRevision])
 
   return null
 }

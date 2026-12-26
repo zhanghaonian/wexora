@@ -5,6 +5,12 @@ node_modules/
 /web/
 /dist/
 /dist-verify*/
+/dist-pack/
+/dist-rel-*/
+/coverage/
+/.kimi-tmp/
+/.opt-review/
+/scripts/tmp-*
 /server/dist/
 /shell/dist/
 *.tsbuildinfo

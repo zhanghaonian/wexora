@@ -106,6 +106,28 @@ export function registerSubagentMethods(deps: SubagentMethodDeps): SubagentServi
     'subagent.usage': async (payload) => {
       return service.usageBySubagent(String(payload?.parentSessionId ?? ''))
     },
+    // 委派卡实时详情读面与成组停止（走共享 SubagentService 单例，自定义 RPC 不走严格 list schema）。
+    'subagent.details': async (payload) => {
+      const parentSessionId = String(payload?.parentSessionId ?? payload?.sessionId ?? '')
+      return service.details(parentSessionId)
+    },
+    'subagent.interruptMany': async (payload) => {
+      const parentSessionId = String(payload?.parentSessionId ?? payload?.sessionId ?? '')
+      const rawIds: unknown = (payload as Record<string, unknown> | null)?.childSessionIds
+      const ids = Array.isArray(rawIds)
+        ? rawIds.filter((item: unknown): item is string => typeof item === 'string' && item.length > 0)
+        : []
+      let count = 0
+      for (const childSessionId of ids) {
+        try {
+          service.interrupt(parentSessionId, childSessionId)
+          count += 1
+        } catch {
+          /* 子会话已结束或已被清理：幂等跳过 */
+        }
+      }
+      return { accepted: true, count }
+    },
 
     // ---------------------------------------------------------- 子智能体模板
     'subagentTemplate.list': async () => ({ templates: listSubagentTemplates() }),

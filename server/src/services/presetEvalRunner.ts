@@ -1,4 +1,5 @@
 import { checkExecutionGate } from './toolPermissions.js'
+import { recordLlmCall } from './usage.js'
 import type { LlmChunk, LlmExecutor, LlmMessage } from './sessions.js'
 import type { PresetEvalRunner } from './presetGovernance.js'
 
@@ -42,7 +43,8 @@ export interface PresetEvalRunnerOptions {
   promptOf(presetId: string): string | undefined
   executor: Pick<LlmExecutor, 'chatStream'>
   tools: PresetEvalToolRegistry
-  selectModel(): PresetEvalModelSelection | undefined
+  /** L-8：suite 可指定模型；未指定时实现侧回落 `agent-model-routing.eval` 或默认模型。 */
+  selectModel(suiteModel?: string): PresetEvalModelSelection | undefined
   /** 测试注入；生产默认走 checkExecutionGate。 */
   gate?: (name: string, args: Record<string, unknown>) => PresetEvalGateResult
 }
@@ -56,8 +58,8 @@ export interface PresetEvalRunnerOptions {
  * `deniedTools`，因此工具拒绝率不再恒为 0。
  */
 export function createPresetEvalRunner(options: PresetEvalRunnerOptions): PresetEvalRunner {
-  return async ({ presetId, case: evalCase }) => {
-    const selection = options.selectModel()
+  return async ({ presetId, case: evalCase, model: caseModel }) => {
+    const selection = options.selectModel(caseModel)
     if (selection === undefined) throw new Error('没有可用模型，无法运行 live eval')
 
     const system = options.promptOf(presetId) ?? ''
@@ -80,6 +82,8 @@ export function createPresetEvalRunner(options: PresetEvalRunnerOptions): Preset
     let costUsd = 0
     let toolCalls = 0
     const deniedTools: string[] = []
+    // L-9：评测是真实计费调用，逐次落账（此前完全不记 → 报表里评测成本恒为 0）。
+    const startedAt = Date.now()
 
     for (let step = 0; step < maxSteps; step += 1) {
       let stepText = ''
@@ -97,9 +101,30 @@ export function createPresetEvalRunner(options: PresetEvalRunnerOptions): Preset
         }
         if (chunk.type === 'usage') {
           const usage = chunk.usage as Record<string, unknown>
-          const output = usage.output_tokens ?? usage.completion_tokens ?? usage.outputTokens ?? usage.completionTokens
-          if (typeof output === 'number' && Number.isFinite(output)) tokens += output
+          const num = (...keys: string[]): number => {
+            for (const key of keys) {
+              const value = usage[key]
+              if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value
+            }
+            return 0
+          }
+          // L-9 / X-4：评测的 token 必须按「输入 + 输出」计，且要落进全局用量报表。
+          // 旧实现只累加 output —— 一个 40K 输入的评测回合在评测报告里记成几百，
+          // 而评测恰恰是最容易跑飞的计费黑洞。
+          const output = num('output_tokens', 'completion_tokens', 'outputTokens', 'completionTokens')
+          const input = num('input_tokens', 'prompt_tokens', 'inputTokens', 'promptTokens')
+          const cacheRead = num('cache_read_input_tokens', 'cacheReadTokens', 'cached_tokens')
+          const cacheWrite = num('cache_creation_input_tokens', 'cacheWriteTokens')
+          tokens += (input > 0 ? input : cacheRead + cacheWrite) + output
           if (typeof usage.cost === 'number' && Number.isFinite(usage.cost)) costUsd += usage.cost
+          recordLlmCall({
+            purpose: 'eval',
+            provider: selection.provider,
+            model: selection.model,
+            usage,
+            durationMs: Date.now() - startedAt,
+            ok: true,
+          })
         }
       }
       text = stepText

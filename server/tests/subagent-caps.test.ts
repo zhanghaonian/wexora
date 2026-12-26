@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { intersectCapabilities, isNarrowed } from '../src/services/subagentCaps.js'
+import { describeTools } from '../src/services/toolDescribe.js'
+import { parseInstructionText } from '../src/services/instructionFiles.js'
 
 describe('子智能体能力交集（P1-8 / P4-7）', () => {
   it('工具取交、沙箱取严', () => {
@@ -41,5 +43,37 @@ describe('子智能体能力交集（P1-8 / P4-7）', () => {
     ).toBe(true)
     expect(isNarrowed({ tools: ['a', 'b', 'c'] }, { tools: ['a'] })).toBe(false)
     expect(isNarrowed({ sandbox: 'workspace' }, { sandbox: 'full' })).toBe(true)
+  })
+})
+
+describe('X-8 / X-7 描述与指令解析纯函数', () => {
+  it('X-8 describeTools compact：描述 ≤120 字且 schema 只留顶层 type/required', () => {
+    const tools = [
+      {
+        name: 'read_file',
+        description: '很长的一段工具说明。'.repeat(30),
+        inputSchema: {
+          type: 'object',
+          properties: { path: { type: 'string', description: '详细说明'.repeat(20) }, offset: { type: 'number' } },
+          required: ['path'],
+        },
+      },
+    ]
+    const compact = describeTools(tools, { mode: 'compact' })
+    expect(compact[0]!.description.length).toBeLessThanOrEqual(120)
+    expect(JSON.stringify(compact[0]!.inputSchema).length).toBeLessThanOrEqual(500)
+    expect(compact[0]!.inputSchema).toEqual({ type: 'object', properties: { path: { type: 'string' }, offset: { type: 'number' } }, required: ['path'] })
+    expect(tools[0]!.description.length).toBeGreaterThan(120)
+    expect(describeTools(tools, { mode: 'full' })[0]).toBe(tools[0])
+  })
+
+  it('X-7 parseInstructionText：guidance 合并、Contract 与未知段进 ignored 且内容仍保留', () => {
+    const parsed = parseInstructionText('前言规范\n\n## guidance\n槽位指引\n\n## Contract\n契约文字\n\n## Custom\n自定义段正文')
+    expect(parsed.guidance).toContain('前言规范')
+    expect(parsed.guidance).toContain('槽位指引')
+    expect(parsed.guidance).toContain('契约文字')
+    expect(parsed.ignored).toContain('Contract')
+    expect(parsed.ignored).toContain('Custom')
+    expect(parsed.ignored).not.toContain('guidance')
   })
 })

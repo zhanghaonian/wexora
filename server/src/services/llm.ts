@@ -11,7 +11,14 @@
  */
 import type { SettingsService } from './settings.js'
 import type { CredentialsService } from './credentials.js'
-import { allBuiltinProviders, builtinProvider, type CatalogModel } from '../llm/catalog.js'
+import {
+  allBuiltinProviders,
+  builtinProvider,
+  readProviderCatalogOverrides,
+  saveProviderCatalogOverrides,
+  type CatalogModel,
+  type CatalogProvider,
+} from '../llm/catalog.js'
 import { discover, isListable, type DiscoveredModel, type DiscoverRequest } from '../llm/protocols.js'
 import { arrayNode, compileSchema, dictNode, leaves, objectNode, unionNode } from '../settings/schema.js'
 import type { SchemaNode } from '../settings/schema.js'
@@ -39,6 +46,8 @@ export interface ConfigurableProvider {
   settingsPath: string[]
   active: boolean
   declared?: boolean
+  /** L-13：最近一次 llm.health 探测结果（未探测过则缺省）。 */
+  lastHealth?: { ok: boolean; latencyMs: number; checkedAt: number; error?: string }
 }
 
 export interface ModelCatalogModel {
@@ -65,6 +74,8 @@ interface LlmSettingsShape {
 }
 
 export class LlmService {
+  private readonly lastProbe = new Map<string, { ok: boolean; latencyMs: number; checkedAt: number; error?: string }>()
+
   constructor(
     private readonly settings: SettingsService,
     private readonly credentials: CredentialsService,
@@ -110,6 +121,7 @@ export class LlmService {
     const stored = this.storedProviders()
     const entries = new Map<string, ConfigurableProvider>()
     for (const provider of allBuiltinProviders()) {
+      const lastHealth = this.lastProbe.get(provider.id)
       entries.set(provider.id, {
         provider: provider.id,
         displayName: provider.name,
@@ -117,10 +129,12 @@ export class LlmService {
         settingsPath: ['providers', provider.id],
         active: this.isActive(provider.id),
         declared: false,
+        ...(lastHealth === undefined ? {} : { lastHealth }),
       })
     }
     for (const [id, profile] of Object.entries(stored)) {
       const builtin = builtinProvider(id)
+      const lastHealth = this.lastProbe.get(id)
       entries.set(id, {
         provider: id,
         displayName: profile.displayName ?? builtin?.name ?? id,
@@ -128,6 +142,7 @@ export class LlmService {
         settingsPath: ['providers', id],
         active: this.isActive(id),
         declared: builtin === undefined,
+        ...(lastHealth === undefined ? {} : { lastHealth }),
       })
     }
     return [...entries.values()]
@@ -201,6 +216,46 @@ export class LlmService {
     return { groups, failures }
   }
 
+  /** L-13：从 URL 拉取目录 JSON 并合并写入 `<dataDir>/provider-catalog.json`（用户/企业覆盖）。 */
+  async importCatalogFromUrl(rawUrl: string): Promise<{ imported: number; total: number; file: string }> {
+    const trimmed = rawUrl.trim()
+    let parsed: URL
+    try {
+      parsed = new URL(trimmed)
+    } catch {
+      throw new RpcFailure('bad-request', '目录 URL 非法', { issues: ['url'] })
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new RpcFailure('bad-request', '目录 URL 仅支持 http/https', { issues: ['url'] })
+    }
+    const res = await fetch(parsed.toString(), {
+      signal: AbortSignal.timeout(15_000),
+      headers: { accept: 'application/json' },
+    })
+    if (!res.ok) throw new RpcFailure('bad-request', `目录下载失败（HTTP ${res.status}）`)
+    const payload = (await res.json()) as { providers?: unknown }
+    const list = Array.isArray(payload) ? payload : Array.isArray(payload?.providers) ? payload.providers : []
+    const valid = list.filter(
+      (item): item is CatalogProvider =>
+        item !== null && typeof item === 'object' &&
+        typeof (item as CatalogProvider).id === 'string' && (item as CatalogProvider).id.length > 0 &&
+        typeof (item as CatalogProvider).baseUrl === 'string' &&
+        typeof (item as CatalogProvider).api === 'string' &&
+        Array.isArray((item as CatalogProvider).models),
+    )
+    if (valid.length === 0) throw new RpcFailure('bad-request', '目录 JSON 未包含合法 providers（需 id / baseUrl / api / models）')
+    const merged = [...readProviderCatalogOverrides()]
+    for (const item of valid) {
+      const idx = merged.findIndex((p) => p.id === item.id)
+      const next = { ...item, name: item.name || item.id } as CatalogProvider
+      if (idx >= 0) merged[idx] = next
+      else merged.push(next)
+    }
+    saveProviderCatalogOverrides(merged)
+    const { providerCatalogOverrideFile } = await import('../llm/catalog.js')
+    return { imported: valid.length, total: allBuiltinProviders().length, file: providerCatalogOverrideFile() }
+  }
+
   /**
    * 模型健康检查（P1-19）：对每个已登记的 provider 做一次模型发现，
    * 返回可用性 / 延迟 / 错误。只读，不发起对话。
@@ -221,15 +276,19 @@ export class LlmService {
           { settingsNs: 'llm-pi-ai', provider: entry.provider },
           AbortSignal.timeout(8_000),
         )
-        out.push({ id: entry.provider, name: entry.displayName, ok: true, latencyMs: Date.now() - started })
+        const okRow = { id: entry.provider, name: entry.displayName, ok: true, latencyMs: Date.now() - started }
+        out.push(okRow)
+        this.lastProbe.set(entry.provider, { ok: true, latencyMs: okRow.latencyMs, checkedAt: Date.now() })
       } catch (error) {
-        out.push({
+        const failRow = {
           id: entry.provider,
           name: entry.displayName,
           ok: false,
           latencyMs: Date.now() - started,
           error: error instanceof Error ? error.message : String(error),
-        })
+        }
+        out.push(failRow)
+        this.lastProbe.set(entry.provider, { ok: false, latencyMs: failRow.latencyMs, checkedAt: Date.now(), error: failRow.error })
       }
     }
     return { providers: out }
@@ -286,13 +345,88 @@ export class LlmService {
   }
 
   /** 供会话层使用：解析 route 的端点与凭据。 */
-  resolveRoute(provider: string): { api: string; baseURL: string; apiKey: string | undefined; models: DiscoveredModel[] } {
+  resolveRoute(provider: string): {
+    api: string
+    baseURL: string
+    apiKey: string | undefined
+    models: DiscoveredModel[]
+    /**
+     * G-3 / L-5：用户为该 provider 配置的重试策略（`retryPolicy` 此前是死字段，
+     * 全仓无消费者）。字段非法时由 `normalizeRetryPolicy()` 兜底。
+     */
+    retryPolicy?: Partial<{ maxRetries: number; initialDelayMs: number; maxDelayMs: number; jitterRatio: number }>
+    /** L-2：该 provider 的默认单次输出上限（`defaultMaxTokens`，此前是死配置）。 */
+    defaultMaxTokens?: number
+  } {
     const stored = this.storedProviders()
     const profile = this.resolveProfile(provider, stored[provider])
     // 用户登记时没填 apiKeyEnv 的内置 provider：回退到内置 envKey，
     // 否则设置页显示「已登记」、对话时 apiKey 却是 undefined。
     const apiKey = this.credentials.resolve(stored[provider]?.apiKeyEnv ?? builtinProvider(provider)?.envKey)
-    return { api: profile.api, baseURL: profile.baseURL, apiKey, models: profile.models }
+    const raw = stored[provider]?.retryPolicy
+    const retryPolicy =
+      typeof raw === 'object' && raw !== null
+        ? (raw as Partial<{ maxRetries: number; initialDelayMs: number; maxDelayMs: number; jitterRatio: number }>)
+        : undefined
+    const defaultMaxTokens = this.readPositiveNumber(stored[provider]?.defaultMaxTokens)
+    return {
+      api: profile.api,
+      baseURL: profile.baseURL,
+      apiKey,
+      models: profile.models,
+      retryPolicy,
+      ...(defaultMaxTokens === undefined ? {} : { defaultMaxTokens }),
+    }
+  }
+
+  /**
+   * L-2 / L-3：某个 `(provider, model)` 的上下文窗口与单次输出上限。
+   *
+   * 解析优先级（用户显式值永远压过内置目录）：
+   *   1. `modelOverrides[model]`（设置页里给单个模型改的上下文 / 输出上限）；
+   *   2. `stored.models[]`（用户登记模型时填的值）；
+   *   3. `profile.defaultContextWindow` / `profile.defaultMaxTokens`；
+   *   4. 内置目录 `BUILTIN_PROVIDERS` 的模型条目；
+   *   5. 都没有 → 返回 `undefined`（调用方各自兜底：窗口 128K、输出不设限）。
+   *
+   * 之前 `sessions.ts` 只查 `BUILTIN_PROVIDERS`，用户在设置里把某个模型改成
+   * 1,048,576 窗口完全不生效：长上下文模型被过早摘要，32K 模型则被允许喂
+   * 102K 历史后必然撞上游 400。`defaultMaxTokens` 更是全仓无消费者。
+   */
+  limits(provider: string, model: string): { contextWindow?: number; maxTokens?: number } {
+    const stored = this.storedProviders()
+    const profile = stored[provider]
+    const overrides = profile?.modelOverrides
+    if (typeof overrides === 'object' && overrides !== null) {
+      const override = (overrides as Record<string, unknown>)[model]
+      if (typeof override === 'object' && override !== null) {
+        const record = override as Record<string, unknown>
+        const contextWindow = this.readPositiveNumber(record.contextWindow)
+        const maxTokens = this.readPositiveNumber(record.maxTokens)
+        if (contextWindow !== undefined || maxTokens !== undefined) {
+          return {
+            ...(contextWindow === undefined ? {} : { contextWindow }),
+            ...(maxTokens === undefined ? {} : { maxTokens }),
+          }
+        }
+      }
+    }
+    const registered = profile?.models?.find((item) => item.id === model)
+    const contextWindow =
+      this.readPositiveNumber(registered?.contextWindow) ?? this.readPositiveNumber(profile?.defaultContextWindow)
+    const maxTokens = this.readPositiveNumber(registered?.maxTokens) ?? this.readPositiveNumber(profile?.defaultMaxTokens)
+    const builtin = builtinProvider(provider)?.models.find((item) => item.id === model)
+    const resolvedWindow = contextWindow ?? builtin?.contextWindow
+    const resolvedMax = maxTokens ?? builtin?.maxTokens
+    return {
+      ...(resolvedWindow === undefined ? {} : { contextWindow: resolvedWindow }),
+      ...(resolvedMax === undefined ? {} : { maxTokens: resolvedMax }),
+    }
+  }
+
+  /** 只接受 > 0 的有限数字；设置页允许留空 / 填 0 表示「不限制」。 */
+  private readPositiveNumber(value: unknown): number | undefined {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined
   }
 }
 
@@ -300,8 +434,21 @@ function toCatalogModel(model: DiscoveredModel): ModelCatalogModel {
   return {
     id: model.id,
     name: model.name ?? model.id,
-    ...(model.contextWindow === undefined ? {} : { description: `上下文 ${model.contextWindow}` }),
+    ...(model.contextWindow === undefined ? {} : { description: formatContextLabel(model.contextWindow) }),
   }
+}
+
+function formatContextLabel(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return `上下文 ${tokens}`
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000
+    return `上下文 ${Number.isInteger(m) ? m : Number(m.toFixed(2))}M`
+  }
+  if (tokens >= 1_000) {
+    const k = tokens / 1_000
+    return `上下文 ${Number.isInteger(k) ? k : Number(k.toFixed(1))}K`
+  }
+  return `上下文 ${tokens}`
 }
 
 /**

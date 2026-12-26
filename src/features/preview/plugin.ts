@@ -10,16 +10,13 @@
  * - 保留系统打开器，供面板的「在应用中打开」使用。
  */
 
-import type { ComponentType } from 'react'
+import type { SlotComponent } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
 import { RightPanel } from './RightPanel'
-import { ProducedFilesRow } from './ProducedFilesRow'
-import { DeliverableToolView } from './DeliverableToolView'
 import { openPreview, setExternalOpener } from './store'
-import { invalidateProduced } from './produced'
 import { setCurrentSession } from './right-panel-store'
 
-export const inject = ['slots', 'connection', 'workspaces', 'sessions', 'layout', 'conversationEvents'] as const
+export const inject = ['slots', 'connection', 'workspaces', 'sessions', 'layout'] as const
 
 interface WorkspaceRuntimeLike {
   openPath?: (path: string) => Promise<unknown>
@@ -49,59 +46,22 @@ export function apply(ctx: ClientContext): void {
   syncSession()
   ctx.effect(() => sessions?.list.subscribe?.(syncSession) ?? (() => undefined), 'wexora-preview: session sync')
 
-  // 回合结束 → 作废产出缓存：交付物页 / 回合尾产出行下次读取会重新增量扫描。
-  ctx.effect(
-    () =>
-      ctx.conversationEvents?.register({
-        kind: 'wexora-produced-invalidate',
-        match: (event) => (event.type === 'turn/end' ? { id: String(event.data.turn), role: 'update' } : null),
-        start: () => ({}),
-        update: () => {
-          invalidateProduced()
-          return {}
-        },
-      }) ?? (() => undefined),
-    'wexora-preview: produced invalidate',
-  )
-
-  // 对话尾的产出文件行（点击 → 预览器）。
-  ctx.slots.inject('conversation.chat.turnTail', () =>
-    ctx.slots.register(
-      {
-        name: 'conversation.chat.turnTail',
-        select: () => ({}),
-        inject: (sessionId: string) => ({ sessionId }),
-      },
-      ProducedFilesRow as unknown as ComponentType,
-    ),
-  )
-
-  // 交付物工具卡片：内联在模型输出流里，生成中显示占位、完成后可打开。
-  // 变更类工具（write_file / edit_file，框架别名 write / edit）写出的文件
-  // 就是交付物；注册到 tool.call.toolview 的 keyed 座位，运行中与已结束都渲染。
-  ctx.slots.inject('tool.call.toolview', () => {
-    const dispose: Array<() => void> = []
-    for (const key of ['write_file', 'edit_file', 'write', 'edit']) {
-      dispose.push(
-        ctx.slots.register(
-          { name: 'tool.call.toolview', key },
-          DeliverableToolView as unknown as ComponentType,
-        ),
-      )
-    }
-    return () => {
-      for (const fn of dispose) fn()
-    }
-  })
+  // P1-5 / P1-3：
+  // - 删掉 conversationEvents fold `update` 里的全局 `invalidateProduced()` 副作用；
+  //   改为 `DeliverableCard` 订阅会话 running 下降沿按会话精准失效（带版本订阅通知）。
+  // - 不再在 `tool.call.toolview` 抢占 write_file / edit_file / write / edit：
+  //   源码文件渲染红绿 DiffBlock（由后端 view 驱动），办公/打包交付物统一在对话尾
+  //   `DeliverableCard` 与右侧「交付物」页展示，不再把源码一律叫「交付物」。
 
   ctx.slots.register(
     {
       name: 'shell.overlay',
+      // `scope` 不是 register 选项：它由 SlotMap 条目声明（ui-layout 把
+      // `shell.overlay` 声明成 kind:'list' / scope:'root'），运行时读 spec.scope。
       id: 'wexora-preview',
-      scope: 'root',
       order: 10,
       label: '预览器',
     },
-    RightPanel as unknown as ComponentType,
+    RightPanel satisfies SlotComponent<Record<string, never>>,
   )
 }

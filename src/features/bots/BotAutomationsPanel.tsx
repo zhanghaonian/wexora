@@ -11,6 +11,8 @@ import type { Translate } from './locales'
 import { Button, Switch, Tag } from '@/features/plugins/components'
 import { formatDateTime } from './visual'
 import { ensureBotsCss } from './styles'
+import { usePoll } from '@/features/shared/use-poll'
+import { sharedPollHub } from '@/features/shared/poll-hub'
 
 export interface BotAutomationsPanelProps {
   botId: string
@@ -22,6 +24,15 @@ type ScheduleKind = 'interval' | 'daily' | 'weekdays' | 'weekly' | 'cron' | 'rru
 
 const SCHEDULE_KINDS: ScheduleKind[] = ['interval', 'daily', 'weekdays', 'weekly', 'cron', 'rrule']
 
+function supportedTimeZones(): string[] {
+  const intl = Intl as unknown as { supportedValuesOf?: (key: string) => string[] }
+  try {
+    return intl.supportedValuesOf?.('timeZone') ?? []
+  } catch {
+    return []
+  }
+}
+
 export function BotAutomationsPanel(props: BotAutomationsPanelProps): React.JSX.Element {
   const { botId, host, t } = props
   const [rows, setRows] = React.useState<BotAutomation[]>([])
@@ -31,6 +42,32 @@ export function BotAutomationsPanel(props: BotAutomationsPanelProps): React.JSX.
   const [kind, setKind] = React.useState<BotAutomationKind>('schedule')
   const [scheduleKind, setScheduleKind] = React.useState<ScheduleKind>('interval')
   const [scheduleExpr, setScheduleExpr] = React.useState('1h')
+  // A-4：chatId / reportTo / signingSecretRef / timeZone 四个关键字段补齐控件。
+  const [targetChatId, setTargetChatId] = React.useState('')
+  const [reportMode, setReportMode] = React.useState<'none' | 'chat' | 'connector'>('none')
+  const [reportConnectorId, setReportConnectorId] = React.useState('')
+  const [signingSecretRef, setSigningSecretRef] = React.useState('')
+  const [timeZone, setTimeZone] = React.useState('')
+  const [chatOptions, setChatOptions] = React.useState<Array<{ sessionId: string; title: string }>>([])
+  const [connectorOptions, setConnectorOptions] = React.useState<Array<{ id: string; name: string }>>([])
+  const timeZoneOptions = React.useMemo(() => {
+    const all = supportedTimeZones()
+    const extra = ['Asia/Shanghai', 'UTC', 'Asia/Tokyo', 'Europe/London', 'America/New_York', 'America/Los_Angeles']
+    return Array.from(new Set([...extra, ...all]))
+  }, [])
+
+  React.useEffect(() => {
+    let alive = true
+    void host.chats(botId).then((list) => {
+      if (alive) setChatOptions(list.map((item) => ({ sessionId: item.sessionId, title: item.title })))
+    }).catch(() => undefined)
+    void host.listConnectors(botId).then((list) => {
+      if (alive) setConnectorOptions(list.map((item) => ({ id: item.id, name: `${item.name} (${item.service})` })))
+    }).catch(() => undefined)
+    return () => {
+      alive = false
+    }
+  }, [botId, host])
   const [eventSource, setEventSource] = React.useState('message')
   const [prompt, setPrompt] = React.useState('')
   const [lookAround, setLookAround] = React.useState(false)
@@ -41,22 +78,25 @@ export function BotAutomationsPanel(props: BotAutomationsPanelProps): React.JSX.
     ensureBotsCss()
   }, [])
 
+  const autoKey = `bot-automations:${botId}`
+  const loadAutomations = React.useCallback(() => host.listAutomations(botId), [botId, host])
   const refresh = React.useCallback(async () => {
     try {
-      setRows(await host.listAutomations(botId))
-      setError(null)
+      sharedPollHub.publish(autoKey, await loadAutomations())
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
     }
-  }, [botId, host])
-
+  }, [autoKey, loadAutomations])
+  const autoPoll = usePoll(autoKey, loadAutomations, 10_000)
   React.useEffect(() => {
-    void refresh()
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void refresh()
-    }, 10_000)
-    return () => window.clearInterval(timer)
-  }, [refresh])
+    if (autoPoll.revision === 0) return
+    if (autoPoll.data !== undefined) {
+      setRows(autoPoll.data)
+      setError(null)
+    } else if (autoPoll.error !== undefined) {
+      setError(autoPoll.error instanceof Error ? autoPoll.error.message : String(autoPoll.error))
+    }
+  }, [autoPoll.revision, autoPoll.data, autoPoll.error])
 
   const canCreate =
     name.trim().length > 0 &&
@@ -72,17 +112,27 @@ export function BotAutomationsPanel(props: BotAutomationsPanelProps): React.JSX.
     if (name.trim().length === 0 || prompt.trim().length === 0) return
     setBusy(true)
     try {
+      const reportTo =
+        reportMode === 'none'
+          ? undefined
+          : reportMode === 'chat'
+            ? { kind: 'chat' as const }
+            : { kind: 'connector' as const, ...(reportConnectorId.trim() ? { id: reportConnectorId.trim() } : {}) }
       await host.createAutomation({
         botId,
         name: name.trim(),
         kind,
-        ...(kind === 'schedule' ? { schedule: { kind: scheduleKind, expr: scheduleExpr.trim() } } : {}),
+        ...(kind === 'schedule'
+          ? { schedule: { kind: scheduleKind, expr: scheduleExpr.trim(), ...(timeZone ? { timeZone } : {}) } }
+          : {}),
         ...(kind === 'event' ? { event: { source: eventSource.trim(), filter: {} } } : {}),
-        ...(kind === 'webhook' ? { webhook: {} } : {}),
+        ...(kind === 'webhook' ? { webhook: { ...(signingSecretRef.trim() ? { signingSecretRef: signingSecretRef.trim() } : {}) } } : {}),
         prompt: prompt.trim(),
         enabled,
         lookAround,
         memoryUpkeep,
+        ...(targetChatId ? { chatId: targetChatId } : {}),
+        ...(reportTo !== undefined ? { reportTo } : {}),
       })
       setName('')
       setPrompt('')
@@ -171,7 +221,53 @@ export function BotAutomationsPanel(props: BotAutomationsPanelProps): React.JSX.
                 placeholder="30m / 09:00 / 0 9 * * 1-5"
                 aria-label={t('scheduleExpr')}
               />
+              <select
+                value={timeZone}
+                onChange={(event) => setTimeZone(event.target.value)}
+                aria-label={t('autoTimeZone')}
+              >
+                <option value="">{t('autoSystemTimeZone')}</option>
+                {timeZoneOptions.map((tz) => <option key={tz} value={tz}>{tz}</option>)}
+              </select>
             </>
+          ) : null}
+          <select
+            value={targetChatId}
+            onChange={(event) => setTargetChatId(event.target.value)}
+            aria-label={t('autoChatTarget')}
+          >
+            <option value="">{t('autoChatNewEachRun')}</option>
+            {chatOptions.map((chat) => <option key={chat.sessionId} value={chat.sessionId}>{chat.title || chat.sessionId}</option>)}
+          </select>
+          <select
+            value={reportMode}
+            onChange={(event) => setReportMode(event.target.value as 'none' | 'chat' | 'connector')}
+            aria-label={t('autoReportTarget')}
+          >
+            <option value="none">{t('autoReportNone')}</option>
+            <option value="chat">{t('autoReportHomeChat')}</option>
+            <option value="connector">{t('autoReportConnector')}</option>
+          </select>
+          {reportMode === 'connector' ? (
+            <>
+              <input
+                value={reportConnectorId}
+                onChange={(event) => setReportConnectorId(event.target.value)}
+                placeholder={t('autoReportConnector')}
+                aria-label={t('autoReportConnector')}
+              />
+              <datalist id="wx-auto-connector-ids">
+                {connectorOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </datalist>
+            </>
+          ) : null}
+          {kind === 'webhook' ? (
+            <input
+              value={signingSecretRef}
+              onChange={(event) => setSigningSecretRef(event.target.value)}
+              placeholder={t('autoSigningSecretRef')}
+              aria-label={t('autoSigningSecretRef')}
+            />
           ) : null}
           {kind === 'event' ? (
             <input

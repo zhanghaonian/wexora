@@ -6,11 +6,13 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { ensureDataDir } from '../store/paths.js'
 import { buildToolEnv } from './toolEnv.js'
-import { findSandboxHelper, toolSandboxEnabled } from '../sandbox/helper.js'
+import { requireSandboxHelper, sandboxWriteArgs, toolSandboxEnabled } from '../sandbox/helper.js'
+import { sandboxHelperArgs } from '../utils/shell.js'
+import { getSessionAccessMode } from './toolPermissions.js'
 
 export interface NotebookResult {
   language: 'python' | 'node'
@@ -24,12 +26,72 @@ export interface NotebookResult {
 
 const MAX_OUTPUT = 200_000
 
+let cachedNodeBin: string | undefined
+
+/**
+ * 取一个真正能执行 JS 的 node 可执行文件。
+ *
+ * `process.execPath` 在桌面端是 **Electron 主程序**（`Agent Desktop.exe`），
+ * 不是 node：给它传脚本路径会以「启动应用」的方式运行，轻则什么都不做、
+ * 重则在沙箱化进程里直接 FATAL（`install_dir_access.cc`：Sandboxed
+ * processes cannot read <安装目录>）。此前 notebook 的 node 单元格用的就是
+ * `process.execPath`，在桌面端 100% 失败，而服务端（纯 node）看起来正常。
+ *
+ * 解析顺序：
+ *   1. `WEXORA_NODE_BIN` 显式指定；
+ *   2. `process.execPath` 的文件名确实是 `node.exe` / `nodejs` 时直接用它；
+ *   3. 在 PATH 里找（Windows 用 `where.exe`，其余用 `which`）；
+ *   4. 都找不到才退回 `process.execPath`（至少与从前行为一致）。
+ */
+function resolveNodeBin(): string {
+  if (cachedNodeBin !== undefined) return cachedNodeBin
+  const explicit = process.env.WEXORA_NODE_BIN?.trim()
+  if (explicit !== undefined && explicit.length > 0) {
+    cachedNodeBin = explicit
+    return cachedNodeBin
+  }
+  const looksLikeNode = /(^|[/\\])node(\.exe)?$/i.test(process.execPath)
+  if (looksLikeNode) {
+    cachedNodeBin = process.execPath
+    return cachedNodeBin
+  }
+  try {
+    const isWin = process.platform === 'win32'
+    const out = execFileSync(isWin ? 'where.exe' : 'which', ['node'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5_000,
+    })
+    const found = out
+      .split(/\r?\n/)
+      .map((item) => item.trim())
+      .find((item) => item.length > 0 && (isWin ? /node\.exe$/i.test(item) : true))
+    if (found !== undefined) {
+      cachedNodeBin = found
+      return cachedNodeBin
+    }
+  } catch {
+    /* 找不到就用 fallback */
+  }
+  cachedNodeBin = process.execPath
+  return cachedNodeBin
+}
+
+/** 测试用：清掉 node 可执行文件的缓存。 */
+export function resetNodeBin(): void {
+  cachedNodeBin = undefined
+}
+
 export function runNotebook(input: {
   language: 'python' | 'node'
   code: string
   timeoutMs?: number
   /** 可选：工作目录（工具层解析到工作区内）；默认用临时目录。 */
   cwd?: string
+  /** 可选：会话 id，用于按访问模式决定写入限制。 */
+  sessionId?: string
+  /** 可选：工作区根，用于 G-1 的写入限制授权。缺省用 cwd。 */
+  workspaceRoot?: string
 }): Promise<NotebookResult> {
   const language = input.language === 'node' ? 'node' : 'python'
   const code = String(input.code ?? '')
@@ -39,7 +101,7 @@ export function runNotebook(input: {
   fs.mkdirSync(dir, { recursive: true })
   const file = path.join(dir, `${language}-${randomUUID()}.${language === 'node' ? 'js' : 'py'}`)
   fs.writeFileSync(file, code, 'utf8')
-  const command = language === 'node' ? process.execPath : 'python'
+  const command = language === 'node' ? resolveNodeBin() : 'python'
   const args = language === 'node' ? [file] : [file]
   const started = Date.now()
   return new Promise<NotebookResult>((resolve) => {
@@ -47,7 +109,18 @@ export function runNotebook(input: {
     let stderr = ''
     let timedOut = false
     let settled = false
-    const helper = toolSandboxEnabled() ? findSandboxHelper() : undefined
+    const helper = toolSandboxEnabled() ? requireSandboxHelper('notebook') : undefined
+    // G-1：notebook 与 run_command / job_start 用同一套写入限制。
+    const sessionId = input.sessionId ?? ''
+    const accessMode = getSessionAccessMode(sessionId)
+    const sandboxWrite =
+      accessMode === 'danger-full-access'
+        ? []
+        : sandboxWriteArgs({
+            mode: accessMode,
+            workspaceRoot: input.workspaceRoot ?? input.cwd ?? dir,
+            sessionId,
+          })
     const childEnv = buildToolEnv()
     const proc =
       helper === undefined
@@ -59,12 +132,19 @@ export function runNotebook(input: {
             env: childEnv,
             stdio: ['ignore', 'pipe', 'pipe'],
           })
-        : spawn(helper, ['--cwd', input.cwd ?? dir, '--', command, ...args], {
-            cwd: input.cwd ?? dir,
-            windowsHide: true,
-            env: childEnv,
-            stdio: ['ignore', 'pipe', 'pipe'],
-          })
+        : spawn(
+            helper,
+            sandboxHelperArgs([command, ...args], {
+              cwd: input.cwd ?? dir,
+              writeArgs: sandboxWrite,
+            }),
+            {
+              cwd: input.cwd ?? dir,
+              windowsHide: true,
+              env: childEnv,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            },
+          )
     const timer = setTimeout(() => {
       timedOut = true
       try {

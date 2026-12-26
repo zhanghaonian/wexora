@@ -69,6 +69,7 @@ export function apply(ctx: ClientContext): void {
   merge('llm', {
     providers: method('llm.providers'),
     discoverModels: method('llm.discoverModels'),
+    health: method('llm.health'),
   })
   merge('models', {
     catalog: method('models.catalog'),

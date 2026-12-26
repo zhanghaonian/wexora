@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SERVER_ROOT = path.resolve(HERE, '..')
@@ -17,13 +17,13 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wexora-p7-'))
 process.env.WEXORA_SERVER_DATA = tmp
 
 const { writeDocx, writeCsv, chartSvg, writeSvg, appendIcs, writeEml } = await import(
-  path.join(SERVER_ROOT, 'dist', 'services', 'officeWrite.js')
+  pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'officeWrite.js')).href
 )
-const { extractDocumentFile } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'documentText.js'))
-const { runNotebook } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'notebook.js'))
-const { runOcr } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'ocr.js'))
-const { sendImWebhook } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'im.js'))
-const { parseCsv, evaluateSheet, sheetToCsv } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'sheet.js'))
+const { extractDocumentFile } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'documentText.js')).href)
+const { runNotebook } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'notebook.js')).href)
+const { runOcr } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'ocr.js')).href)
+const { sendImWebhook } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'im.js')).href)
+const { parseCsv, evaluateSheet, sheetToCsv } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'sheet.js')).href)
 
 const results = []
 function check(name, ok, detail = '') {
@@ -86,8 +86,9 @@ const server = http.createServer((req, res) => {
   })
 })
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-const port = (server.address() as { port: number }).port
-const im = await sendImWebhook(`http://127.0.0.1:${port}/webhook`, 'hello')
+const port = server.address().port
+// 本地回环接收端显式 opt-in allowLoopback；默认仍拒绝回环（T-11）。
+const im = await sendImWebhook(`http://127.0.0.1:${port}/webhook`, 'hello', { allowLoopback: true })
 server.close()
 check('IM webhook', im.ok === true, JSON.stringify(im))
 

@@ -8,8 +8,12 @@
  * 实现：调用 `npm audit --json`，解析 vulnerabilities；high / critical
  * 默认退出码 1，报告写到 `dist/sca-report.json`。网络不可用时退出码 2，
  * 避免把「审计不了」误判成「没有漏洞」。
+ *
+ * 口径：默认只审计**会打进安装包**的依赖（`--omit=dev`）——发版门禁只该为
+ * 交付物负责，devDependencies 里的 vite / vitest 之类不该拦住出包。
+ * 要看全量（含开发依赖）用 `node scripts/sca.mjs --include-dev`。
  */
-import { spawnSync } from 'node:child_process'
+import { npmAuditJson } from './lib/npm-audit.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,19 +21,15 @@ import { fileURLToPath } from 'node:url'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..')
 const allowHigh = process.argv.includes('--allow-high')
+const includeDev = process.argv.includes('--include-dev')
 
-const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-const result = spawnSync(npmBin, ['audit', '--json'], {
-  cwd: ROOT,
-  encoding: 'utf8',
-  windowsHide: true,
-  maxBuffer: 32 * 1024 * 1024,
-})
+const auditArgs = includeDev ? ['audit', '--json'] : ['audit', '--json', '--omit=dev']
+const audit = npmAuditJson(auditArgs, { cwd: ROOT })
 
-const raw = result.stdout?.trim() ?? ''
+const raw = audit.raw
 if (raw.length === 0) {
   console.error('[sca] npm audit 没有输出（网络 / registry 不可用？）')
-  console.error(String(result.stderr ?? '').slice(0, 800))
+  console.error(audit.stderr.slice(0, 800))
   process.exit(2)
 }
 
@@ -62,7 +62,17 @@ const outDir = path.join(ROOT, 'dist')
 fs.mkdirSync(outDir, { recursive: true })
 fs.writeFileSync(
   path.join(outDir, 'sca-report.json'),
-  JSON.stringify({ generatedAt: new Date().toISOString(), metadata: report.metadata ?? {}, rows }, null, 2),
+  JSON.stringify(
+    {
+      generatedAt: new Date().toISOString(),
+      scope: includeDev ? 'all' : 'production',
+      command: `npm ${auditArgs.join(' ')}`,
+      metadata: report.metadata ?? {},
+      rows,
+    },
+    null,
+    2,
+  ),
   'utf8',
 )
 

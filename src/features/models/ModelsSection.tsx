@@ -16,7 +16,7 @@ import type { SettingsSchemaOperations } from './schema-operations'
 import type { ModelsKey } from './locales'
 import { ProviderEditor } from './ProviderEditor'
 
-type ModelsTranslate = (key: ModelsKey, params?: Record<string, unknown>) => string
+export type ModelsTranslate = (key: ModelsKey, params?: Record<string, unknown>) => string
 
 /** slot `inject` 提供的依赖。 */
 export interface ModelsSectionInjected {
@@ -208,6 +208,29 @@ function ProviderRowCard(props: {
   const credential = row.credential
   const dot =
     credential === undefined ? undefined : credential.configured ? 'done' : row.apiKeyEnv !== undefined ? 'error' : undefined
+  // L-13：接入 llm.health 探针，provider 行展示最近可用性与延迟 chip。
+  const [healthChip, setHealthChip] = useState<{ ok: boolean; label: string; title?: string } | undefined>(undefined)
+  useEffect(() => {
+    let cancelled = false
+    const llmApi = api.llm as unknown as { health?: (payload?: unknown) => Promise<unknown> } | undefined
+    if (typeof llmApi?.health !== 'function') return undefined
+    void llmApi.health({}).then((raw) => {
+      if (cancelled) return
+      const res = raw as { result?: { value?: { providers?: Array<{ id: string; ok: boolean; latencyMs: number; error?: string }> }; providers?: Array<{ id: string; ok: boolean; latencyMs: number; error?: string }> } } & { providers?: Array<{ id: string; ok: boolean; latencyMs: number; error?: string }> }
+      const list = res?.result?.value?.providers ?? res?.result?.providers ?? res?.providers ?? []
+      const found = list.find((item) => item.id === row.entry.provider)
+      if (found !== undefined) {
+        setHealthChip(
+          found.ok
+            ? { ok: true, label: `${found.latencyMs}ms` }
+            : { ok: false, label: '不可用', ...(found.error !== undefined ? { title: found.error } : {}) },
+        )
+      }
+    }).catch(() => {
+      /* 探针失败不阻断模型页正常使用 */
+    })
+    return () => { cancelled = true }
+  }, [api.llm, row.entry.provider])
 
   return (
     <div style={rowCard}>
@@ -217,6 +240,15 @@ function ProviderRowCard(props: {
           <span style={rowName}>{row.entry.displayName}</span>
           <span style={rowTag}>{row.entry.provider}</span>
           {!row.entry.active && <span style={rowTag}>{row.entry.declared === true ? 'custom' : 'dormant'}</span>}
+          {healthChip !== undefined && (
+            <span
+              data-health={healthChip.ok ? 'ok' : 'error'}
+              title={healthChip.title}
+              style={{ ...rowTag, color: healthChip.ok ? 'var(--wx-success)' : 'var(--wx-danger, #d33)' }}
+            >
+              {healthChip.label}
+            </span>
+          )}
         </span>
         <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 4 }}>
           <Primitives.Button variant="outline" size="sm" onClick={onEdit}>

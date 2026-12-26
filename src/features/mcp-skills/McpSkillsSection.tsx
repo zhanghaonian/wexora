@@ -15,8 +15,7 @@
 import React from 'react'
 import { Button, Modal, Switch, Tag } from '@/features/plugins/components'
 import { MarketPanel } from './MarketPanel'
-import { zh } from './locales'
-import type { McpSkillsKey } from './locales'
+import { zh , McpSkillsKey } from './locales'
 import type {
   MarketMcpEntry,
   McpCreateInput,
@@ -54,7 +53,10 @@ export interface McpSkillsSectionInjected {
   host: McpSkillsHost
 }
 
-export interface McpSkillsSectionProps extends Partial<McpSkillsSectionInjected> {}
+export interface McpSkillsSectionProps extends Partial<McpSkillsSectionInjected> {
+  requestedTab?: string
+  requestedTabSeq?: number
+}
 
 const CSS = `
 .wx-mcp-page{display:flex;flex-direction:column;gap:14px;width:100%;height:100%;min-height:0;box-sizing:border-box;color:var(--wx-label-primary)}
@@ -121,9 +123,12 @@ const CSS = `
   border-top:1px solid var(--wx-border-l1);min-height:28px}
 .wx-mcp-card-foot .wx-mcp-meta{flex:1 1 auto;min-width:0;overflow:hidden}
 .wx-mcp-card-foot .wx-mcp-acts{flex:none}
-.wx-mcp-meta{display:flex;align-items:center;gap:6px;min-width:0;font-size:11px;line-height:16px;
-  color:var(--wx-label-caption);flex-wrap:wrap}
-.wx-mcp-acts{margin-left:auto;display:inline-flex;align-items:center;gap:2px}
+.wx-mcp-meta{display:flex;align-items:center;gap:8px;min-width:0;font-size:11px;line-height:16px;
+  color:var(--wx-label-tertiary);flex-wrap:wrap}
+.wx-mcp-acts{margin-left:auto;display:inline-flex;align-items:center;gap:4px}
+.wx-mcp-act[data-primary="true"]{padding:0 12px;background:var(--wx-state-business-primary);color:#fff;font-weight:500}
+.wx-mcp-act[data-primary="true"]:hover:not(:disabled){background:var(--wx-state-business-primary);filter:brightness(1.08);color:#fff}
+.wx-mcp-act[data-primary="true"]:disabled{opacity:.4}
 .wx-mcp-act{height:26px;padding:0 8px;border:0;border-radius:7px;background:0 0;color:var(--wx-label-secondary);
   font-family:inherit;font-size:12px;line-height:26px;cursor:pointer;white-space:nowrap;
   transition:background var(--wx-duration-fast) var(--wx-ease-in-out),color var(--wx-duration-fast) var(--wx-ease-in-out)}
@@ -986,6 +991,16 @@ export function McpSkillsSection(props: McpSkillsSectionProps): React.ReactNode 
   const [skills, setSkills] = React.useState<SkillDirectoryEntry[]>([])
   const [loading, setLoading] = React.useState({ mcp: true, skills: true })
   const [view, setView] = React.useState<'market' | 'mcp' | 'skills'>('market')
+
+  // 支持外部深链（如 openPage('mcp-skills', { tab: 'skills' })）直接切到指定标签。
+  React.useEffect(() => {
+    const target = props.requestedTab
+    if (target === 'skill' || target === 'skills' || target === 'mcp' || target === 'market') {
+      setView(target === 'skill' ? 'skills' : target)
+      setNotice('')
+      setError('')
+    }
+  }, [props.requestedTab, props.requestedTabSeq])
   const [mcpQuery, setMcpQuery] = React.useState('')
   const [skillQuery, setSkillQuery] = React.useState('')
   const [notice, setNotice] = React.useState('')

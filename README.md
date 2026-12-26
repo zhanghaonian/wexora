@@ -30,7 +30,7 @@ Wexora 把对话、工具调用、工作区、MCP、技能与模型管理收进�
 
 - **一个安装包**：NSIS 定制安装器（默认当前用户安装、无需管理员提权），内置自研后端、Rust 启动器与 `wexora-sandbox` 沙箱进程，无需预装 Node / Python
 - **模型自由**：7 种协议、12 家内置提供方、32 个目录模型，另支持自动发现、本地 Ollama 与任意兼容端点
-- **真实工具链**：87 个静态注册内置工具（普通会话 81 个 + Bots 专属 6 个），外加 MCP 动态工具与声明式 HTTP 自定义工具
+- **真实工具链**：89 个静态注册内置工具（普通会话 83 个 + Bots 专属 6 个），外加 MCP 动态工具与声明式 HTTP 自定义工具
 - **可控可回退**：Plan 逐行批注审批、Goal 预算循环、Enter 排队 / Ctrl+Enter 安全边界插话、三档过程视图、按文件审阅变更与范围化回滚
 - **开源可审计**：MIT 许可，参数级权限审批、Windows 受限令牌沙箱、SSRF 防护与 HMAC-SHA256 哈希链审计随仓库提供
 
@@ -48,14 +48,16 @@ Wexora 把对话、工具调用、工作区、MCP、技能与模型管理收进�
 ## Your dev loop, agentified
 
 <details>
-<summary><b>87 个内置工具与过程透明</b> — 真实工具名、写前观察、原子写入与溢出保护</summary>
+<summary><b>89 个内置工具与过程透明</b> — 真实工具名、写前观察、原子写入与溢出保护</summary>
+
+> 五大核心能力（设计、生图、Office 文件、浏览器自动化、电脑操作）的团队上手指南见 [docs/AGENT-CAPABILITIES-GUIDE.md](docs/AGENT-CAPABILITIES-GUIDE.md)。
 
 - **文件与代码检索**：`read_file`、`write_file`、`edit_file`、`apply_patch`、`list_dir`、`glob`、`search_text`、`view_image`、`move_file`、`delete_file`、`stat`、`wait_for_change`，以及 `index_workspace` + `semantic_search`（40 行分块、本地哈希向量）
 - **终端与后台任务**：`run_command`（可转后台 job）、`job_start / job_list / job_output / job_kill`（最多 4 个并发任务、512 KiB 环形缓冲）、`run_interactive` 持久交互式 PTY
 - **Git 与工作树**：`git_status`、`git_diff`、`git_log`、`git_checkpoint`、`git_commit`、`git_restore`、`git_merge_worktree`
-- **网络与浏览器**：`web_fetch`（支持 `render=true` CDP 渲染）、`web_search`（DuckDuckGo → Bing 回退）、`browser_open`、`browser_cdp`
-- **Windows 桌面与多媒体**：剪贴板读写、`mouse_click`、`type_text`、`key_press`、`window_list`、`window_click` 等电脑操作，`screenshot`、`ocr`（`chi_sim+eng`）、`screen_record`（1–10fps PNG 帧序列）、`tts`（SAPI 语音播报）
-- **办公与创作**：`office_write` 生成 DOCX / CSV / XLSX / PPTX（**10 主题 × 9 版式 × 4 预设**），`document_ingest` 解析 PDF / DOCX / XLSX / PPTX 入知识库，`sheet_calc` 表格公式计算，6 个 Notebook 工具，`chart_svg`、`image_svg`、`image_generate`（`gpt-image-1`）
+- **网络与浏览器**：`web_fetch`（支持 `render=true` CDP 渲染）、`web_search`（DuckDuckGo → Bing 回退）、`browser_open`（系统浏览器或受控浏览器双模式）、`browser_cdp`（Chrome / Edge 自动发现与注册表定位、二进制安全分帧、多标签、元素快照 ref / CSS / 文本定位、点击 / 填充 / 下拉选择 / 组合键 / 滚动 / 条件等待 / 文件上传 / 截图回传 / 导出 PDF / 控制台日志与下载记录，崩溃自动重建，SSRF 与域名 allowlist 守卫）
+- **Windows 桌面与多媒体**：剪贴板读写、`computer_use` 桌面统一闭环（observe 截图+网格坐标 / focus_window 聚焦 / ui_tree 控件枚举 / ui_action 原生 Invoke·ValuePattern 与回退点击、setValue、type、key），以及细粒度 `mouse_click` / `type_text`（中文与长文本剪贴板粘贴后恢复原剪贴板）/ `key_press`（支持 `ctrl+c`、`win+d` 组合键）/ `window_list`（UTF-8 无乱码）/ `window_click`、`screenshot`（多显示器虚拟屏 / 区域 / 窗口截图并回传压缩预览）、`ocr`、`screen_record`、`tts`
+- **办公、设计与创作**：`design_render` 视觉渲染器（6 种模板 poster / social-card / infographic / cover / ui-mockup / brand-board × 6 套主题 × 自定义 HTML，输出 PNG / JPEG / PDF 并保留可编辑 HTML，自动检测文字截断/超出版心，回传预览供模型自检）；`image_generate`（OpenAI Images 含 `/images/edits` 参考图/蒙版编辑 + Gemini 原生图像模型，自动复用已配置 LLM 提供方密钥或 `WEXORA_IMAGE_API_KEY` / `OPENAI_API_KEY`，支持多图、透明背景与预览回传）；`office_write` 生成 DOCX（多级标题 / 图片嵌入 / 引用代码块 / 页眉页脚页码）/ CSV / XLSX（公式 / 货币百分比日期格式 / 自动列宽 / 筛选合并）/ PPTX（**10 主题 × 12 版式 × 4 预设**，支持配图 cover 裁剪、原生矢量 chart、metrics 卡片、notes 演讲者备注）/ PDF；`chart_svg`（多系列柱状 / 折线 / 面积 / 饼图 / 环形图与负值），`image_svg`、`document_ingest`、`sheet_calc` 与 6 个 Notebook 工具
 - **记忆、计划与子智能体**：`memory_remember / forget / search`、`todo_write`、`plan_mode`、`plan_update`、`goal`、`ask_user_question`、`json_mode`、`json_output`，8 个子智能体工具与技能 / 工作流 / 日程 / 邮件草稿 / IM 通知 / SSH 隧道工具（`email_draft` 只建草稿不直接发信，`im_send` 走飞书 / 钉钉 / 企业微信 Webhook）
 - **Bots 专属 6 工具**：`bot_memory`、`bot_soul`、`bot_items`、`bot_automation`、`bot_reply`、`bot_worker`（普通会话不暴露）
 - **工具写保护**：路径与符号链接逃逸拦截、写入前哈希/mtime 外部修改观察、原子写入、超过 50 KB 大输出自动溢出落盘；`read-only` 模式拦截写入、执行、网络与未注册工具
@@ -70,7 +72,7 @@ Wexora 把对话、工具调用、工作区、MCP、技能与模型管理收进�
 - **侧边栏 3 大页面入口**：「智能体」（16 个页签）、「机器人」（10 个页签）、「MCP 与技能」（3 个页签）
 - **消息引用与追溯**：`@` 引用最多 12 个会话或 8 个文件；执行轨迹 `trace` / 火焰图 `traceTree`；`needsMe.list` 汇总跨会话待你处理事项
 - **快捷键**：`Ctrl+K` 命令面板、`Ctrl+P` 工作区文件跳转、`Ctrl+Alt+B` 右侧面板、`Ctrl+T` 浏览器、`Ctrl+\`` 终端、`Ctrl+,` 设置、`Super+Shift+W` 全局唤醒；审批卡支持 `1` / `2` 快捷决策
-- **原生桌面能力**：Electron 原生窗口、系统托盘、系统通知、开机自启、`electron-updater` 检查 GitHub Releases 更新；全局 4 套内置 Agent 预设（默认助手 / 规划顾问 / 研究助手 / 工程搭档）
+- **原生桌面能力**：Electron 原生窗口、系统托盘、系统通知、开机自启、`electron-updater` 检查 GitHub Releases 更新；全局 5 套内置 Agent 预设（默认助手 / 规划顾问 / 研究助手 / 工程搭档 / 设计创作）
 
 </details>
 
@@ -78,7 +80,7 @@ Wexora 把对话、工具调用、工作区、MCP、技能与模型管理收进�
 <summary><b>MCP、技能与自定义工具</b> — 三层扩展生态（非插件市场）</summary>
 
 - **MCP**：`stdio` / `http`（Streamable HTTP）/ `sse` 三种传输；`none` / `bearer` / `oauth2` / `authorizationCode` / `device` 五种认证（OAuth2 PKCE + 自动刷新）；工具 allowlist、域名 allowlist、roots / sampling / elicitation 支持；市场源接入 ModelScope 与 Hugging Face；工具以 `mcp__<server>__<tool>` 注入会话
-- **技能（Skills）**：用户层 `data/skills.json`、工作区层 `.alpha/skills/<slug>/SKILL.md`、全局层 `<dataDir>/skills/SKILL.md` 三层优先级合并，最多 8 个常驻且合计不超过 20,000 字符；内置 4 个模板（code-review / daily-report / data-analysis / doc-writing）与 ModelScope / Hugging Face 导入、版本回滚，支持 `skill` 调用与 `skill_capture` 沉淀
+- **技能（Skills）**：用户层 `data/skills.json`、工作区层 `.alpha/skills/<slug>/SKILL.md`、全局层 `<dataDir>/skills/SKILL.md` 三层优先级合并，最多 8 个常驻且合计不超过 20,000 字符；内置 9 个模板（code-review / daily-report / data-analysis / doc-writing，以及新增的 visual-design / image-creation / office-deliverables / browser-automation / desktop-automation）与 ModelScope / Hugging Face 导入、版本回滚，支持 `skill` 调用与 `skill_capture` 沉淀
 - **自定义 HTTP 工具**：声明式定义接口、参数 schema 与鉴权，URL/Header/Body 支持 `{{args.key}}` 占位与 `$ref:` 凭据库引用（凭据不落明文配置）
 - **预设治理**：`wexora-v2` 配置（14 个配置块），优先级 `workspace > user > builtin`；支持评测集发布门禁与灰度金丝雀回滚。仓库另提供本地 SPDX-2.3 SBOM 生成与校验（`agent-p2:verify` 中的本地供应链核验脚本），与第三方插件安装无关
 
@@ -91,7 +93,7 @@ Wexora 把对话、工具调用、工作区、MCP、技能与模型管理收进�
 - **自动发现模型清单**：支持 `openai-completions`、`openai-responses`、`anthropic-messages`、`ollama` 四类协议在线拉取模型列表（目录中 Ollama 与 Azure 默认 `models: []`，靠发现填充）
 - **12 家内置提供方（32 个目录模型）**：DeepSeek（2）、LongCat（3）、OpenAI（6）、Anthropic（4）、Qwen（3）、Moonshot（3）、Zhipu（3）、MiniMax（2）、Gemini（3）、AWS Bedrock（3），以及 Ollama 与 Azure OpenAI（动态发现）
 - **稳定性与成本控制**：最多 5 次指数退避重试；**降级链只在首 token 产出前生效**（已开始流式输出后不静默换模型）；Anthropic 主链路 prompt caching；上下文占用到约 80% 窗口自动 compact
-- **模型对比与 Agent 预设**：`modelCompare` 为**串行**对比（最多 6 个模型，便于对照输出质量与成本；需要并行执行任务请用 `task_parallel`）；4 套内置预设开箱即用
+- **模型对比与 Agent 预设**：`modelCompare` 为**串行**对比（最多 6 个模型，便于对照输出质量与成本；需要并行执行任务请用 `task_parallel`）；5 套内置预设开箱即用
 
 </details>
 
@@ -125,7 +127,7 @@ Wexora 把对话、工具调用、工作区、MCP、技能与模型管理收进�
 | 数据留在本地，仅监听 `127.0.0.1` + 令牌鉴权 | ✓ | — |
 | 单安装包，零外部运行时依赖 | ✓ | — |
 | 7 种模型协议 / 12 家提供方 / 32 目录模型 | ✓ | Limited |
-| 87 内置工具 + MCP / 技能 / HTTP 自定义工具 | ✓ | Partial |
+| 89 内置工具 + MCP / 技能 / HTTP 自定义工具 | ✓ | Partial |
 | Plan 逐行批注 + Goal 循环 + 排队/安全边界插话 | ✓ | — |
 | 有身份的 Bots + worktree worker + 定时/连接器 | ✓ | — |
 | 三档权限 + 受限令牌沙箱 + SSRF 防护 + HMAC 审计链 | ✓ | Limited |

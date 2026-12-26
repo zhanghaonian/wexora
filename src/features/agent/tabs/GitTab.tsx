@@ -10,6 +10,8 @@
  *   - 选中改动文件 → 「恢复」回到 HEAD（或指定 ref）；
  *   - 最近提交列表。
  */
+import { useT } from '../../i18n-bridge'
+import { AGENT_NS } from '../locales'
 import React from 'react'
 import type { AgentHost } from '../host'
 import { AgentButton, EmptyState, ErrorText, Hint, StatusChip, messageOf, type Translate } from './shared'
@@ -30,6 +32,7 @@ interface LogEntry {
 }
 
 export function GitTab(props: { host: AgentHost; t: Translate; sessionId: string | undefined }): React.ReactNode {
+  const tUi = useT(AGENT_NS);
   const { host, t, sessionId } = props
   const [status, setStatus] = React.useState<Awaited<ReturnType<AgentHost['gitStatus']>> | undefined>(undefined)
   const [log, setLog] = React.useState<LogEntry[]>([])
@@ -127,8 +130,8 @@ export function GitTab(props: { host: AgentHost; t: Translate; sessionId: string
         <EmptyState
           text={
             reason === 'not-a-repo'
-              ? '当前工作区不是 git 仓库。先在会话工作区里 `git init`。'
-              : '当前会话没有工作区。'
+              ? tUi('currentWorkspaceIsNotA')
+              : tUi('currentSessionHasNoWorkspace')
           }
         />
       ) : (
@@ -136,25 +139,25 @@ export function GitTab(props: { host: AgentHost; t: Translate; sessionId: string
           <div className="wx-agent-card">
             <div className="wx-agent-row">
               <div className="wx-agent-row-main">
-                <span className="wx-agent-row-title">分支 {status?.branch ?? '（未知）'}</span>
+                <span className="wx-agent-row-title">{tUi('branch')}{' '}{status?.branch ?? tUi('unknown')}</span>
                 <span className="wx-agent-row-meta">
                   {status?.dirty === true
                     ? `${status.entries?.length ?? 0} 个文件有改动`
-                    : '工作区干净'}
+                    : tUi('workingTreeClean')}
                   {status?.ahead !== undefined && status.ahead > 0 ? ` · 领先 ${status.ahead}` : ''}
                   {status?.behind !== undefined && status.behind > 0 ? ` · 落后 ${status.behind}` : ''}
                 </span>
               </div>
               <StatusChip
                 color={status?.dirty === true ? 'warn' : 'ok'}
-                label={status?.dirty === true ? '有改动' : '干净'}
+                label={status?.dirty === true ? tUi('modified') : tUi('clean')}
               />
             </div>
             <div className="wx-agent-row" style={{ marginTop: 8 }}>
               <div className="wx-agent-row-main">
-                <AgentButton label="打快照" disabled={busy} onClick={() => void checkpoint()} />
+                <AgentButton label={tUi('snapshot')} disabled={busy} onClick={() => void checkpoint()} />
                 <AgentButton
-                  label={`恢复选中（${selected.length}）`}
+                  label={tUi('restoreSelectedP0', { p0: (selected.length) })}
                   variant="danger"
                   disabled={busy || selected.length === 0}
                   onClick={() => void restore()}
@@ -186,10 +189,10 @@ export function GitTab(props: { host: AgentHost; t: Translate; sessionId: string
                       <span className="wx-agent-row-title">{entry.path}</span>
                       <span className="wx-agent-row-meta">
                         {entry.code}
-                        {entry.staged ? ' · 已暂存' : ''}
+                        {entry.staged ? tUi('staged') : ''}
                       </span>
                     </label>
-                    <AgentButton label="查看差异" disabled={busy} onClick={() => void showDiff(entry.path)} />
+                    <AgentButton label={tUi('viewDiff')} disabled={busy} onClick={() => void showDiff(entry.path)} />
                   </div>
                 )
               })}
@@ -200,7 +203,7 @@ export function GitTab(props: { host: AgentHost; t: Translate; sessionId: string
             <div className="wx-agent-card">
               <div className="wx-agent-row">
                 <div className="wx-agent-row-main">
-                  <span className="wx-agent-row-title">差异</span>
+                  <span className="wx-agent-row-title">{tUi('diff')}</span>
                 </div>
               </div>
               <pre
@@ -223,7 +226,7 @@ export function GitTab(props: { host: AgentHost; t: Translate; sessionId: string
             <div className="wx-agent-card">
               <div className="wx-agent-row">
                 <div className="wx-agent-row-main">
-                  <span className="wx-agent-row-title">最近提交</span>
+                  <span className="wx-agent-row-title">{tUi('recentCommits')}</span>
                 </div>
               </div>
               {log.map((entry) => (

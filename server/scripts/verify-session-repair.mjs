@@ -13,7 +13,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SERVER_ROOT = path.resolve(HERE, '..')
@@ -37,7 +37,7 @@ const record = {
 }
 fs.writeFileSync(path.join(tmp, 'sessions.json'), JSON.stringify({ sessions: [record] }), 'utf8')
 
-const { SessionService } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'sessions.js'))
+const { SessionService } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'sessions.js')).href)
 const service = new SessionService(undefined)
 const item = service.list().items.find((row) => row.sessionId === 's-repair')
 const persisted = JSON.parse(fs.readFileSync(path.join(tmp, 'sessions.json'), 'utf8'))

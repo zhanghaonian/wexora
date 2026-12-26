@@ -5,6 +5,8 @@
  * 模板应用。不是拖拽画布，但足以编辑节点、参数和依赖。
  */
 
+import { useT } from '../../i18n-bridge'
+import { AGENT_NS } from '../locales'
 import React from 'react'
 import yaml from 'js-yaml'
 import type { AgentHost, WorkflowHistoryEntry, WorkflowValidation } from '../host'
@@ -46,6 +48,7 @@ function text(value: unknown): string {
 }
 
 export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
+  const tUi = useT(AGENT_NS);
   const { host, t } = props
   const [workflows, setWorkflows] = React.useState<WorkflowSummary[]>([])
   const [selectedId, setSelectedId] = React.useState('')
@@ -299,7 +302,7 @@ export function WorkflowTab(props: WorkflowTabProps): React.ReactNode {
           value={selectedId}
           onChange={(event) => select(event.target.value)}
         >
-          {workflows.length === 0 && <option value="">（没有工作流）</option>}
+          {workflows.length === 0 && <option value="">{tUi('noWorkflow')}</option>}
           {workflows.map((workflow) => (
             <option key={text(workflow.id)} value={text(workflow.id)}>
               {text(workflow.name) || text(workflow.id)}

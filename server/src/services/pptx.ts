@@ -12,6 +12,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import { detectImageMeta } from '../utils/imageMeta.js'
 
 // ------------------------------------------------------------------ ZIP
 
@@ -131,6 +132,9 @@ export type PptxLayout =
   | 'timeline'
   | 'compare'
   | 'table'
+  | 'image'
+  | 'metrics'
+  | 'chart'
   | 'closing'
 
 export interface PptxTheme {
@@ -274,6 +278,19 @@ export const PPTX_THEMES: Record<PptxThemeId, PptxTheme> = {
   },
 }
 
+export interface PptxChartSpec {
+  type: 'bar' | 'line'
+  title?: string
+  labels: string[]
+  values: number[]
+}
+
+export interface PptxMetric {
+  value: string | number
+  label: string
+  note?: string
+}
+
 export interface PptxSlide {
   title: string
   subtitle?: string
@@ -293,6 +310,29 @@ export interface PptxSlide {
   steps?: string[]
   /** table：表格版式。 */
   table?: { headers: string[]; rows: Array<Array<string | number>> }
+  /** 演讲者备注（写入 notesSlide，放映演示者视图可见）。 */
+  notes?: string
+  /** 配图绝对路径（PNG / JPEG），image / background / content 版式使用。 */
+  image?: string
+  /** 图片位置：right（左文右图，默认）/ top（上图下文）/ background（全屏背景）。 */
+  imagePosition?: 'right' | 'top' | 'background'
+  imageCaption?: string
+  /** metrics 版式：核心指标卡片。 */
+  metrics?: PptxMetric[]
+  /** chart 版式：原生矢量可编辑柱状 / 折线图。 */
+  chart?: PptxChartSpec
+}
+
+export interface PptxWriteOptions {
+  /** 页脚左侧自定义文字（默认仅显示页码，不强行打品牌水印）。 */
+  footerText?: string
+}
+
+interface SlideMediaContext {
+  imageRelId?: string
+  imageSize?: { width: number; height: number }
+  imageCrop?: { l: number; t: number; r: number; b: number }
+  footerText?: string
 }
 
 /** 一键版式预设：模型只需给内容，版式按位置自动分配。 */
@@ -303,6 +343,7 @@ function applyPreset(slides: PptxSlide[], preset: PptxPreset | undefined): PptxS
   const last = slides.length - 1
   return slides.map((slide, index) => {
     if (slide.layout !== undefined) return slide
+    if (index !== 0 && (slide.image !== undefined || slide.metrics !== undefined || slide.chart !== undefined)) return slide
     let layout: PptxLayout = 'content'
     if (index === 0) layout = 'cover'
     else if (index === last) layout = 'closing'
@@ -424,9 +465,10 @@ function background(theme: PptxTheme): string {
   return `<p:bg><p:bgPr><a:solidFill><a:srgbClr val="${theme.bg}"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>`
 }
 
-function footer(theme: PptxTheme, index: number, total: number): string {
+function footer(theme: PptxTheme, index: number, total: number, footerText?: string): string {
+  const label = footerText !== undefined && footerText.trim() !== '' ? `${footerText}  ·  ` : ''
   return textBox(90, 'Footer', M, SLIDE_H - 480_000, CONTENT_W, 260_000, [
-    paragraph(`WEXORA  ·  ${index + 1} / ${total}`, { size: 1000, color: theme.muted, font: theme.font }),
+    paragraph(`${label}${index + 1} / ${total}`, { size: 1000, color: theme.muted, font: theme.font }),
   ])
 }
 
@@ -624,8 +666,211 @@ function layoutClosing(slide: PptxSlide, theme: PptxTheme): string[] {
   return shapes
 }
 
-function slideShapes(slide: PptxSlide, index: number, total: number, theme: PptxTheme): string[] {
-  const layout: PptxLayout = slide.layout ?? (index === 0 ? 'cover' : 'content')
+function pic(id: number, name: string, rId: string, x: number, y: number, w: number, h: number, crop?: { l: number; t: number; r: number; b: number }, rounded = true): string {
+  const srcRect = crop !== undefined && (crop.l > 0 || crop.t > 0 || crop.r > 0 || crop.b > 0)
+    ? `<a:srcRect l="${crop.l}" t="${crop.t}" r="${crop.r}" b="${crop.b}"/>`
+    : ''
+  const geom = rounded
+    ? '<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 3500"/></a:avLst></a:prstGeom>'
+    : '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+  return (
+    `<p:pic><p:nvPicPr><p:cNvPr id="${id}" name="${escapeXml(name)}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>` +
+    `<p:blipFill><a:blip r:embed="${rId}"/>${srcRect}<a:stretch><a:fillRect/></a:stretch></p:blipFill>` +
+    `<p:spPr><a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/></a:xfrm>${geom}</p:spPr></p:pic>`
+  )
+}
+
+function overlayRect(id: number, x: number, y: number, w: number, h: number, color: string, opacity: number): string {
+  return (
+    `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="Overlay"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>` +
+    `<p:spPr><a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>` +
+    `<a:solidFill><a:srgbClr val="${color}"><a:alpha val="${Math.round(Math.max(0, Math.min(1, opacity)) * 100000)}"/></a:srgbClr></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr>` +
+    `<p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>`
+  )
+}
+
+function connector(id: number, x1: number, y1: number, x2: number, y2: number, color: string, widthPt = 22000): string {
+  const x = Math.min(x1, x2)
+  const y = Math.min(y1, y2)
+  const w = Math.max(1, Math.abs(x2 - x1))
+  const h = Math.max(1, Math.abs(y2 - y1))
+  const flipH = x2 < x1 ? ' flipH="1"' : ''
+  const flipV = y2 < y1 ? ' flipV="1"' : ''
+  return (
+    `<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="${id}" name="Line${id}"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr>` +
+    `<p:spPr><a:xfrm${flipH}${flipV}><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/></a:xfrm>` +
+    `<a:prstGeom prst="straightConnector1"><a:avLst/></a:prstGeom><a:ln w="${widthPt}"><a:solidFill><a:srgbClr val="${color}"/></a:solidFill></a:ln></p:spPr></p:cxnSp>`
+  )
+}
+
+function layoutImage(slide: PptxSlide, theme: PptxTheme, media: SlideMediaContext): string[] {
+  const rId = media.imageRelId
+  if (rId === undefined) return layoutContent(slide, theme)
+  const pos = slide.imagePosition ?? 'right'
+  const shapes: string[] = []
+  if (pos === 'background') {
+    shapes.push(pic(2, 'BackgroundImage', rId, 0, 0, SLIDE_W, SLIDE_H, media.imageCrop, false))
+    shapes.push(overlayRect(3, 0, 0, SLIDE_W, SLIDE_H, '050B1A', 0.58))
+    shapes.push(overlayRect(4, M - 200_000, 1_450_000, Math.round(CONTENT_W * 0.62), 3_600_000, '0B132B', 0.68))
+    shapes.push(textBox(5, 'Title', M, 1_800_000, Math.round(CONTENT_W * 0.56), 1_500_000, [
+      paragraph(slide.title, { size: 3600, bold: true, color: 'FFFFFF', font: theme.font }),
+    ]))
+    const items = slide.bullets ?? (slide.body !== undefined ? slide.body.split(/\r?\n/).filter(Boolean) : [])
+    if (items.length > 0) {
+      shapes.push(textBox(6, 'Bullets', M, 3_450_000, Math.round(CONTENT_W * 0.56), 2_200_000, [
+        ...items.slice(0, 6).map((item) => paragraph(item, { size: 1600, color: 'E5EDF8', font: theme.font, bullet: true, spaceBefore: 350 })),
+      ]))
+    }
+    return shapes
+  }
+  shapes.push(accentBar(theme), titleBlock(theme, slide.title))
+  shapes.push(line(4, 'Rule', M, 1_750_000, 1_600_000, theme.accent, 25_400))
+  const items = slide.bullets ?? (slide.body !== undefined ? slide.body.split(/\r?\n/).filter(Boolean) : [])
+  if (pos === 'top') {
+    const imgY = 1_950_000
+    shapes.push(pic(20, 'Picture', rId, 2_200_000, imgY, 7_792_000, 2_750_000, media.imageCrop, true))
+    if (slide.imageCaption !== undefined && slide.imageCaption !== '') {
+      shapes.push(textBox(21, 'Caption', 2_200_000, imgY + 2_800_000, 7_792_000, 320_000, [
+        paragraph(slide.imageCaption, { size: 1100, color: theme.muted, font: theme.font, align: 'ctr' }),
+      ]))
+    }
+    shapes.push(textBox(5, 'Bullets', M, 5_150_000, CONTENT_W, 1_300_000, [
+      ...items.slice(0, 3).map((item) => paragraph(item, { size: 1500, color: theme.text, font: theme.font, bullet: true, spaceBefore: 200 })),
+    ]))
+    return shapes
+  }
+  const leftW = 5_100_000
+  const imgX = M + leftW + 420_000
+  const imgW = CONTENT_W - leftW - 420_000
+  const imgY = 1_950_000
+  const imgH = 3_950_000
+  if (items.length > 0) {
+    shapes.push(textBox(5, 'Bullets', M, imgY, leftW, imgH, [
+      ...items.slice(0, 6).map((item) => paragraph(item, { size: 1700, color: theme.text, font: theme.font, bullet: true, spaceBefore: 520 })),
+    ]))
+  }
+  if (slide.body !== undefined && slide.body !== '' && (slide.bullets === undefined || slide.bullets.length === 0)) {
+    shapes.push(textBox(6, 'Body', M, imgY, leftW, imgH, [
+      paragraph(slide.body, { size: 1700, color: theme.text, font: theme.font }),
+    ]))
+  }
+  shapes.push(pic(20, 'Picture', rId, imgX, imgY, imgW, imgH, media.imageCrop, true))
+  if (slide.imageCaption !== undefined && slide.imageCaption !== '') {
+    shapes.push(textBox(21, 'Caption', imgX, imgY + imgH + 80_000, imgW, 340_000, [
+      paragraph(slide.imageCaption, { size: 1100, color: theme.muted, font: theme.font, align: 'ctr' }),
+    ]))
+  }
+  return shapes
+}
+
+function layoutMetrics(slide: PptxSlide, theme: PptxTheme): string[] {
+  const metrics: PptxMetric[] = (slide.metrics && slide.metrics.length > 0 ? slide.metrics : (slide.steps ?? []).map((s) => ({ value: s, label: '' }))).slice(0, 6)
+  const shapes = [accentBar(theme), titleBlock(theme, slide.title)]
+  if (slide.subtitle !== undefined && slide.subtitle !== '') {
+    shapes.push(textBox(4, 'Subtitle', M, 1_450_000, CONTENT_W, 420_000, [
+      paragraph(slide.subtitle, { size: 1500, color: theme.muted, font: theme.font }),
+    ]))
+  }
+  const cols = Math.min(3, Math.max(1, metrics.length))
+  const rows = Math.ceil(metrics.length / cols)
+  const gap = 320_000
+  const cardW = Math.floor((CONTENT_W - gap * (cols - 1)) / cols)
+  const top = slide.subtitle !== undefined && slide.subtitle !== '' ? 2_100_000 : 1_900_000
+  const availH = SLIDE_H - top - 720_000
+  const cardH = Math.floor((availH - gap * Math.max(0, rows - 1)) / Math.max(1, rows))
+  metrics.forEach((m, index) => {
+    const col = index % cols
+    const row = Math.floor(index / cols)
+    const x = M + col * (cardW + gap)
+    const y = top + row * (cardH + gap)
+    const accent = index % 2 === 0 ? theme.accent : theme.accent2
+    shapes.push(rect(20 + index * 5, `MetricCard${index}`, x, y, cardW, cardH, theme.card, { radius: true, line: theme.cardLine }))
+    shapes.push(rect(21 + index * 5, `MetricAccent${index}`, x, y, cardW, 70_000, accent))
+    shapes.push(textBox(22 + index * 5, `MetricValue${index}`, x + 280_000, y + 260_000, cardW - 560_000, Math.floor(cardH * 0.42), [
+      paragraph(String(m.value), { size: 3400, bold: true, color: accent, font: theme.font }),
+    ]))
+    shapes.push(textBox(23 + index * 5, `MetricLabel${index}`, x + 280_000, y + Math.floor(cardH * 0.52), cardW - 560_000, 520_000, [
+      paragraph(m.label, { size: 1500, bold: true, color: theme.text, font: theme.font }),
+    ]))
+    if (m.note !== undefined && m.note !== '') {
+      shapes.push(textBox(24 + index * 5, `MetricNote${index}`, x + 280_000, y + Math.floor(cardH * 0.72), cardW - 560_000, 420_000, [
+        paragraph(m.note, { size: 1150, color: theme.muted, font: theme.font }),
+      ]))
+    }
+  })
+  return shapes
+}
+
+function layoutChart(slide: PptxSlide, theme: PptxTheme): string[] {
+  const chart = slide.chart
+  if (chart === undefined || chart.values.length === 0) return layoutContent(slide, theme)
+  const shapes = [accentBar(theme), titleBlock(theme, slide.chart?.title !== undefined ? `${slide.title} · ${chart.title}` : slide.title)]
+  const left = 950_000
+  const top = 2_050_000
+  const w = CONTENT_W - 100_000
+  const h = 3_900_000
+  const values = chart.values.map((v) => Number.isFinite(v) ? v : 0)
+  const minV = Math.min(0, ...values)
+  const maxV = Math.max(0, ...values)
+  const span = maxV - minV || 1
+  const yOf = (v: number): number => Math.round(top + h - ((v - minV) / span) * h)
+  const yZero = yOf(0)
+  shapes.push(rect(50, 'PlotBg', left, top, w, h, theme.card, { radius: true, line: theme.cardLine }))
+
+  for (let i = 0; i <= 4; i += 1) {
+    const val = minV + (span * i) / 4
+    const y = yOf(val)
+    shapes.push(line(60 + i, `Grid${i}`, left + 200_000, y, w - 400_000, theme.cardLine, 9_525))
+    shapes.push(textBox(70 + i, `Tick${i}`, left - 40_000, y - 110_000, 260_000, 220_000, [
+      paragraph(Number(val.toFixed(1)).toString(), { size: 950, color: theme.muted, font: theme.font, align: 'r' }),
+    ]))
+  }
+
+  const count = values.length
+  const slotW = (w - 500_000) / Math.max(1, count)
+  const points: Array<{ x: number; y: number }> = []
+  values.forEach((value, index) => {
+    const cx = left + 250_000 + slotW * index + slotW / 2
+    points.push({ x: Math.round(cx), y: yOf(value) })
+    const label = (chart.labels[index] ?? String(index + 1)).slice(0, 10)
+    shapes.push(textBox(120 + index * 2, `XLabel${index}`, Math.round(cx - slotW * 0.46), top + h + 120_000, Math.round(slotW * 0.92), 380_000, [
+      paragraph(label, { size: 1050, color: theme.muted, font: theme.font, align: 'ctr' }),
+    ]))
+  })
+
+  if (chart.type === 'bar') {
+    const barW = Math.max(60_000, Math.round(slotW * 0.56))
+    values.forEach((value, index) => {
+      const y = yOf(value)
+      const barH = Math.max(20_000, Math.abs(yZero - y))
+      const x = Math.round(left + 250_000 + slotW * index + (slotW - barW) / 2)
+      const barTop = value >= 0 ? y : yZero
+      const color = index % 2 === 0 ? theme.accent : theme.accent2
+      shapes.push(rect(300 + index, `Bar${index}`, x, barTop, barW, barH, color, { radius: true }))
+      if (count <= 16) {
+        shapes.push(textBox(350 + index, `Val${index}`, x - 80_000, value >= 0 ? barTop - 260_000 : barTop + barH + 30_000, barW + 160_000, 240_000, [
+          paragraph(String(value), { size: 1000, bold: true, color: theme.text, font: theme.font, align: 'ctr' }),
+        ]))
+      }
+    })
+  } else {
+    for (let i = 0; i < points.length - 1; i += 1) {
+      const a = points[i]!
+      const b = points[i + 1]!
+      shapes.push(connector(300 + i, a.x, a.y, b.x, b.y, theme.accent, 28_575))
+    }
+    points.forEach((p, index) => {
+      shapes.push(oval(380 + index, `Pt${index}`, p.x - 65_000, p.y - 65_000, 130_000, theme.accent))
+    })
+  }
+  return shapes
+}
+
+function slideShapes(slide: PptxSlide, index: number, total: number, theme: PptxTheme, media: SlideMediaContext = {}): string[] {
+  const inferred: PptxLayout | undefined =
+    slide.layout ??
+    (slide.image !== undefined && index !== 0 ? 'image' : slide.metrics !== undefined ? 'metrics' : slide.chart !== undefined ? 'chart' : undefined)
+  const layout: PptxLayout = inferred ?? (index === 0 ? 'cover' : 'content')
   let shapes: string[]
   switch (layout) {
     case 'cover':
@@ -649,18 +894,27 @@ function slideShapes(slide: PptxSlide, index: number, total: number, theme: Pptx
     case 'table':
       shapes = layoutTable(slide, theme)
       break
+    case 'image':
+      shapes = layoutImage(slide, theme, media)
+      break
+    case 'metrics':
+      shapes = layoutMetrics(slide, theme)
+      break
+    case 'chart':
+      shapes = layoutChart(slide, theme)
+      break
     case 'closing':
       shapes = layoutClosing(slide, theme)
       break
     default:
-      shapes = layoutContent(slide, theme)
+      shapes = slide.image !== undefined ? layoutImage(slide, theme, media) : layoutContent(slide, theme)
       break
   }
-  if (layout !== 'cover' && layout !== 'closing') shapes.push(footer(theme, index, total))
+  if (layout !== 'cover' && layout !== 'closing') shapes.push(footer(theme, index, total, media.footerText))
   return shapes
 }
 
-function slideXml(slide: PptxSlide, index: number, total: number, theme: PptxTheme): string {
+function slideXml(slide: PptxSlide, index: number, total: number, theme: PptxTheme, media: SlideMediaContext = {}): string {
   return (
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n` +
     `<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ` +
@@ -669,9 +923,39 @@ function slideXml(slide: PptxSlide, index: number, total: number, theme: PptxThe
     `<p:cSld>${background(theme)}<p:spTree>` +
     `<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>` +
     `<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>` +
-    slideShapes(slide, index, total, theme).join('') +
+    slideShapes(slide, index, total, theme, media).join('') +
     `</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>`
   )
+}
+
+function notesSlideXml(notes: string): string {
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+<p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>
+<p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes Placeholder"/><p:cNvSpPr txBox="1"/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/>
+<p:txBody><a:bodyPr/><a:lstStyle/>${notes.split(/\r?\n/).map((line) => `<a:p>${run(line, { size: 1200, color: '1F2937', font: 'Microsoft YaHei' })}</a:p>`).join('')}</p:txBody></p:sp>
+</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>`
+}
+
+function notesMasterXml(): string {
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:notesMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+<p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
+<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+<p:notesStyle><a:lvl1pPr><a:defRPr sz="1200"/></a:lvl1pPr></p:notesStyle></p:notesMaster>`
+}
+
+function coverCrop(srcW: number, srcH: number, boxW: number, boxH: number): { l: number; t: number; r: number; b: number } {
+  const imgRatio = srcW / Math.max(1, srcH)
+  const boxRatio = boxW / Math.max(1, boxH)
+  if (imgRatio > boxRatio) {
+    const keep = boxRatio / imgRatio
+    const crop = Math.round(((1 - keep) / 2) * 100000)
+    return { l: crop, t: 0, r: crop, b: 0 }
+  }
+  const keep = imgRatio / boxRatio
+  const crop = Math.round(((1 - keep) / 2) * 100000)
+  return { l: 0, t: crop, r: 0, b: crop }
 }
 
 // ------------------------------------------------------------------ 主题 XML
@@ -730,20 +1014,58 @@ export function writePptx(
   slides: PptxSlide[],
   themeId: PptxThemeId = 'dark-tech',
   preset?: PptxPreset,
+  options: PptxWriteOptions = {},
 ): void {
   if (slides.length === 0) throw new Error('slides 不能为空')
   const theme = PPTX_THEMES[themeId] ?? PPTX_THEMES['dark-tech']
   const laidOut = applyPreset(slides, preset)
   const slideIds = laidOut.map((_, index) => index + 1)
+
+  // 预读配图并去重到共享媒体文件，同时计算 cover 裁剪比例避免拉伸变形。
+  const mediaFiles: Array<{ name: string; data: Buffer }> = []
+  const mediaPathToEntry = new Map<string, { fileName: string; width: number; height: number }>()
+  const slideMedia: SlideMediaContext[] = laidOut.map((slide) => {
+    const ctx: SlideMediaContext = { ...(options.footerText !== undefined ? { footerText: options.footerText } : {}) }
+    if (slide.image !== undefined && slide.image !== '') {
+      if (!fs.existsSync(slide.image)) throw new Error(`PPTX 配图不存在：${slide.image}`)
+      const existing = mediaPathToEntry.get(slide.image)
+      let record = existing
+      if (record === undefined) {
+        const data = fs.readFileSync(slide.image)
+        const meta = detectImageMeta(data)
+        if (meta.mimeType !== 'image/png' && meta.mimeType !== 'image/jpeg') {
+          throw new Error(`PPTX 配图仅支持 PNG / JPEG（当前 ${meta.mimeType}）：${slide.image}`)
+        }
+        const fileName = `image${mediaFiles.length + 1}.${meta.ext === 'jpg' ? 'jpg' : 'png'}`
+        mediaFiles.push({ name: `ppt/media/${fileName}`, data })
+        record = { fileName, width: meta.width ?? 1200, height: meta.height ?? 800 }
+        mediaPathToEntry.set(slide.image, record)
+      }
+      ctx.imageRelId = 'rId100'
+      const pos = slide.imagePosition ?? 'right'
+      const boxW = pos === 'background' ? SLIDE_W : pos === 'top' ? 7_792_000 : CONTENT_W - 5_100_000 - 420_000
+      const boxH = pos === 'background' ? SLIDE_H : pos === 'top' ? 2_750_000 : 3_950_000
+      ctx.imageCrop = coverCrop(record.width, record.height, boxW, boxH)
+    }
+    return ctx
+  })
+
+  const hasNotes = laidOut.some((slide) => typeof slide.notes === 'string' && slide.notes.trim().length > 0)
+  const hasPng = mediaFiles.some((item) => item.name.endsWith('.png'))
+  const hasJpg = mediaFiles.some((item) => item.name.endsWith('.jpg'))
   const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
 <Default Extension="xml" ContentType="application/xml"/>
+${hasPng ? '<Default Extension="png" ContentType="image/png"/>' : ''}
+${hasJpg ? '<Default Extension="jpg" ContentType="image/jpeg"/>' : ''}
 <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
 <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
 <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
 <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+<Override PartName="/ppt/notesMasters/notesMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml"/>
 ${slideIds.map((id) => `<Override PartName="/ppt/slides/slide${id}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>`).join('\n')}
+${hasNotes ? slideIds.map((id) => `<Override PartName="/ppt/notesSlides/notesSlide${id}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>`).join('\n') : ''}
 </Types>`
   const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
@@ -752,6 +1074,7 @@ ${slideIds.map((id) => `<Override PartName="/ppt/slides/slide${id}.xml" ContentT
   const presentation = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
 <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>
+<p:notesMasterIdLst><p:notesMasterId r:id="rIdNotesMaster"/></p:notesMasterIdLst>
 <p:sldIdLst>${slideIds.map((id, index) => `<p:sldId id="${256 + index}" r:id="rId${index + 2}"/>`).join('')}</p:sldIdLst>
 <p:sldSz cx="${SLIDE_W}" cy="${SLIDE_H}"/>
 <p:notesSz cx="6858000" cy="9144000"/>
@@ -761,6 +1084,7 @@ ${slideIds.map((id) => `<Override PartName="/ppt/slides/slide${id}.xml" ContentT
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>
 ${slideIds.map((id, index) => `<Relationship Id="rId${index + 2}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${id}.xml"/>`).join('\n')}
 <Relationship Id="rId${slideIds.length + 2}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
+<Relationship Id="rIdNotesMaster" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster" Target="notesMasters/notesMaster1.xml"/>
 </Relationships>`
   const master = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" preserve="1">
@@ -799,20 +1123,48 @@ ${slideIds.map((id, index) => `<Relationship Id="rId${index + 2}" Type="http://s
     { name: 'ppt/slideLayouts/slideLayout1.xml', data: Buffer.from(layout, 'utf8') },
     { name: 'ppt/slideLayouts/_rels/slideLayout1.xml.rels', data: Buffer.from(layoutRels, 'utf8') },
     { name: 'ppt/theme/theme1.xml', data: Buffer.from(themeXml(theme), 'utf8') },
+    { name: 'ppt/notesMasters/notesMaster1.xml', data: Buffer.from(notesMasterXml(), 'utf8') },
+    {
+      name: 'ppt/notesMasters/_rels/notesMaster1.xml.rels',
+      data: Buffer.from(
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>`,
+        'utf8',
+      ),
+    },
+    ...mediaFiles.map((file) => ({ name: file.name, data: file.data })),
   ]
   laidOut.forEach((slide, index) => {
     const id = index + 1
-    entries.push({ name: `ppt/slides/slide${id}.xml`, data: Buffer.from(slideXml(slide, index, laidOut.length, theme), 'utf8') })
+    const media = slideMedia[index] ?? {}
+    const mediaFile = slide.image !== undefined ? mediaPathToEntry.get(slide.image)?.fileName : undefined
+    entries.push({ name: `ppt/slides/slide${id}.xml`, data: Buffer.from(slideXml(slide, index, laidOut.length, theme, media), 'utf8') })
+    const notesPart = hasNotes
+      ? `<Relationship Id="rIdNotes" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide${id}.xml"/>`
+      : ''
+    const imagePart = mediaFile !== undefined
+      ? `<Relationship Id="rId100" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${mediaFile}"/>`
+      : ''
     entries.push({
       name: `ppt/slides/_rels/slide${id}.xml.rels`,
       data: Buffer.from(
         `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+${imagePart}${notesPart}
 </Relationships>`,
         'utf8',
       ),
     })
+    if (hasNotes) {
+      entries.push({ name: `ppt/notesSlides/notesSlide${id}.xml`, data: Buffer.from(notesSlideXml(slide.notes ?? ''), 'utf8') })
+      entries.push({
+        name: `ppt/notesSlides/_rels/notesSlide${id}.xml.rels`,
+        data: Buffer.from(
+          `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster" Target="../notesMasters/notesMaster1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="../slides/slide${id}.xml"/></Relationships>`,
+          'utf8',
+        ),
+      })
+    }
   })
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   fs.writeFileSync(filePath, writeZip(entries))

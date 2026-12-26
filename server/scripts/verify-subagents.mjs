@@ -72,12 +72,17 @@ async function startSelfHosted() {
       yield { type: 'finish', reason: { kind: 'stop' } }
     },
   }
-  const sessions = new SessionService(executor, {
-    skillsPrompt: () => '',
-    agentPreset: () => undefined,
-    tools: { run: async () => ({ content: '' }) },
-    toolList: () => [],
-  })
+  const sessions = new SessionService(
+    executor,
+    {
+      skillsPrompt: () => '',
+      agentPreset: () => undefined,
+      tools: { run: async () => ({ content: '' }) },
+      toolList: () => [],
+    },
+    // 默认模型选择器：本脚本用 mock executor，原先漏传导致子会话报「尚未选择模型」。
+    () => ({ provider: 'mock', model: 'mock-chat' }),
+  )
   registerMethods({
     'session.list': async () => sessions.list(),
     'session.create': async (payload) => sessions.create(payload ?? {}),

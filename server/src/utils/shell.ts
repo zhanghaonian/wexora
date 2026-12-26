@@ -78,6 +78,23 @@ export function sandboxArgvFor(
 }
 
 /**
+ * 拼出 `wexora-sandbox.exe` 的完整 argv（含辅助进程自己的参数）。
+ *
+ * 抽成一个函数的原因：三个调用点（`run_command` / `job_start` / `notebook`）
+ * 之前各自手写 `['--cwd', cwd, '--', ...argv]`，写入限制参数一旦加进来，
+ * 三处必然漏一处——漏掉的那条路径就静默变成无限制执行。
+ *
+ * `writeArgs` 由 `sandbox/helper.ts` 的 `sandboxWriteArgs()` 产出；为空数组
+ * 表示不加写入限制（辅助进程缺失 / 旧版本 / 非 Windows）。
+ */
+export function sandboxHelperArgs(
+  commandArgv: string[],
+  options: { cwd: string; writeArgs?: string[] },
+): string[] {
+  return ['--cwd', options.cwd, ...(options.writeArgs ?? []), '--', ...commandArgv]
+}
+
+/**
  * 普通 `spawn(..., { shell: true })` 用的命令字符串。
  *
  * bash / powershell 走临时脚本文件（换行与引号都安全）；路径带空格时显式加引号。

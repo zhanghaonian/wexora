@@ -7,6 +7,9 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import net from 'node:net'
 import { randomUUID } from 'node:crypto'
+import { assertToolNetworkHost } from './networkPolicy.js'
+import { requireSandboxHelper, toolSandboxEnabled } from '../sandbox/helper.js'
+import { sandboxHelperArgs } from '../utils/shell.js'
 
 export interface Tunnel {
   id: string
@@ -40,11 +43,32 @@ export async function openTunnel(input: {
 }): Promise<Tunnel> {
   const host = String(input.host ?? '').trim()
   const port = Number(input.port)
-  if (host.length === 0 || !Number.isFinite(port) || port <= 0) throw new Error('host / port is required')
+  if (host.length === 0 || !Number.isFinite(port) || port <= 0 || port > 65535 || !Number.isInteger(port)) {
+    throw new Error('host / port is required')
+  }
+  const user = typeof input.user === 'string' ? input.user.trim() : ''
+  if (user.length > 0 && !/^[A-Za-z0-9._-]{1,64}$/.test(user)) {
+    throw new Error(`invalid ssh user: ${user}`)
+  }
+  // T-11：SSH 目标必须过 allowlist，host 走严格格式校验（拒绝 `-oProxyCommand=` 参数注入）。
+  assertToolNetworkHost(host)
   const localPort = input.localPort ?? (await freePort())
-  const target = input.user !== undefined && input.user.length > 0 ? `${input.user}@${host}` : host
-  const proc = spawn('ssh', ['-N', '-o', 'ExitOnForwardFailure=yes', '-L', `127.0.0.1:${localPort}:127.0.0.1:${port}`, target], {
+  const target = user.length > 0 ? `${user}@${host}` : host
+  const sshArgs = [
+    '-N',
+    '-o', 'ExitOnForwardFailure=yes',
+    '-o', 'BatchMode=yes',
+    '-o', 'ConnectTimeout=15',
+    '-L', `127.0.0.1:${localPort}:127.0.0.1:${port}`,
+    target,
+  ]
+  // 走 Job Object 沙箱辅助进程（可用时），把 ssh 子进程收拢进进程树；找不到辅助进程时回落普通 spawn。
+  const helper = toolSandboxEnabled() ? requireSandboxHelper('ssh_tunnel') : undefined
+  const spawnCmd = helper ?? 'ssh'
+  const spawnArgs = helper !== undefined ? sandboxHelperArgs(['ssh', ...sshArgs], { cwd: process.cwd() }) : sshArgs
+  const proc = spawn(spawnCmd, spawnArgs, {
     windowsHide: true,
+    shell: false,
     stdio: ['ignore', 'ignore', 'pipe'],
   })
   const tunnel: Tunnel = {
@@ -52,7 +76,7 @@ export async function openTunnel(input: {
     host,
     port,
     localPort,
-    ...(input.user === undefined ? {} : { user: input.user }),
+    ...(user.length > 0 ? { user } : {}),
     ...(proc.pid === undefined ? {} : { pid: proc.pid }),
   }
   proc.stderr?.on('data', (chunk: Buffer) => {

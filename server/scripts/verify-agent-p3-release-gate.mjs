@@ -114,6 +114,42 @@ fs.mkdirSync(emptyDir, { recursive: true })
 const emptySummary = await runReleaseGate({ dataDir: emptyDir })
 check('无证据时仅告警', emptySummary.ok === true && emptySummary.errors.length === 0 && emptySummary.warnings.length > 0)
 
+// ------------------------------------------------------------- E-1：high advisory + 真实 CLI 退出码
+import { spawnSync } from 'node:child_process'
+
+const badHigh = makeCase('bad-high')
+writeJson(path.join(badHigh.sbomDir, 'p1.json'), {
+  spdxVersion: 'SPDX-2.3',
+  SPDXID: 'SPDXRef-p1',
+  name: 'p1',
+  version: '1.0.0',
+  generatedAt: new Date(now).toISOString(),
+  plugin: { id: 'p1', version: '1.0.0' },
+  packages: [{ name: 'lodash', version: '4.17.20' }],
+  source: 'wexora-sbom',
+})
+writeJson(badHigh.advisoriesFile, {
+  scan: { command: 'fixture', packages: 1 },
+  advisories: [{ id: 'ADV-HIGH', package: 'lodash', affectedRange: '<4.17.21', severity: 'high', summary: 'high fixture' }],
+})
+const badHighSummary = await runReleaseGate({ ...badHigh, strict: true })
+check('high advisory 阻断发布（strict）', badHighSummary.ok === false && names(badHighSummary.errors).includes('sbom:advisory'))
+
+function cliExit(fixture) {
+  const r = spawnSync(process.execPath, [
+    path.join(ROOT, 'scripts', 'release-gate.mjs'),
+    '--strict',
+    '--data-dir', fixture.dataDir,
+    '--sbom-dir', fixture.sbomDir,
+    '--advisories', fixture.advisoriesFile,
+    '--eval', fixture.evalFile,
+  ], { encoding: 'utf8' })
+  return r.status
+}
+check('CLI --strict 命中 high advisory 进程退出码为 1', cliExit(badHigh) === 1)
+check('CLI --strict eval 未通过进程退出码为 1', cliExit(badEval) === 1)
+check('CLI --strict 全部证据合规进程退出码为 0', cliExit(good) === 0)
+
 console.log(`\n${results.filter((item) => item.ok).length}/${results.length} 项通过`)
 fs.rmSync(tmp, { recursive: true, force: true })
 process.exit(results.every((item) => item.ok) ? 0 : 1)

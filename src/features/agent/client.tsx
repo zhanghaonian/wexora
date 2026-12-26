@@ -118,7 +118,7 @@ export function apply(ctx: ClientContext): void {
             name: 'settings.section',
             id: 'context',
             order: 41,
-            label: () => ctx.locale.bind(AGENT_NS)('contextReasoningTitle'),
+            label: () => ctx.locale.bind(AGENT_NS)('contextNav'),
             inject: () => ({ host: buildHost(ctx), t: ctx.locale.bind(AGENT_NS) }),
           },
           ContextSettingsSection,

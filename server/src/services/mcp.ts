@@ -16,7 +16,8 @@ import { McpSession, DEFAULT_TIMEOUT, type McpToolInfo } from '../mcp/client.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
 import { auditLog } from './audit.js'
 import { redactValue } from '../utils/redact.js'
-import { isHostAllowed } from './networkPolicy.js'
+import { assertToolNetworkTarget } from './networkPolicy.js'
+import { ToolError } from './urlGuard.js'
 import { questionService } from './questions.js'
 import { currentToolSession } from './toolPermissions.js'
 
@@ -345,14 +346,12 @@ export class McpService {
       void cached.close().catch(() => undefined)
     }
     if (record.transport === 'http' || record.transport === 'sse') {
-      let hostname = ''
       try {
-        hostname = new URL(record.url).hostname
-      } catch {
-        throw new Error(`MCP 服务器 URL 无效：${record.url}`)
-      }
-      if (!isHostAllowed(hostname)) {
-        throw new Error(`MCP 服务器域名不在 allowlist 内：${hostname}`)
+        await assertToolNetworkTarget(record.url, { allowPrivate: true, ...(currentToolSession() === undefined ? {} : { sessionId: currentToolSession() }) })
+      } catch (error) {
+        const err = new Error(`MCP 服务器网络策略拒绝：${error instanceof Error ? error.message : String(error)}`) as Error & { code?: string }
+        if (error instanceof ToolError) err.code = error.code
+        throw err
       }
     }
     const session =

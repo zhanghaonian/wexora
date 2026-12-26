@@ -35,10 +35,15 @@ param(
     # 只解包（electron-builder --dir），不构建 NSIS 安装包
     [switch]$Dir,
     # 构建后推送到 GitHub Releases（需要 GH_TOKEN / GITHUB_TOKEN）
-    [switch]$Publish
+    [switch]$Publish,
+    # 跳过发布门禁（release:gate --strict + sca）。默认**不跳过**：本地出包同样受门禁约束。
+    # 只在明确知道自己在做什么时用（例如纯 UI 调试包），CI / 发版路径从不传这个开关。
+    [switch]$SkipReleaseGate
 )
 
 $ErrorActionPreference = "Stop"
+# U-2：发布包（-Publish / dist:publish）强制要求两个主 exe 签名有效，不允许 best-effort 放行。
+if ($Publish) { $env:WEXORA_REQUIRE_SIGNED = "1" }
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -145,11 +150,32 @@ if (-not $SkipShell) {
 # 这两步以前只在 npm run pack / dist 里做，build.bat -> build-exe.ps1 完全跳过。
 # 结果：extraResources 里声明的 server/node_modules 不存在，afterPack 又硬性要求
 # 启动器存在，干净机器上必然打出「双击后后端 ERR_MODULE_NOT_FOUND」的坏包。
+# Windows 上 rustup 默认装在 %USERPROFILE%\.cargo\bin，但不一定写进 PATH（本机实测如此）。
+if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
+    $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+    if (Test-Path (Join-Path $cargoBin "rustc.exe")) {
+        $env:Path = "$cargoBin;$env:Path"
+    }
+}
 $launcher = Join-Path $root "shell\launcher\wexora-launcher.exe"
 $serverModules = Join-Path $root "server\node_modules\@deepseek-ai\cordis\package.json"
+$serverManifest = Join-Path $root "server\node_modules\.wexora-collected.json"
 Write-Host "`n==> 准备后端依赖与沙箱兼容启动器" -ForegroundColor Cyan
-if ($SkipBuild -and (Test-Path $serverModules) -and (Test-Path $launcher)) {
-    Write-Host "    -SkipBuild：沿用现有 server\node_modules 与启动器" -ForegroundColor DarkGray
+# E-6：-SkipBuild 也不能沿用陈旧的 server\node_modules——manifest 必须比
+# package-lock.json 与 package.json 新，且自检清单存在。
+$depsFresh = $false
+if ((Test-Path $serverModules) -and (Test-Path $serverManifest)) {
+    $mTime = (Get-Item $serverManifest).LastWriteTimeUtc
+    $lockTime = (Get-Item (Join-Path $root "package-lock.json")).LastWriteTimeUtc
+    $pkgTime = (Get-Item (Join-Path $root "package.json")).LastWriteTimeUtc
+    if ($mTime -gt $lockTime -and $mTime -gt $pkgTime) { $depsFresh = $true }
+}
+if ($SkipBuild -and $depsFresh -and (Test-Path $launcher)) {
+    Write-Host "    -SkipBuild：server\node_modules 清单新鲜（manifest 晚于 lockfile/package.json），沿用现有产物" -ForegroundColor DarkGray
+}
+elseif ($SkipBuild -and (Test-Path $serverModules)) {
+    Write-Host "    -SkipBuild：server\node_modules 清单缺失或已过期，重新执行 collect:server（仅依赖重收集）" -ForegroundColor Yellow
+    Invoke-Native { & npm run collect:server } -FailMessage "收集后端依赖失败（npm run collect:server）"
 }
 else {
     Invoke-Native { & npm run collect:server } -FailMessage "收集后端依赖失败（npm run collect:server）"
@@ -352,6 +378,21 @@ $stale = @(Get-ChildItem (Join-Path $root "dist") -File -ErrorAction SilentlyCon
 foreach ($file in $stale) {
     Write-Host "    删除 $($file.Name)" -ForegroundColor DarkGray
     Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+}
+
+# ---------------------------------------------------------------- 4d. 发布门禁
+# E-1：`release:gate --strict` 与 `sca` 以前只存在于 package.json 里，没有任何出包路径
+# 会执行它们——SBOM 命中 critical、或最近一次 live eval 未通过，照样出包。
+# 现在两道门禁都拦在 electron-builder 之前：证据先采集（采不到就失败），门禁失败即终止。
+Write-Host "`n==> 发布门禁（release:gate --strict + sca）" -ForegroundColor Cyan
+if ($SkipReleaseGate) {
+    Write-Host "    跳过（-SkipReleaseGate）：本次出包未经门禁，请勿用于正式发布。" -ForegroundColor Yellow
+}
+else {
+    Invoke-Native { & npm run build:server } -FailMessage "发布门禁依赖 server\dist\services\sbom.js；npm run build:server 失败。"
+    Invoke-Native { & npm run prepare:evidence } -FailMessage "发布证据采集失败（SBOM / advisory 库）。门禁不伪造证据，请按上方提示修好后重试。"
+    Invoke-Native { & npm run release:gate } -FailMessage "发布门禁未通过（live eval 未通过 / 命中 high、critical advisory / 证据缺失）。要跳过请显式加 -SkipReleaseGate，并自行承担风险。"
+    Invoke-Native { & npm run sca } -FailMessage "依赖供应链检查未通过（生产依赖命中 high / critical）。要跳过请显式加 -SkipReleaseGate。"
 }
 
 # ---------------------------------------------------------------- 5. electron-builder

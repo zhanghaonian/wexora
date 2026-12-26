@@ -10,19 +10,31 @@
  * 装配逻辑在 `boot.ts`（幂等，StrictMode 安全）。
  */
 
+import { translate , useT } from '../i18n-bridge'
+import { WEXORA_CHAT_NS } from './locales'
 import React, { useEffect, useRef, useState } from 'react'
 import './wexora-tune.css'
+import './wexora-p2.css'
+import './wexora-fusion.css'
+import './wexora-review.css'
 import { bootChatDomain, type ChatDomainSession } from './boot'
 import { HidePreviewBadge } from './PreviewBadge'
 import { TopBar } from '@/features/topbar'
 import { Onboarding } from '@/features/onboarding'
 import { SidebarNav } from '@/features/sidebar-nav/SidebarNav'
+import { NeedsMeInbox } from './needs-me'
 import { openWexoraSettings } from '@/features/sidebar-nav/bridge'
 import { CommandPalette } from './command-palette'
-import { SessionTabs } from './session-tabs'
+import { CustomCommandsModal } from './CustomCommandsModal'
 import { openSessionById } from './rpc-bridge'
+import { startNotificationMonitor } from './notification-monitor'
+import { closePage } from '@/features/pages/store'
+import { openBotsPage } from '@/features/bots/page-state'
+import type { NotificationAction } from '../../../shell/src/notification-policy'
 import { LogViewer } from './log-viewer'
 import { applyAppearance } from './appearance'
+import { ChatViewportEnhancer } from './chat-view-enhancer'
+import { startLightboxEnhancer } from './rich-lightbox'
 
 type Status =
   | { phase: 'booting' }
@@ -30,6 +42,7 @@ type Status =
   | { phase: 'error'; message: string }
 
 export function ChatDomain(): React.JSX.Element {
+  const tUi = useT(WEXORA_CHAT_NS);
   const hostRef = useRef<HTMLDivElement | null>(null)
   const [status, setStatus] = useState<Status>({ phase: 'booting' })
   const [splashDone, setSplashDone] = useState(false)
@@ -68,11 +81,11 @@ export function ChatDomain(): React.JSX.Element {
     }
     const markBackendDone = (): void => {
       backendDone = true
-      splash?.setStatus('正在进入…')
+      splash?.setStatus(translate(WEXORA_CHAT_NS, 'entering'))
       maybeHide()
     }
 
-    splash?.setStatus('正在装配对话域…')
+    splash?.setStatus(translate(WEXORA_CHAT_NS, 'loadingConversationDomain2'))
 
     bootChatDomain().then(
       (session) => {
@@ -149,6 +162,9 @@ export function ChatDomain(): React.JSX.Element {
     applyAppearance()
   }, [])
 
+  // P2-4：图片增强灯箱（Markdown 图片灯箱 + 官方附件灯箱工具条注入）。
+  useEffect(() => startLightboxEnhancer(), [])
+
   // P3-12：命令面板的「查看主进程日志」通过 window 事件打开。
   useEffect(() => {
     const open = (): void => setLogsOpen(true)
@@ -171,11 +187,72 @@ export function ChatDomain(): React.JSX.Element {
     return () => window.clearInterval(timer)
   }, [status.phase])
 
+  // 全局通知监听：会话完成边沿 + 跨会话审批/提问（后台持续轮询、首次基线、跨窗口去重）。
+  const readySession = status.phase === 'ready' ? status.session : null
+  useEffect(() => {
+    if (readySession === null) return
+    return startNotificationMonitor(readySession.ctx)
+  }, [readySession])
+
+  // 点击原生通知后的深链动作：跳指定会话 / Bot 详情 / 系统设置更新卡。
+  useEffect(() => {
+    const timers = new Set<number>()
+    const openSession = (sessionId: string): void => {
+      closePage()
+      let attempts = 0
+      const timer = window.setInterval(() => {
+        attempts += 1
+        if (openSessionById(sessionId) || attempts >= 75) {
+          window.clearInterval(timer)
+          timers.delete(timer)
+          if (attempts < 75) {
+            // 会话打开后尝试高亮待处理审批/提问卡（没有卡片时不打扰）。
+            const highlight = window.setTimeout(() => {
+              timers.delete(highlight)
+              const card = document.querySelector<HTMLElement>('.wx-approval, [data-wx-question-card]')
+              if (card !== null) {
+                card.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                card.classList.add('wx-needs-flash')
+              }
+            }, 600)
+            timers.add(highlight)
+          }
+        }
+      }, 200)
+      timers.add(timer)
+    }
+    const off = window.wexora?.onNotificationAction?.((action: NotificationAction) => {
+      if (action.type === 'session') {
+        openSession(action.sessionId)
+        return
+      }
+      if (action.type === 'bot') {
+        openBotsPage(action.botId)
+        return
+      }
+      if (action.type === 'settings') {
+        openWexoraSettings(action.section ?? 'system')
+        return
+      }
+      openWexoraSettings('system')
+    })
+    return () => {
+      off?.()
+      timers.forEach((timer) => window.clearInterval(timer))
+    }
+  }, [])
+
   // 把框架的主题色回报给主进程（窗口背景 / Windows caption 按钮色）。
   // 框架的 ThemePresenter 在主题切换时写 body[data-ds-dark-theme] 与根
   // color-scheme；这里观察该属性，并读 --wx-* 的计算值（桥接 --dsw-*）。
   // 主进程不硬编码颜色，窗口 chrome 与界面同源。
   useEffect(() => {
+    // 旧版顶部会话标签条已移除，清理遗留的本地存储键。
+    try {
+      window.localStorage.removeItem('wexora-open-tabs')
+    } catch {
+      /* ignore */
+    }
     const report = (): void => {
       const bridge = window.wexora
       if (!bridge) return
@@ -216,15 +293,16 @@ export function ChatDomain(): React.JSX.Element {
       {/* 顶部应用栏（第 1 条 caption + 第 2 条会话标题） */}
       <TopBar />
 
-      {/* P3-4：会话多标签。没有打开的标签时不占高度。 */}
-      <SessionTabs />
-
       {/* 框架的 UI renderer 挂载点：占满顶栏以下的高度 */}
       <div style={{ position: 'relative', flex: 1, minHeight: 0 }}>
         <div ref={hostRef} style={{ position: 'absolute', inset: 0, top: 0 }} />
         <SidebarNav />
+        <NeedsMeInbox />
         <HidePreviewBadge />
         <CommandPalette />
+        <CustomCommandsModal />
+        {/* P2-6 / P2-7：role=log、Alt+↑/↓ 导航、smooth 回底、新消息角标与自动加载更早 */}
+        <ChatViewportEnhancer />
       </div>
 
       {logsOpen && <LogViewer onClose={() => setLogsOpen(false)} />}
@@ -237,15 +315,15 @@ export function ChatDomain(): React.JSX.Element {
       )}
 
       {status.phase === 'booting' && (
-        <Overlay title="正在装配对话域…" hint="首次装配会载入 conversation / layout / sidebar / tool 等 client bundle" />
+        <Overlay title={tUi('loadingConversationDomain')} hint={tUi('firstLoadFetchesClientBundles')} />
       )}
 
       {status.phase === 'error' && (
         <Overlay
-          title="对话域装配失败"
+          title={tUi('failedToLoadConversationDomain')}
           hint={status.message}
           tone="error"
-          action={{ label: '重试后端并重新装配', onClick: () => retry() }}
+          action={{ label: tUi('retryBackendAndReload'), onClick: () => retry() }}
         />
       )}
     </div>

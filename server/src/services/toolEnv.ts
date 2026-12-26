@@ -25,13 +25,17 @@ const ALLOWED = new Set([
   'SYSTEMROOT',
   'SYSTEMDRIVE',
   'OS',
-  // 临时目录
+  // 临时目录（TEMP/TMP 是 Windows 名，TMPDIR 是 POSIX/macOS 名）
   'TEMP',
   'TMP',
+  'TMPDIR',
   // 用户身份与主目录
   'USERPROFILE',
   'HOMEDRIVE',
   'HOMEPATH',
+  // POSIX 主目录：npx/npm、uv、pip 都靠 HOME 定位缓存与 ~/.config，
+  // MCP stdio 服务器几乎都是这两类工具链拉起来的，缺了会直接启动失败。
+  'HOME',
   'USERNAME',
   'USERDOMAIN',
   'COMPUTERNAME',
@@ -119,6 +123,66 @@ export function mergeToolEnv(
   const result = { ...base }
   for (const [name, value] of Object.entries(extra)) {
     if (isToolEnvDenied(name)) continue
+    result[name] = value
+  }
+  return result
+}
+
+/**
+ * MCP 子进程专属的拒绝名单：只挡「能从配置文件变成代码加载」的变量。
+ *
+ * 为什么不能直接用 `DENY_PATTERNS`：MCP 服务器的 env 来自**用户**在设置里
+ * 填的配置（`mcp.create` / `mcp.update`，审计日志 actor='user'），不是模型
+ * 入参。用户把 `GITHUB_PERSONAL_ACCESS_TOKEN` 填进去，就是为了让这个服务器
+ * 能认证；按 `TOKEN|SECRET|API_KEY` 一刀切丢掉，这类服务器会静默不可用，
+ * 而用户看到的现象是「配置看着对、连不上」。
+ *
+ * 所以这里只保留两类：
+ *   1. 宿主内部命名空间（`WEXORA_` / `DSH_` / `ELECTRON_`）——它们能改写
+ *      宿主自身行为，不该由第三方服务器配置决定；
+ *   2. 动态加载器变量（`NODE_OPTIONS` / `LD_PRELOAD` / `PYTHONSTARTUP` …）
+ *      ——这是「用户从网上粘来一份 MCP 配置」这一供应链路径上唯一能把配置
+ *      变成任意代码执行的入口，而正常 MCP 服务器都不需要它们。
+ *
+ * 秘密类变量名（TOKEN / SECRET / API_KEY / PASSWORD …）在这里**放行**：
+ * 它们是用户为这个服务器准备的凭据，不是宿主机密——宿主机密由
+ * `buildToolEnv()` 的白名单挡在外面，与这里无关。
+ */
+const MCP_ENV_DENY: RegExp[] = [
+  /^WEXORA_/,
+  /^DSH_/,
+  /^ELECTRON_/,
+  /^NODE_OPTIONS$/,
+  /^NODE_PATH$/,
+  /^NODE_REPL_EXTERNAL_MODULE$/,
+  /^LD_PRELOAD$/,
+  /^LD_LIBRARY_PATH$/,
+  /^DYLD_INSERT_LIBRARIES$/,
+  /^DYLD_LIBRARY_PATH$/,
+  /^PYTHONSTARTUP$/,
+  /^PYTHONPATH$/,
+]
+
+/** 判断某个变量名是否在 MCP 专属拒绝名单里。 */
+export function isMcpEnvDenied(name: string): boolean {
+  const upper = name.toUpperCase()
+  return MCP_ENV_DENY.some((pattern) => pattern.test(upper))
+}
+
+/**
+ * 合并 MCP 服务器配置里的 env（用户填写）。
+ *
+ * 与 `mergeToolEnv` 的区别见 `MCP_ENV_DENY`：这里放行凭据类变量名，
+ * 只挡宿主内部命名空间与动态加载器。
+ */
+export function mergeMcpEnv(
+  base: Record<string, string>,
+  extra: Record<string, string> | undefined,
+): Record<string, string> {
+  if (extra === undefined) return base
+  const result = { ...base }
+  for (const [name, value] of Object.entries(extra)) {
+    if (isMcpEnvDenied(name)) continue
     result[name] = value
   }
   return result

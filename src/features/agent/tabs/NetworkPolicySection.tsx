@@ -1,26 +1,18 @@
 /**
  * 设置面板 · 网络出站策略（P0-8）。
- *
- * 后端 `networkPolicy.get/set` 早就有，但没有任何 UI 入口，用户无法知道
- * agent 能访问哪些域名。这里补上：
- *   - 空列表 = 不限制（显式警告，避免用户以为已经限制）；
- *   - 非空 = 只允许列表内的域名及其子域名；
- *   - 提供「常用开发站点」预设，省去手打。
- *
- * 域名校验只挡明显非法的输入（空格 / 协议头 / 路径），真正的匹配在后端
- * `isHostAllowed`，前端不做二次判断。
+ * 使用与系统 / 模型一致的设置分区外壳：标题在外、卡片全宽、操作按钮横排。
  */
 
 import React from 'react'
 import type { AgentHost } from '../host'
 import { AGENT_CSS, AgentButton, ErrorText, Hint, StatusChip, messageOf, type Translate } from './shared'
+import '../../shared/settings-sections.css'
 
 export interface NetworkPolicySectionProps {
   host: AgentHost
   t: Translate
 }
 
-/** 常用开发站点预设：包管理器 / 文档 / 代码托管。 */
 const DEV_PRESET = [
   'github.com',
   'raw.githubusercontent.com',
@@ -105,31 +97,32 @@ export function NetworkPolicySection(props: NetworkPolicySectionProps): React.Re
   const restricted = saved.length > 0
 
   return (
-    <div className="wx-agent-card">
+    <div className="wx-settings-section">
       <style>{AGENT_CSS}</style>
-      <div className="wx-agent-row">
-        <div className="wx-agent-row-main">
-          <span className="wx-agent-row-title">{t('networkTitle')}</span>
-          <span className="wx-agent-row-meta">{t('networkSubtitle')}</span>
+      <div className="wx-settings-section__head">
+        <div className="wx-settings-section__headrow">
+          <h2 className="wx-settings-section__title">{t('networkTitle')}</h2>
+          <StatusChip
+            color={restricted ? 'var(--wx-success)' : 'var(--wx-warn)'}
+            label={restricted ? t('networkStatusRestricted') : t('networkStatusOpen')}
+          />
         </div>
-        <StatusChip
-          color={restricted ? 'ok' : 'warn'}
-          label={restricted ? t('networkRestricted') : t('networkEmptyWarning')}
-        />
+        <p className="wx-settings-section__subtitle">{t('networkSubtitle')}</p>
       </div>
 
-      <textarea
-        className="wx-agent-input"
-        style={{ width: '100%', minHeight: 120, marginTop: 8, fontFamily: 'var(--ds-font-mono, monospace)' }}
-        placeholder={t('networkPlaceholder')}
-        value={text}
-        disabled={busy || loading}
-        onChange={(event) => setText(event.target.value)}
-      />
+      <div className="wx-settings-card">
+        <textarea
+          className="wx-settings-field"
+          style={{ fontFamily: 'var(--ds-font-mono, ui-monospace, monospace)' }}
+          placeholder={t('networkPlaceholder')}
+          value={text}
+          disabled={busy || loading}
+          onChange={(event) => setText(event.target.value)}
+        />
+        <p className="wx-settings-statusline">{restricted ? t('networkRestricted') : t('networkEmptyWarning')}</p>
 
-      <div className="wx-agent-row" style={{ marginTop: 8 }}>
-        <div className="wx-agent-row-main">
-          <AgentButton label={t('networkSave')} disabled={busy || loading} onClick={onSave} />
+        <div className="wx-settings-actions">
+          <AgentButton variant="primary" label={t('networkSave')} disabled={busy || loading} onClick={onSave} />
           <AgentButton
             label={t('networkPresetDev')}
             disabled={busy || loading}
@@ -142,10 +135,10 @@ export function NetworkPolicySection(props: NetworkPolicySectionProps): React.Re
             onClick={() => void save([])}
           />
         </div>
-      </div>
 
-      {notice.length > 0 ? <Hint text={notice} /> : null}
-      {error.length > 0 ? <ErrorText text={error} /> : null}
+        {notice.length > 0 ? <Hint text={notice} /> : null}
+        {error.length > 0 ? <ErrorText text={error} /> : null}
+      </div>
     </div>
   )
 }

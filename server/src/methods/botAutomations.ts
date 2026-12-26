@@ -12,6 +12,7 @@
  *   bot.automation.runNow   → { run }
  *   bot.automation.history  → { runs }
  */
+import { isSupportedTimeZone } from '../services/botAutomations.js'
 import type {
   BotAutomationEvent,
   BotAutomationSchedule,
@@ -41,10 +42,14 @@ function scheduleOf(value: unknown): BotAutomationSchedule | undefined {
   ) {
     return undefined
   }
+  // A-4：非法 / 不支持的时区直接拒绝，绝不静默按系统时区跑。
+  if (typeof record.timeZone === 'string' && record.timeZone.trim().length > 0 && !isSupportedTimeZone(record.timeZone)) {
+    throw new RpcFailure('bad-request', `unsupported timeZone: ${record.timeZone}`, { issues: [`timeZone not supported: ${record.timeZone}`] })
+  }
   return {
     kind,
     expr: str(record.expr),
-    ...(typeof record.timeZone === 'string' ? { timeZone: record.timeZone } : {}),
+    ...(typeof record.timeZone === 'string' && record.timeZone.trim().length > 0 ? { timeZone: record.timeZone.trim() } : {}),
   }
 }
 

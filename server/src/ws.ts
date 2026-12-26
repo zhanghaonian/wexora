@@ -22,6 +22,16 @@ const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const MAX_FRAME_PAYLOAD = 1024 * 1024
 const MAX_BUFFER_BYTES = 4 * 1024 * 1024
 
+/**
+ * 下行背压阈值与宽限（C-5：与 `server.ts` 的 `openSse` 对齐成同一套策略）。
+ *
+ * `write()` 返回 false 只说明内核缓冲暂时满了。旧实现一超 4MB 就立刻断开，
+ * 瞬时抖动（GC、一次大批量投影帧）就会误杀连接；这里先给 30s 宽限，仍不
+ * 下降才断开，既避免慢客户端把服务端内存拖爆，也不误杀健康连接。
+ */
+const MAX_PENDING_BYTES = 4 * 1024 * 1024
+const SLOW_GRACE_MS = 30_000
+
 /** 一条已建立的下行连接。 */
 export interface WsDownlink {
   /** 推一帧文本（ServerRequest 的 JSON）。 */
@@ -218,14 +228,23 @@ export function acceptDownlink(req: IncomingMessage, socket: Duplex, head: Buffe
   sock.setNoDelay(true)
 
   let closed = false
+  // 慢客户端宽限计时：0 表示当前不在「缓冲超阈值」状态。
+  let slowSince = 0
   const link: WsDownlink = {
     send(text: string): void {
       if (closed) return
       const ok = writeFrame(sock, 0x1, Buffer.from(text, 'utf8'))
-      // 背压：慢客户端缓冲超 4MB 时断开，避免 ws 流无限堆积拖垮服务端。
-      if (!ok && sock.writableLength > 4 * 1024 * 1024) {
-        closed = true
-        sock.end()
+      // 背压：write 返回 false 说明内核缓冲已满。排队但设上限，超过上限的
+      // 慢客户端先给宽限，仍不下降才断开，避免 ws 流无限堆积拖垮服务端。
+      const buffered = sock.writableLength
+      if (!ok && buffered > MAX_PENDING_BYTES) {
+        if (slowSince === 0) slowSince = Date.now()
+        else if (Date.now() - slowSince > SLOW_GRACE_MS) {
+          closed = true
+          sock.end()
+        }
+      } else if (buffered < MAX_PENDING_BYTES / 2) {
+        slowSince = 0
       }
     },
     close(): void {

@@ -144,6 +144,12 @@ export async function runOrchestration(input: {
   runner: OrchestrationRunner
   /** P5-1：预算上限（父能力继承）。 */
   budget?: OrchestrationBudget
+  /**
+   * C-3：回合取消信号。每轮每个角色开始前检查一次；取消时立即返回
+   * `status: 'failed'` + `error: 'orchestration-aborted'`（不重试、不跑
+   * 剩余角色），否则用户点「停止」后编排还会继续派子智能体。
+   */
+  signal?: AbortSignal
 } & OrchestrationHooks): Promise<OrchestrationResult> {
   const task = String(input.task ?? '').trim()
   const roles = input.roles.filter((role) => role.name.trim().length > 0)
@@ -171,6 +177,19 @@ export async function runOrchestration(input: {
 
   for (let round = 1; round <= maxRounds; round += 1) {
     for (const role of roles) {
+      // C-3：取消优先于预算判定——用户按了停止，就不要再派子智能体。
+      if (input.signal?.aborted === true) {
+        return {
+          status: 'failed',
+          rounds: round,
+          transcript: transcript.join('\n\n'),
+          steps,
+          artifacts,
+          memory,
+          usage,
+          error: 'orchestration-aborted',
+        }
+      }
       if (budgetExhausted()) {
         usage.exceeded = true
         return {

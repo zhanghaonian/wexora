@@ -16,6 +16,8 @@ export interface SubagentTemplate {
   description: string
   prompt: string
   tools?: string[]
+  /** L-8：模板声明的模型（优先于角色路由表与父会话模型，低于 args.model）。 */
+  model?: { provider: string; model: string; reasoningEffort?: string }
   /** P1-8：允许写入的目录。 */
   writeScope?: string[]
   /** P1-8：沙箱级别。 */
@@ -83,6 +85,7 @@ export function listSubagentTemplates(): SubagentTemplate[] {
   return [...BUILTIN, ...custom].map((template) => ({
     ...template,
     ...(template.tools === undefined ? {} : { tools: [...template.tools] }),
+    ...(template.model === undefined ? {} : { model: { ...template.model } }),
   }))
 }
 
@@ -98,6 +101,7 @@ export function createSubagentTemplate(input: {
   description?: string
   prompt: string
   tools?: string[]
+  model?: { provider: string; model: string; reasoningEffort?: string }
   writeScope?: string[]
   sandbox?: 'none' | 'workspace' | 'full'
 }): SubagentTemplate {
@@ -113,6 +117,7 @@ export function createSubagentTemplate(input: {
     description: String(input.description ?? '').trim(),
     prompt: String(input.prompt).trim(),
     ...(Array.isArray(input.tools) ? { tools: input.tools.filter((tool) => typeof tool === 'string') } : {}),
+    ...(input.model !== undefined ? { model: input.model } : {}),
     ...(Array.isArray(input.writeScope) ? { writeScope: input.writeScope.filter((item) => typeof item === 'string') } : {}),
     ...(input.sandbox === undefined ? {} : { sandbox: input.sandbox }),
     builtin: false,
@@ -134,6 +139,7 @@ export function updateSubagentTemplate(
     description?: string
     prompt?: string
     tools?: string[]
+    model?: { provider: string; model: string; reasoningEffort?: string }
     writeScope?: string[]
     sandbox?: 'none' | 'workspace' | 'full'
   },
@@ -156,6 +162,7 @@ export function updateSubagentTemplate(
     ...(patch.description === undefined ? {} : { description: String(patch.description).trim() }),
     ...(patch.prompt === undefined ? {} : { prompt: String(patch.prompt).trim() }),
     ...(patch.tools === undefined ? {} : { tools: patch.tools.filter((tool) => typeof tool === 'string') }),
+    ...(patch.model === undefined ? {} : { model: patch.model }),
     ...(patch.writeScope === undefined ? {} : { writeScope: patch.writeScope.filter((item) => typeof item === 'string') }),
     ...(patch.sandbox === undefined ? {} : { sandbox: patch.sandbox }),
   }

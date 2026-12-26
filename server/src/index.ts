@@ -18,7 +18,8 @@ import { SettingsService } from './services/settings.js'
 import { CredentialsService } from './services/credentials.js'
 import { LlmService } from './services/llm.js'
 import { WorkspaceService } from './services/workspace.js'
-import { SessionService, type LlmExecutor, type SessionEnhancements, type SessionTitleGenerator } from './services/sessions.js'
+import { SessionService, setMaxParallelToolsProvider, type LlmExecutor, type SessionEnhancements, type SessionTitleGenerator } from './services/sessions.js'
+import { parseModelRoute, resolveSubagentModel, resolveThinkingBudgetFromRouting, type ModelRoutingConfig } from './services/modelRouting.js'
 import { AgentPresetService, resolveDefaultAgentPreset } from './services/agent-presets.js'
 import { PresetGovernanceService } from './services/presetGovernance.js'
 import { createPresetEvalRunner } from './services/presetEvalRunner.js'
@@ -28,7 +29,8 @@ import { SkillService } from './services/skills.js'
 import { McpService } from './services/mcp.js'
 import { warmMarketCache } from './services/marketCatalog.js'
 import { SubagentService } from './services/subagents.js'
-import { customToolDefinitions } from './services/customTools.js'
+import { customToolDefinitions, setCustomToolCredentials, setCustomToolRegistrySync } from './services/customTools.js'
+import { setBackupCredentialRestorer } from './services/backup.js'
 import { runOrchestration } from './services/orchestrator.js'
 import { SchedulerService } from './services/scheduler.js'
 import { TriggerService } from './services/triggers.js'
@@ -54,12 +56,16 @@ import { withBrowser, closeBrowser } from './services/browserCdp.js'
 import { listWindows, clickWindow } from './services/windows.js'
 import { recordScreen } from './services/screenshot.js'
 import { generateImage } from './services/imageGen.js'
+import { registerEnhancedCapabilityTools } from './tools/capabilityTools.js'
 import { openTunnel, closeTunnel, listTunnels } from './services/tunnel.js'
-import { findSubagentTemplate } from './services/subagentTemplates.js'
+import { findSubagentTemplate, type SubagentTemplate } from './services/subagentTemplates.js'
 import { intersectCapabilities, isNarrowed, type SubagentCapabilities } from './services/subagentCaps.js'
+import { clearSessionNetworkPolicy, setSessionNetworkPolicy } from './services/networkPolicy.js'
 import { JobService } from './services/jobs.js'
 import { WorkflowService } from './services/workflows.js'
 import { ToolRegistry, mcpToolPrefix, runWithToolRoot, runWithWriteScope } from './tools/registry.js'
+import { registerSubagentModelTools } from './tools/subagentTools.js'
+import { runWithObservationSession } from './services/fsObservation.js'
 import {
   DEFAULT_SESSION_ACCESS_MODE,
   checkExecutionGate,
@@ -72,9 +78,12 @@ import {
   matchesToolPattern,
   restoreSessionAccessModes,
   runWithAccessModeSession,
+  runWithToolSignal,
   setJsonMode,
   setPlanMode,
   setSessionAccessMode,
+  sessionSandboxOverride,
+  setSessionSandbox,
 } from './services/toolPermissions.js'
 import {
   closeShellSession,
@@ -82,13 +91,27 @@ import {
   getShellSession,
 } from './services/terminal.js'
 import { setConfiguredTier } from './services/trustPolicy.js'
-import { TaskCenter } from './services/taskCenter.js'
+import { TaskCenter, type TaskEntry } from './services/taskCenter.js'
 import { PromptLibrary } from './services/promptLibrary.js'
 import { startupProfiler } from './services/startupProfile.js'
 import { Updater } from './services/updater.js'
 import { ResourceRegistry } from './services/resourceRegistry.js'
 import { filterTools } from './services/memory.js'
-import { setPlanSessionEventSink, type PlanItemStatus } from './services/plans.js'
+import { runLlmMemoryExtraction } from './services/memory-extract-llm.js'
+import { setHooksGlobalEnabledProvider } from './services/hooks.js'
+import { setPlanSessionEventSink, type PlanItemStatus , listAllProposals } from './services/plans.js'
+import {
+  activatePlanExecutionMode,
+  bindPlanReviewQuestion,
+  checkPlanStepwiseToolGate,
+  clearPlanExecutionMode,
+  consumePlanReviewMeta,
+  ensureGoalForPlan,
+  formatPlanMarkdown,
+  recordPlanStepCompleted,
+  resetPlanStepTurn,
+  shouldYieldPlanTurn,
+} from './services/planReviewStore.js'
 import { TODO_TOOL, setTodoSessionEventSink, runWithTodoSession, todoService } from './services/todos.js'
 import { QUESTION_TOOL, runWithQuestionSession, questionService } from './services/questions.js'
 import { HOST_VERSION, registerAllMethods } from './methods.js'
@@ -107,6 +130,8 @@ import { canAsk as botCanAsk } from './services/botAccess.js'
 import { BOT_TOOL_NAMES, botToolDefinitions } from './tools/botTools.js'
 import { eventBus } from './services/events.js'
 import { auditLog } from './services/audit.js'
+// L-9：非主对话的 LLM 调用统一在这里落账（此前只有 sessions.ts 的 chat 路径记账）。
+import { recordLlmCall } from './services/usage.js'
 import { compileSchema, objectNode } from './settings/schema.js'
 import type { ClientResponse } from './rpc/protocol.js'
 import { chat, chatStream, type LlmChunk } from './llm/executor.js'
@@ -186,7 +211,12 @@ async function loadOptionalServiceCtors(): Promise<Partial<Record<OptionalServic
  * 默认 2；`WEXORA_SUBAGENT_MAX_DEPTH` 调到 1–4。超过上限时 `task` 工具
  * 降级为「在当前层直接完成」而不是直接失败。
  */
+let subagentSettingsRef: { value<T = unknown>(ns: string): T } | undefined
+
 function subagentMaxDepth(): number {
+  // C-10：优先热读 settings `agent-subagents.maxDepth`（1–4），回落环境变量默认。
+  const live = subagentSettingsRef?.value<{ maxDepth?: unknown }>('agent-subagents')?.maxDepth
+  if (typeof live === 'number' && Number.isFinite(live) && live >= 1) return Math.min(4, Math.floor(live))
   const raw = Number(process.env.WEXORA_SUBAGENT_MAX_DEPTH)
   if (!Number.isFinite(raw) || raw < 1) return 2
   return Math.min(4, Math.floor(raw))
@@ -215,6 +245,8 @@ async function main(): Promise<void> {
   const settings = new SettingsService()
   startupProfiler.mark('settings:created')
   const credentials = new CredentialsService()
+  // T-9：备份恢复后由 BackupService 回调重载凭据，解密失败显式报错。
+  setBackupCredentialRestorer(() => credentials.reload())
   // 已导出的环境变量作为凭据来源，省去重复填写。
   credentials.seedFromEnvironment([
     'DEEPSEEK_API_KEY',
@@ -338,6 +370,31 @@ async function main(): Promise<void> {
     },
     applies: 'live',
   })
+  // 长期记忆开关：注入召回片段、回合结束后启发式自动提炼（默认开启，live 生效）。
+  settings.register({
+    ns: 'wexora-memory',
+    schema: compileSchema(
+      objectNode({
+        injectEnabled: { type: 'boolean', meta: {} },
+        autoExtractEnabled: { type: 'boolean', meta: {} },
+        autoExtractMode: { type: 'string', meta: {} },
+      }),
+    ),
+    base: {
+      injectEnabled: true,
+      autoExtractEnabled: true,
+      autoExtractMode: 'heuristic',
+    },
+    applies: 'live',
+  })
+  // 生命周期钩子（PreToolUse / PostToolUse）全局总开关：默认关闭（双门槛安全默认）。
+  settings.register({
+    ns: 'wexora-hooks',
+    schema: compileSchema(objectNode({ enabled: { type: 'boolean', meta: {} } })),
+    base: { enabled: false },
+    applies: 'live',
+  })
+  setHooksGlobalEnabledProvider(() => settings.value<{ enabled?: boolean }>('wexora-hooks').enabled === true)
   // Agent 预设默认值：官方 dsh-client-ui-agent-preset 读写的是
   // `agent-presets.default`；旧键 `wexora-onboarding.defaultAgentPreset`
   // 保留读取，启动时迁移一次，避免两边各写各的。
@@ -346,6 +403,36 @@ async function main(): Promise<void> {
     schema: compileSchema(objectNode({ default: { type: 'string', meta: {} } })),
     base: { default: '' },
     applies: 'live',
+  })
+  // C-10：子智能体并发 / 深度与工具并行上限（DSH live settings 语义：每次执行热读，无需重启）。
+  subagentSettingsRef = settings
+  settings.register({
+    ns: 'agent-subagents',
+    schema: compileSchema(
+      objectNode({
+        maxConcurrent: { type: 'number', meta: {} },
+        maxDepth: { type: 'number', meta: {} },
+      }),
+    ),
+    base: { maxConcurrent: 4, maxDepth: 2 },
+    applies: 'live',
+  })
+  settings.register({
+    ns: 'agent-tools',
+    schema: compileSchema(objectNode({ maxParallel: { type: 'number', meta: {} } })),
+    base: { maxParallel: 10 },
+    applies: 'live',
+  })
+  // L-8：辅助模型与思考预算分派表（title / summary / eval / subagent[role] / thinkingBudget）。
+  settings.register({
+    ns: 'agent-model-routing',
+    schema: compileSchema(objectNode()),
+    base: {},
+    applies: 'live',
+  })
+  setMaxParallelToolsProvider(() => {
+    const value = settings.value<{ maxParallel?: unknown }>('agent-tools').maxParallel
+    return typeof value === 'number' && Number.isFinite(value) && value >= 1 && value <= 16 ? Math.floor(value) : undefined
   })
   try {
     const legacy = settings.value<{ defaultAgentPreset?: string }>('wexora-onboarding').defaultAgentPreset
@@ -418,7 +505,11 @@ async function main(): Promise<void> {
       : []
     const system = typeof params.systemPrompt === 'string' ? params.systemPrompt : ''
     const maxTokens = typeof params.maxTokens === 'number' ? params.maxTokens : 1024
+    // L-9：MCP sampling 借用本会话的模型，是真实计费调用 —— 旧实现既不传
+    // 输出上限（只把返回文本切成 maxTokens*4 字符，与 token 无关），也从不记账。
+    const startedAt = Date.now()
     let text = ''
+    let usage: Record<string, unknown> | undefined
     for await (const chunk of chatStream({
       provider: selection.provider,
       model: selection.model,
@@ -428,9 +519,20 @@ async function main(): Promise<void> {
       ],
       route: { api: route.api, baseURL: route.baseURL, apiKey: route.apiKey },
       ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort }),
+      maxOutputTokens: maxTokens,
     })) {
       if (chunk.type === 'text-delta') text += chunk.text
+      if (chunk.type === 'usage') usage = chunk.usage as Record<string, unknown>
     }
+    recordLlmCall({
+      purpose: 'sampling',
+      provider: selection.provider,
+      model: selection.model,
+      usage,
+      durationMs: Date.now() - startedAt,
+      ok: true,
+      ...(sessionId === undefined ? {} : { sessionId }),
+    })
     return {
       model: selection.model,
       stopReason: 'endTurn',
@@ -450,17 +552,76 @@ async function main(): Promise<void> {
   })
 
   // 统一的 LLM 调用入口（会话与工作流共用）。
-  const runLlm = (provider: string, model: string, messages: Array<{ role: string; content: string }>, system?: string) => {
+  //
+  // L-9：所有**非主对话**的 LLM 调用都从这里过。之前 usage 只在
+  // `sessions.ts` 的 chat 路径落账，于是标题生成 / workflow llm 节点 /
+  // 预设评测 / 模型对比这些真实计费的调用在报表里恒为 0。
+  // `purpose` 必填，调用方必须说明这笔钱是为谁花的。
+  const runLlm = (
+    provider: string,
+    model: string,
+    messages: Array<{ role: string; content: string }>,
+    system?: string,
+    meta: {
+      purpose: 'title' | 'session-title' | 'workflow' | 'eval' | 'compare' | 'subagent'
+      sessionId?: string
+      botId?: string
+      goalId?: string
+      maxOutputTokens?: number
+      timeoutMs?: number
+    } = { purpose: 'workflow' },
+  ) => {
     const route = llm.resolveRoute(provider)
-    const withSystem = system !== undefined && system.length > 0
-      ? [{ role: 'system', content: system }, ...messages]
-      : messages
-    return chat({ provider, model, messages: withSystem, route: { api: route.api, baseURL: route.baseURL, apiKey: route.apiKey } })
+    const withSystem =
+      system !== undefined && system.length > 0 ? [{ role: 'system', content: system }, ...messages] : messages
+    const startedAt = Date.now()
+    return chat({
+      provider,
+      model,
+      messages: withSystem,
+      route: { api: route.api, baseURL: route.baseURL, apiKey: route.apiKey },
+      purpose: meta.purpose,
+      ...(meta.maxOutputTokens !== undefined
+        ? { maxOutputTokens: meta.maxOutputTokens }
+        : route.defaultMaxTokens === undefined
+          ? {}
+          : { maxOutputTokens: route.defaultMaxTokens }),
+      ...(meta.timeoutMs !== undefined ? { totalTimeoutMs: meta.timeoutMs } : {}),
+    })
+      .then((reply) => {
+        // 失败也要记账（重试前的那次照样计费），所以 catch 分支同样落账。
+        recordLlmCall({
+          purpose: meta.purpose,
+          provider,
+          model,
+          usage: reply.usage,
+          durationMs: Date.now() - startedAt,
+          ok: true,
+          ...(meta.sessionId === undefined ? {} : { sessionId: meta.sessionId }),
+          ...(meta.botId === undefined ? {} : { botId: meta.botId }),
+          ...(meta.goalId === undefined ? {} : { goalId: meta.goalId }),
+        })
+        return reply
+      })
+      .catch((error: unknown) => {
+        recordLlmCall({
+          purpose: meta.purpose,
+          provider,
+          model,
+          usage: undefined,
+          durationMs: Date.now() - startedAt,
+          ok: false,
+          ...(meta.sessionId === undefined ? {} : { sessionId: meta.sessionId }),
+          ...(meta.botId === undefined ? {} : { botId: meta.botId }),
+          ...(meta.goalId === undefined ? {} : { goalId: meta.goalId }),
+        })
+        throw error
+      })
   }
 
   // 首轮回复后的会话标题生成（`dsh-session-title-llm` 的对齐实现）。
   // 异步执行、失败由 SessionService 静默回退到「用户首句前 40 字」。
-  const generateSessionTitle: SessionTitleGenerator = async ({ text, provider, model }) => {
+  const generateSessionTitle: SessionTitleGenerator = async ({ text, provider, model, maxOutputTokens, timeoutMs, purpose }) => {
     const reply = await runLlm(
       provider,
       model,
@@ -473,6 +634,14 @@ async function main(): Promise<void> {
           `用户消息：${text.slice(0, 1200)}`,
         ].join('\n'),
       }],
+      undefined,
+      // L-9：标题生成是独立计费调用，必须记进报表（否则这部分成本恒为 0）。
+      // L-8：purpose 透传 `session-title`（适配器自动关思考 + 输出 ≤64），带 15s 总超时。
+      {
+        purpose: purpose === 'session-title' ? 'session-title' : 'title',
+        ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      },
     )
     // 模型未必遵守字数要求（实测可能整句返回），这里兜底：取首行、去引号、截断到 16 字。
     const firstLine = reply.text.trim().split(/\r?\n/)[0]?.trim() ?? ''
@@ -486,7 +655,13 @@ async function main(): Promise<void> {
   // 显式标注类型：构造参数里通过延迟绑定引用了 workflows 自身，
   // 不标注会让 TS 把类型推断成 any（TS7022/TS7023）。
   const workflows: WorkflowService = new WorkflowService({
-    tools: { run: (name, args) => registryRef.run(name, args) },
+    // A-5：把工作流节点的取消信号经 ALS 传给 registry.run → currentToolSignal()。
+    tools: {
+      run: (name, args, opts) =>
+        opts?.signal !== undefined
+          ? runWithToolSignal(opts.signal, () => registryRef.run(name, args))
+          : registryRef.run(name, args),
+    },
     secrets: (() => {
       const value = settings.value<{ secrets?: Record<string, unknown> }>('workflow-secrets')
       const secrets = value?.secrets ?? {}
@@ -517,15 +692,25 @@ async function main(): Promise<void> {
         if (provider === undefined || model === undefined) {
           throw new Error('工作流未配置模型，且当前没有已登记的供应商')
         }
-        const reply = await runLlm(provider, model, messages, system)
+        const reply = await runLlm(provider, model, messages, system, { purpose: 'workflow' })
         return reply.text
       },
     },
     waitForDecision: async (runId, node) => {
-      // 没有 PlanService（精简装配）或找不到会话时用节点默认决策。
+      // B-2：人工闸门必须区分「真的批准了」与「超时 / 没有人工通道」。
+      // 旧实现把两者都返回 node.default_decision，等于「审批超时 = 自动通过」，
+      // 于是定时运行的工作流会静默越过人工确认。现在把 outcome 一并交给引擎，
+      // 由引擎按 fail-closed 处理（挂起或失败），不再借用默认值表达「没等到」。
       let sessionId: string | undefined
-      try { sessionId = workflows.getRun(runId).sessionId } catch { /* run 记录尚未落库 */ }
-      if (plansRef === undefined || sessionId === undefined || sessionId.length === 0) return node.default_decision
+      try {
+        sessionId = workflows.getRun(runId).sessionId
+      } catch {
+        /* run 记录尚未落库 */
+      }
+      if (plansRef === undefined || sessionId === undefined || sessionId.length === 0) {
+        // 定时 / 自动触发：没有人类在等这个审批 → 挂起，等 resumeWithDecision。
+        return { decision: node.default_decision, outcome: 'unavailable' as const }
+      }
       const approve = node.options.find((option) => option.kind === 'approve')?.id
       const approval = plansRef.requestApproval({
         sessionId,
@@ -533,7 +718,27 @@ async function main(): Promise<void> {
         reason: `工作流节点「${node.id}」等待人工决策`,
       })
       const outcome = await plansRef.waitForApproval(approval.approvalId)
-      return outcome === 'allowed-once' && approve !== undefined ? approve : node.default_decision
+      if (outcome === 'allowed-once') {
+        return {
+          decision: approve ?? node.default_decision,
+          outcome: 'approved' as const,
+        }
+      }
+      if (outcome === 'timeout') {
+        return {
+          decision: node.default_decision,
+          outcome: 'timeout' as const,
+          reason: `审批超时（${approval.approvalId}）`,
+        }
+      }
+      if (outcome === 'cancelled' || outcome === 'unavailable') {
+        return {
+          decision: node.default_decision,
+          outcome: 'unavailable' as const,
+          reason: `审批通道不可用（${outcome}）`,
+        }
+      }
+      return { decision: node.default_decision, outcome: 'rejected' as const }
     },
     runSubagent: async ({ runId, prompt, role, tools, signal }) => {
       if (subagentsRef === undefined) return { skipped: true, reason: '子智能体服务未就绪' }
@@ -600,8 +805,13 @@ async function main(): Promise<void> {
   // register 内部会 allowTool（两者都无需审批）。
   registry.register(TODO_TOOL)
   registry.register(QUESTION_TOOL)
-  // 自定义 HTTP 工具（P3-13）：启动时注册，创建 / 删除后下次启动生效。
-  for (const definition of customToolDefinitions()) registry.register(definition)
+  // 自定义 HTTP 工具（P3-13 / T-10）：注入凭据库迁移敏感 header 为 $ref，
+  // 登记动态权限表并同步进 ToolRegistry（创建 / 删除后即时生效，经审批与只读闸门）。
+  setCustomToolCredentials(credentials)
+  setCustomToolRegistrySync((defs, removedNames) => {
+    for (const name of removedNames) registry.unregister(name)
+    for (const definition of defs) registry.register(definition)
+  })
   startupProfiler.mark('custom-tools:registered')
 
   // 技能沉淀（P6-12）：把成功做法写成可复用技能。
@@ -688,6 +898,7 @@ async function main(): Promise<void> {
           }
         }
         setPlanMode(sessionId, false)
+        clearPlanExecutionMode(sessionId)
         return { output: { active: false }, content: '已退出计划模式' }
       }
       const title = typeof args.title === 'string' ? args.title.trim() : ''
@@ -714,33 +925,115 @@ async function main(): Promise<void> {
         items,
       )
       setPlanMode(sessionId, true)
-      // P3-39：计划在对话里直接批准 / 拒绝，不用切到智能体页。复用框架的
-      // 问答卡（question/requested），用户点选后工具返回，回合继续。
+      // P3-39 / Plan 审批卡：带 plan-review intent + Markdown detail，前端专属卡片
+      // 支持编辑 Markdown、行级批注与选择执行模式（逐步 / 自动 / Goal）；官方 PlanReviewPanel 兜底。
       try {
-        const answer = await questionService.ask(
+        const planMarkdown = formatPlanMarkdown(
+          title,
+          typeof args.summary === 'string' ? args.summary : '',
+          items,
+        )
+        const askPromise = questionService.ask(
           sessionId,
           [
             {
               id: 'plan-approval',
               question: `批准计划「${title}」？`,
-              ...(items.length === 0
-                ? {}
-                : { detail: items.map((item, index) => `${index + 1}. ${item.content}`).join('\n') }),
+              header: '计划审批',
+              detail: planMarkdown,
+              intent: { kind: 'plan-review', approve: '批准并执行' },
               options: [
-                { label: '批准并执行' },
-                { label: '拒绝' },
+                { label: '批准并执行', description: '按选定执行模式开始实施（逐步 / 自动 / Goal 循环）' },
+                { label: '拒绝', description: '不执行这份计划' },
               ],
             },
           ],
           { signal: currentToolSignal() },
         )
-        const selected = answer.answers[0]?.selected[0]
+        // questionService.ask 同步登记 pending：立即取回本次 rpcId 绑定 proposalId，
+        // 供前端卡片通过 `plan.reviewContext` 精确找到本提案（支持同会话多提案不串）。
+        const pendingRpc = questionService
+          .pendingQuestions(sessionId)
+          .filter((row) => row.questions.some((q) => q.id === 'plan-approval' && q.intent?.kind === 'plan-review'))
+          .at(-1)
+        if (pendingRpc !== undefined) bindPlanReviewQuestion(pendingRpc.rpcId, result.proposal.id)
+        const answer = await askPromise
+        const first = answer.answers[0]
+        const selected = first?.selected[0]
+        const feedback = typeof first?.custom === 'string' ? first.custom.trim() : ''
         if (selected === '批准并执行') {
-          plansRef.approve(sessionId, result.proposal.id, '对话内批准')
-          return { output: { ...result.proposal, status: 'approved' }, content: `计划已批准：${title}` }
+          const meta = consumePlanReviewMeta(result.proposal.id)
+          const mode = meta?.mode ?? 'auto'
+          const closed = plansRef.approve(sessionId, result.proposal.id, '对话内批准', mode).proposal
+          activatePlanExecutionMode(sessionId, closed.id, mode)
+          const idList = closed.items
+            .map((it, index) => `${index + 1}. [itemId=${it.id}] ${it.content}${it.note !== undefined ? `（${it.note}）` : ''}`)
+            .join('\n')
+          const head = [
+            `计划已批准：${closed.title}（proposalId=${closed.id}）`,
+            `执行模式：${mode === 'stepwise' ? '逐步审阅执行 (stepwise)' : mode === 'goal' ? 'Goal 循环执行 (goal)' : '自动执行 (auto)'}`,
+          ]
+          const planDoc = closed.markdown ?? planMarkdown
+          if (mode === 'stepwise') {
+            return {
+              output: { ...closed, executionMode: mode },
+              content: [
+                ...head,
+                '【逐步审阅执行规则】本轮只执行当前第 1 个未完成条目；完成后调用 plan_update 把它的 itemId 标为 completed，然后向用户汇报本步结果并直接结束本轮，等待用户回复确认。不要在本轮继续调用写文件 / 执行命令工具处理后续条目（系统有逐步门禁硬拦截）。',
+                '计划条目（用方括号里的 itemId 更新状态）：',
+                idList.length > 0 ? idList : '（用户未列编号步骤，按下方计划全文执行首步）',
+                '用户确认的计划全文：',
+                planDoc,
+              ].join('\n\n'),
+            }
+          }
+          if (mode === 'goal') {
+            let goalNote = ''
+            try {
+              const created = ensureGoalForPlan(goals, sessionId, closed, meta?.maxGoalRounds)
+              goalNote = `已建立 Goal 循环目标（最多 ${created.rounds} 轮${created.replaced ? '，已替换旧目标' : ''}）：回合结束时若目标仍 active 且未到轮次上限，系统会自动续跑下一轮。全部条目完成后请调用 goal(action='complete') 并调用 plan_mode(active=false) 收尾。`
+            } catch (goalError) {
+              goalNote = `Goal 建立失败（${goalError instanceof Error ? goalError.message : String(goalError)}），请改为在当前回合内连续执行完所有条目。`
+            }
+            return {
+              output: { ...closed, executionMode: mode },
+              content: [
+                ...head,
+                goalNote,
+                '请立即开始执行计划条目，每完成一项调用 plan_update 用对应 itemId 标为 completed。',
+                idList,
+                '用户确认的计划全文：',
+                planDoc,
+              ].join('\n\n'),
+            }
+          }
+          return {
+            output: { ...closed, executionMode: mode },
+            content: [
+              ...head,
+              '请按顺序连续执行全部条目，中途不要停下等确认；每完成一项调用 plan_update 用对应 itemId 标为 completed，全部完成后调用 plan_mode(active=false) 并给出总结。',
+              idList.length > 0 ? `计划条目：\n${idList}` : '',
+              '用户确认的计划全文：',
+              planDoc,
+            ].filter(Boolean).join('\n\n'),
+          }
         }
-        plansRef.reject(sessionId, result.proposal.id, '对话内拒绝')
-        return { output: { ...result.proposal, status: 'rejected' }, content: `计划已拒绝：${title}` }
+        if (feedback.length > 0) {
+          // 用户提交批注 / 修订意见：保持 pending 与计划模式门禁，让模型在本回合内直接修订重提。
+          const freshPending = plansRef.get(sessionId, result.proposal.id)
+          return {
+            output: { ...freshPending, status: 'pending', revisionRequested: true, feedback },
+            content:
+              `用户暂未批准计划「${title}」，提出了以下修订意见（含行级批注 / 修改稿）：\n\n${feedback}\n\n` +
+              '请根据上述意见修订计划后，立即再次调用 plan_mode(active=true, title=..., summary=..., items=...) 提交新版本（当前仍处于计划模式，写/执行工具继续被拦截，直到新提案获批）。',
+          }
+        }
+        const rejected = plansRef.reject(sessionId, result.proposal.id, '对话内拒绝').proposal
+        clearPlanExecutionMode(sessionId)
+        return {
+          output: { ...rejected, status: 'rejected' },
+          content: `用户已拒绝计划「${title}」。请先简要询问用户希望调整的方向，在用户给出新指示前不要执行写文件或命令。`,
+        }
       } catch {
         // 用户取消 / 超时：保留 pending 提案，仍可去智能体页处理。
         return { output: result.proposal, content: `计划已提交，等待批准：${title}` }
@@ -804,6 +1097,7 @@ async function main(): Promise<void> {
             ...(typeof row.note === 'string' ? { note: row.note } : {}),
           })
           updated.push(itemId)
+          if (status === 'completed') recordPlanStepCompleted(sessionId)
         } catch {
           failed.push(itemId)
         }
@@ -831,6 +1125,12 @@ async function main(): Promise<void> {
         context: { type: 'string', description: '可选：父任务摘要 / 约束，拼在任务前' },
         role: { type: 'string', description: '可选：子智能体角色名（如「审查员」「实现者」）' },
         template: { type: 'string', description: '可选：子智能体模板名（researcher / implementer / reviewer / planner 或自定义）' },
+        model: {
+          type: 'object',
+          description: '可选：子智能体模型（{ provider, model }），优先于模板 model 与路由表',
+          properties: { provider: { type: 'string' }, model: { type: 'string' } },
+          required: ['provider', 'model'],
+        },
         tools: {
           type: 'array',
           description: '可选：子智能体工具面裁剪，只允许这些工具名',
@@ -838,6 +1138,7 @@ async function main(): Promise<void> {
         },
         retry: { type: 'integer', minimum: 0, maximum: 3, description: '失败重试次数（默认 0）' },
         maxTokens: { type: 'integer', minimum: 1, description: '子智能体输出 token 配额' },
+        maxCostUsd: { type: 'number', minimum: 0, description: '子智能体成本配额（USD），超过按失败返回' },
         timeout: { type: 'integer', minimum: 5, maximum: 3600, description: '超时秒数，默认 600' },
         isolation: {
           type: 'string',
@@ -882,6 +1183,9 @@ async function main(): Promise<void> {
           ...(Array.isArray(args.tools)
             ? { tools: args.tools.filter((item): item is string => typeof item === 'string') }
             : {}),
+          // 预算继承：远端回合与父会话共用同一份 token / 成本上限，
+          // 跨机器也不该出现「本地超了、远端还在烧」的洞。
+          ...(parentSessionId === undefined ? {} : { budget: sessions.budget(parentSessionId) }),
           resolveToken: (ref) => (ref === undefined ? undefined : credentials.resolve(ref)),
         })
         if (!result.ok) {
@@ -897,11 +1201,11 @@ async function main(): Promise<void> {
           content: result.text ?? '（远端任务完成，无输出）',
         }
       }
-      const selection = sessions.currentSelection(parentSessionId)
+      const parentSelection = sessions.currentSelection(parentSessionId)
       // P4-6：模板名先在内置 / 用户模板里找，找不到再看项目里的
       // `.wexora/agents/*.md`（兼容 `.claude/agents`）。这样团队可以把
       // 「项目专用子代理」提交进仓库共享。
-      const template =
+      const template: SubagentTemplate | undefined =
         typeof args.template === 'string'
           ? findSubagentTemplate(args.template) ??
             (() => {
@@ -927,10 +1231,14 @@ async function main(): Promise<void> {
           : template?.tools
       // P1-8：子智能体能力 = 父能力 ∩ 声明能力。父能力是硬边界，声明超出时
       // 降级并打日志，不报错。
+      const parentSandbox = sessionSandboxOverride(parentSessionId)
+      const parentWriteScope = sessions.writeScopeOf(parentSessionId)
       const parentCaps: SubagentCapabilities = {
         ...(sessions.toolAllowlistOf(parentSessionId) === undefined
           ? {}
           : { tools: sessions.toolAllowlistOf(parentSessionId) }),
+        ...(parentSandbox === undefined ? {} : { sandbox: parentSandbox }),
+        ...(parentWriteScope === undefined ? {} : { writeScope: parentWriteScope }),
       }
       const declaredCaps: SubagentCapabilities = {
         ...(declaredTools === undefined ? {} : { tools: declaredTools }),
@@ -943,10 +1251,27 @@ async function main(): Promise<void> {
           `[wexora-server] 子智能体「${template?.name ?? 'task'}」声明的能力被父会话收窄：${JSON.stringify(caps)}`,
         )
       }
+      // L-8：模型解析顺序 args.model → template.model → 路由 subagent[role] → 父会话 selection。
+      const roleName =
+        typeof args.role === 'string' && args.role.trim().length > 0
+          ? args.role.trim()
+          : template?.name
+      const childSelection = resolveSubagentModel({
+        argModel: args.model,
+        templateModel: template?.model,
+        ...(roleName !== undefined ? { role: roleName } : {}),
+        ...(template !== undefined ? { templateName: template.name } : {}),
+        config: settings.value<ModelRoutingConfig>('agent-model-routing'),
+        ...(parentSelection !== undefined ? { parentSelection } : {}),
+      })
       try {
+        // C-3：把回合取消信号透传给子智能体。之前点「停止」后子任务还要
+        // 跑到 600s 超时才结束，父会话已经回到 idle，子会话仍在写文件。
+        const signal = currentToolSignal()
         const result = await subagents.runAndWait(parentSessionId, prompt, {
-          selection,
+          ...(childSelection !== undefined ? { selection: childSelection } : {}),
           depth: depth + 1,
+          ...(signal === undefined ? {} : { signal }),
           ...(typeof args.context === 'string'
             ? { context: args.context }
             : template === undefined
@@ -959,8 +1284,10 @@ async function main(): Promise<void> {
               : { role: template.name }),
           ...(caps.tools === undefined ? {} : { toolAllowlist: caps.tools }),
           ...(caps.writeScope === undefined ? {} : { writeScope: caps.writeScope }),
+          ...(caps.sandbox === undefined ? {} : { sandbox: caps.sandbox }),
           ...(typeof args.retry === 'number' ? { retry: args.retry } : {}),
           ...(typeof args.maxTokens === 'number' ? { maxTokens: args.maxTokens } : {}),
+          ...(typeof args.maxCostUsd === 'number' ? { maxCostUsd: args.maxCostUsd } : {}),
           ...(typeof args.timeout === 'number' ? { timeoutMs: args.timeout * 1000 } : {}),
           ...(args.isolation === 'worktree' ? { isolation: 'worktree' as const } : {}),
         })
@@ -1010,12 +1337,23 @@ async function main(): Promise<void> {
               },
               template: { type: 'string', description: '可选：子智能体模板名（researcher / implementer / reviewer / planner 或自定义）' },
               tools: { type: 'array', description: '可选：子智能体工具面裁剪，只允许这些工具名', items: { type: 'string' } },
+              maxCostUsd: { type: 'number', minimum: 0, description: '该子任务成本配额（USD）' },
+              model: {
+                type: 'object',
+                properties: { provider: { type: 'string' }, model: { type: 'string' } },
+                required: ['provider', 'model'],
+              },
             },
             required: ['description', 'prompt'],
           },
         },
         maxConcurrency: { type: 'integer', minimum: 1, maximum: 4, description: '并发上限，默认 4' },
         timeout: { type: 'integer', minimum: 5, maximum: 3600, description: '每个子任务超时秒数，默认 600' },
+        fail_fast: {
+          type: 'boolean',
+          description: 'C-3：任一子任务失败 / 被取消时是否立刻取消其余子任务，默认 true',
+          default: true,
+        },
       },
       required: ['tasks'],
     },
@@ -1042,6 +1380,8 @@ async function main(): Promise<void> {
             isolation?: string
             template?: string
             tools?: string[]
+            maxCostUsd?: number
+            model?: { provider?: string; model?: string }
           } => {
             return (
               item !== null &&
@@ -1064,8 +1404,17 @@ async function main(): Promise<void> {
       const selection = sessions.currentSelection(parentSessionId)
       const results: Array<{ description: string; childSessionId: string; text: string; status: string; error?: string }> = []
       let cursor = 0
+      // C-3：回合取消信号 + fail_fast 共享控制器。
+      const failFast = args.fail_fast !== false
+      const sharedController = new AbortController()
+      const turnSignal = currentToolSignal()
+      if (turnSignal !== undefined) {
+        if (turnSignal.aborted) sharedController.abort()
+        else turnSignal.addEventListener('abort', () => sharedController.abort(), { once: true })
+      }
       const workers = Array.from({ length: Math.min(limit, tasks.length) }, async () => {
         for (;;) {
+          if (sharedController.signal.aborted) return
           const index = cursor
           cursor += 1
           if (index >= tasks.length) return
@@ -1077,16 +1426,22 @@ async function main(): Promise<void> {
             isolation?: string
             template?: string
             tools?: string[]
+            maxCostUsd?: number
+            model?: { provider?: string; model?: string }
           }
           try {
             // P4-7：每个并行子任务也能套模板 + 能力交集（父 ∩ 声明）。
             const template = task.template === undefined ? undefined : findSubagentTemplate(task.template)
             const declaredTools =
               Array.isArray(task.tools) && task.tools.length > 0 ? task.tools : template?.tools
+            const parentSandbox = sessionSandboxOverride(parentSessionId)
+            const parentWriteScope = sessions.writeScopeOf(parentSessionId)
             const parentCaps: SubagentCapabilities = {
               ...(sessions.toolAllowlistOf(parentSessionId) === undefined
                 ? {}
                 : { tools: sessions.toolAllowlistOf(parentSessionId) }),
+              ...(parentSandbox === undefined ? {} : { sandbox: parentSandbox }),
+              ...(parentWriteScope === undefined ? {} : { writeScope: parentWriteScope }),
             }
             const declaredCaps: SubagentCapabilities = {
               ...(declaredTools === undefined ? {} : { tools: declaredTools }),
@@ -1094,17 +1449,28 @@ async function main(): Promise<void> {
               ...(template?.sandbox === undefined ? {} : { sandbox: template.sandbox }),
             }
             const caps = intersectCapabilities(parentCaps, declaredCaps)
+            const parallelSelection = resolveSubagentModel({
+              argModel: task.model,
+              templateModel: template?.model,
+              ...(task.role !== undefined || template !== undefined ? { role: task.role ?? template?.name } : {}),
+              ...(template !== undefined ? { templateName: template.name } : {}),
+              config: settings.value<ModelRoutingConfig>('agent-model-routing'),
+              ...(selection !== undefined ? { parentSelection: selection } : {}),
+            })
             const result = await subagents.runAndWait(parentSessionId, task.prompt, {
-              selection,
+              ...(parallelSelection !== undefined ? { selection: parallelSelection } : {}),
               depth: depth + 1,
+              signal: sharedController.signal,
               // P1-19：继承父会话的工具面，避免只读会话派出全权限子代理。
               ...(caps.tools === undefined ? {} : { toolAllowlist: caps.tools }),
               ...(caps.writeScope === undefined ? {} : { writeScope: caps.writeScope }),
+              ...(caps.sandbox === undefined ? {} : { sandbox: caps.sandbox }),
               ...(task.role === undefined && template === undefined ? {} : { role: task.role ?? template?.name }),
               ...(task.context === undefined && template === undefined ? {} : { context: task.context ?? template?.prompt }),
               // P4-A：每个子任务可单独选 worktree 隔离，避免并发改同一文件。
               ...(task.isolation === 'worktree' ? { isolation: 'worktree' as const } : {}),
               ...(typeof args.timeout === 'number' ? { timeoutMs: args.timeout * 1000 } : {}),
+              ...(typeof task.maxCostUsd === 'number' ? { maxCostUsd: task.maxCostUsd } : {}),
             })
             results[index] = {
               description: task.description,
@@ -1114,14 +1480,18 @@ async function main(): Promise<void> {
               ...(result.tokens === undefined ? {} : { tokens: result.tokens }),
               ...(result.cost === undefined ? {} : { cost: result.cost }),
             }
+            // C-3：fail_fast 时一个失败就取消同批其余子任务。
+            if (failFast && (result.status === 'error' || result.status === 'aborted')) sharedController.abort()
           } catch (error) {
             results[index] = {
               description: task.description,
               childSessionId: '',
               text: '',
-              status: 'error',
+              status: sharedController.signal.aborted ? 'aborted' : 'error',
               error: error instanceof Error ? error.message : String(error),
             }
+            // C-3：fail_fast 时取消同批的其余子任务（它们会收到 aborted）。
+            if (failFast) sharedController.abort()
           }
         }
       })
@@ -1233,7 +1603,11 @@ async function main(): Promise<void> {
           ...(typeof args.maxRounds === 'number' ? { maxRounds: args.maxRounds } : {}),
           ...(typeof args.retryPerRole === 'number' ? { retryPerRole: args.retryPerRole } : {}),
           ...(budget === undefined || Object.keys(budget).length === 0 ? {} : { budget }),
+          ...(currentToolSignal() === undefined ? {} : { signal: currentToolSignal() }),
           runner: async ({ role, transcript, budget: roleBudget }) => {
+            // C-3：编排期间点「停止」→ 取消当前角色，并让后续轮次直接结束。
+            const signal = currentToolSignal()
+            signal?.throwIfAborted()
             // P5-1：角色工具面 = 父会话能力 ∩ 角色声明（未声明则继承父会话）。
             const parentTools = sessions.toolAllowlistOf(parentSessionId)
             const roleTools =
@@ -1247,6 +1621,7 @@ async function main(): Promise<void> {
               depth: depth + 1,
               role: role.name,
               context: transcript,
+              ...(signal === undefined ? {} : { signal }),
               ...(args.isolation === 'worktree' ? { isolation: 'worktree' as const } : {}),
               ...(roleTools === undefined ? {} : { toolAllowlist: roleTools }),
               ...(roleBudget?.maxTokens === undefined ? {} : { maxTokens: roleBudget.maxTokens }),
@@ -1792,6 +2167,8 @@ async function main(): Promise<void> {
         const result = await runNotebook({
           language,
           code,
+          sessionId: currentToolSession() ?? '',
+          workspaceRoot: registry.workspaceRoot(),
           ...(typeof args.timeout_ms === 'number' ? { timeoutMs: args.timeout_ms } : {}),
           ...(cwd === undefined ? {} : { cwd }),
         })
@@ -2091,7 +2468,7 @@ async function main(): Promise<void> {
       return {
         output: result,
         content: result.ok ? '已发送 IM 消息' : `发送失败：${result.error ?? `HTTP ${result.status ?? ''}`}`,
-        ...(result.ok ? {} : { isError: true, error: { code: 'IM_SEND_FAILED', message: result.error ?? 'failed' } }),
+        ...(result.ok ? {} : { isError: true, error: { code: result.code ?? 'IM_SEND_FAILED', message: result.error ?? 'failed' } }),
       }
     },
   })
@@ -2395,15 +2772,27 @@ async function main(): Promise<void> {
         }
         return { content: `unknown action: ${action}`, isError: true, error: { code: 'INVALID_TOOL_ARGS', message: 'action' } }
       } catch (error) {
+        const code = error instanceof Error && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+          ? (error as { code: string }).code
+          : 'SSH_TUNNEL_FAILED'
         return {
           content: error instanceof Error ? error.message : String(error),
           isError: true,
-          error: { code: 'SSH_TUNNEL_FAILED', message: error instanceof Error ? error.message : String(error) },
+          error: { code, message: error instanceof Error ? error.message : String(error) },
         }
       }
     },
   })
   startupProfiler.mark('tools:ssh-tunnel')
+
+  // 五大核心能力增强：覆盖旧最小实现并注册 design_render / computer_use（含权限、超时与图像回传）。
+  registerEnhancedCapabilityTools({
+    registry,
+    llm,
+    credentials,
+    settingsValue: (ns) => settings.value(ns),
+  })
+  startupProfiler.mark('tools:capabilities-enhanced')
 
   // ---------------------------------------------------------- 供应链 advisory
   // P2-4：SBOM / 漏洞扫描 / 供应链告警。插件市场已移除，这里只保留
@@ -2422,6 +2811,7 @@ async function main(): Promise<void> {
   startupProfiler.mark('service-ctors:loaded')
 
   let sessionsRef: SessionService | undefined
+  const llmMemoryInflight = new Set<string>()
   let presetGovernanceRef: PresetGovernanceService | undefined
   let botsRef: BotService | undefined
   let connectorsRef: BotConnectorService | undefined
@@ -2924,6 +3314,7 @@ async function main(): Promise<void> {
         const cwd = sessions.cwdOf(sessionId)
         const { cell, result } = await notebooks.runCell(sessionId, cellId, {
           ...(cwd === undefined ? {} : { cwd }),
+          workspaceRoot: registry.workspaceRoot(),
           ...(typeof args.timeout_ms === 'number' ? { timeoutMs: args.timeout_ms } : {}),
         })
         const output = [cell.stdout, cell.stderr].filter((part) => part.length > 0).join('\n')
@@ -3085,6 +3476,9 @@ async function main(): Promise<void> {
           messages: request.messages,
           signal: request.signal,
           route: { api: route.api, baseURL: route.baseURL, apiKey: route.apiKey },
+          // G-3 / L-5：用户为该 provider 配的 `retryPolicy` 此前是死字段（全仓无
+          // 消费者）。这里接上，让重试预算可以按 provider 调。
+          ...(route.retryPolicy === undefined ? {} : { retryPolicy: route.retryPolicy }),
           ...(request.tools === undefined ? {} : { tools: request.tools }),
           ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }),
           ...(request.jsonMode === undefined ? {} : { jsonMode: request.jsonMode }),
@@ -3165,7 +3559,7 @@ async function main(): Promise<void> {
 
   // 工具权限闸门（services/toolPermissions.ts）：白名单 / 拒绝 / 审批三级。
   // 拦下时抛错，SessionService 会把它落成 isError 的 tool/result 事件。
-  // P1-8?????????????? / MCP server ??? / ??????
+  // P1-8：预设的工具面 / MCP server 名单 / 技能选择
   const presetConfigOf = (sessionId?: string): AgentPresetConfig | undefined => {
     if (sessionId === undefined) return undefined
     try {
@@ -3196,23 +3590,37 @@ async function main(): Promise<void> {
     // P1-1：预设的工具面 / 预算 / 权限由会话每轮读取，作为硬边界执行。
     agentPresetConfig: (sessionId) => presetConfigOf(sessionId),
     // P2-36：回合开始前自动打 git 快照（每个会话一个固定 ref，update-ref 覆盖）。
-    turnCheckpoint: (sessionId) => {
-      void (async () => {
-        try {
-          const cwd = sessionsRef?.cwdOf(sessionId)
-          if (cwd === undefined || cwd.length === 0) return
-          if (!(await gitService.isGitRepo(cwd))) return
-          if (!(await gitService.hasCommits(cwd))) return
-          await gitService.checkpoint(cwd, `turn-${sessionId}`)
-        } catch {
-          /* 非 git 仓库 / git 不可用 */
+    turnCheckpoint: async (sessionId, turn) => {
+      try {
+        const cwd = sessionsRef?.cwdOf(sessionId)
+        if (cwd === undefined || cwd.length === 0) return
+        if (!(await gitService.isGitRepo(cwd))) return
+        // A1：按回合保留独立工作区快照 ref（含未提交/未跟踪改动，不动 HEAD 与真实 index）。
+        if (typeof turn === 'number' && Number.isFinite(turn)) {
+          const prefix = `s-${sessionId.replace(/[^A-Za-z0-9_-]/g, '_')}`
+          await gitService.snapshotWorktree(cwd, `${prefix}/t${turn}`)
         }
-      })()
+        // 兼容旧的单 ref 标签。
+        if (await gitService.hasCommits(cwd)) await gitService.checkpoint(cwd, `turn-${sessionId}`)
+      } catch {
+        /* 非 git 仓库 / git 不可用 */
+      }
     },
     tools: {
       // 需审批的工具不直接失败：发 `approval/requested` 帧、挂起本轮等人在
       // 卡片上点允许 / 拒绝，然后再决定放不放行（审批服务与框架同一套帧）。
       run: async (sessionId, name, args) => {
+        // 逐步审阅执行硬门禁：本回合已完成 ≥1 步后，继续写/执行工具先拦下让模型汇报并结束本轮。
+        const stepBlock = checkPlanStepwiseToolGate(sessionId, name)
+        if (stepBlock !== undefined) {
+          return {
+            content: stepBlock.content,
+            isError: true,
+            error: { code: stepBlock.code, message: stepBlock.message },
+          }
+        }
+        // B2：审批若带「修改参数后允许」，放行后把 toolArgs 换成用户确认后的版本。
+        let toolArgs: Record<string, unknown> = args
         // 会话级工具（todo_write / ask_user_question）通过 AsyncLocalStorage
         // 拿到所属会话；问答还要一个可中止信号（点「停止」时让挂起的提问落地）。
         const gate = checkExecutionGate(name, sessionId, args, {
@@ -3260,6 +3668,22 @@ async function main(): Promise<void> {
                 error: { code: 'TOOL_APPROVAL_REQUIRED', message: reason },
               }
             }
+            // B2：消费改参 / 总是允许决策详情。改参后重跑门禁做安全校验（普通审批要求视为已批准，
+            // 硬性拒绝 / 只读 / 计划模式门禁仍拦截）。
+            const decision = plans.consumeApprovalDecision(approval.approvalId)
+            if (decision?.modifiedArgs !== undefined) {
+              const recheck = checkExecutionGate(name, sessionId, decision.modifiedArgs, {
+                requireApproval: presetConfigOf(sessionId)?.tools?.requireApproval,
+              })
+              if (!recheck.ok && recheck.code !== 'TOOL_APPROVAL_REQUIRED') {
+                return {
+                  content: `修改后的参数未通过权限校验：${recheck.message ?? recheck.code ?? '被拒绝'}`,
+                  isError: true,
+                  error: { code: recheck.code ?? 'TOOL_DENIED', message: recheck.message ?? '修改后的参数被权限策略拒绝' },
+                }
+              }
+              toolArgs = decision.modifiedArgs
+            }
             grantApproval(name, sessionId)
             auditLog.record({
               type: 'permission.granted',
@@ -3286,10 +3710,27 @@ async function main(): Promise<void> {
         return runWithAccessModeSession(sessionId, () =>
           runWithQuestionSession(sessionId, () =>
             runWithTodoSession(sessionId, () =>
-              runWithWriteScope(writeScope, () => runWithToolRoot(toolRoot, () => registry.run(name, args))),
+              // G-5：把 sessionId 放进观测表的 ALS（read-before-write 按会话隔离）。
+              runWithObservationSession(sessionId, () =>
+                runWithWriteScope(writeScope, () => runWithToolRoot(toolRoot, () => registry.run(name, toolArgs))),
+              ),
             ),
           ),
-        )
+        ).then((result) => {
+          // X-7：文件工具成功执行后做嵌套 AGENTS.md 指令发现（只读探测，失败不影响工具结果）。
+          if (
+            result.isError !== true &&
+            (name === 'read_file' || name === 'write_file' || name === 'edit_file') &&
+            typeof toolArgs.path === 'string'
+          ) {
+            try {
+              sessionsRef?.discoverInstructionsNear(sessionId, toolArgs.path as string)
+            } catch {
+              /* 指令发现失败不影响主链路 */
+            }
+          }
+          return result
+        })
       },
     },
     // 技能自带的 allowed-tools 收缩本轮工具面（全部命中技能都写了才约束）。
@@ -3300,7 +3741,7 @@ async function main(): Promise<void> {
         .list()
         .filter((tool) => (BOT_TOOL_NAMES.has(tool.name) ? isBotSession : true))
       const preset = presetConfigOf(sessionId)
-      // P1-8??? mcp.servers ??????????? / ??? = ????
+      // P1-8：预设的 mcp.servers 覆盖会话级配置 / 空数组 = 不启用
       const servers = preset?.mcp?.servers
       if (servers !== undefined && servers.length > 0) {
         const wanted = new Set(servers.map((value) => value.trim().toLowerCase()))
@@ -3319,15 +3760,26 @@ async function main(): Promise<void> {
       return filterTools(tools, skills.allowedToolsFor(text, workspacePath, preset?.skills))
     },
     // 新一轮开始：清掉上一轮的 todos 投影（框架的生命周期）。
-    onTurnStart: (sessionId) => todoService.clearOnTurnStart(sessionId),
+    onTurnStart: (sessionId) => {
+      todoService.clearOnTurnStart(sessionId)
+      resetPlanStepTurn(sessionId)
+    },
     // 取消回合：撤销挂起的问答 / 审批，避免工具循环等到超时。
     // 用 plansRef 而不是 plans：enhancements 构造时 plans 还没初始化。
     onCancel: (sessionId) => {
       questionService.cancel(sessionId)
       plansRef?.cancelAllForSession?.(sessionId)
+      // 统一停止：父会话被停止时，其所有在跑后代子会话（含后台未等待项）一并取消。
+      try {
+        subagentsRef?.cancelDescendants(sessionId)
+      } catch (error) {
+        console.warn('[wexora-server] 取消后代子智能体失败：', error)
+      }
     },
     // 目标循环：目标 active 且未到 maxGoalRounds 时，自动发起下一轮。
     goalLoop: (sessionId) => {
+      // A-1：人工消息优先让位 / 队列暂停时不预留轮次（本轮回合内直接不续跑）。
+      if (sessionsRef?.goalQueueYields(sessionId) === true) return undefined
       const projection = goals.projection(sessionId)
       if (projection === null) return undefined
       const { goal, roundsStarted } = projection
@@ -3335,33 +3787,121 @@ async function main(): Promise<void> {
       if (roundsStarted >= goal.maxGoalRounds) return undefined
       try {
         goals.markRoundStarted(sessionId, { id: goal.id, revision: goal.revision })
-      } catch {
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        // A-1：markRoundStarted 失败不再静默停摆——转 blocked（round-reservation-failed）并写审计。
+        try {
+          const fresh = goals.projection(sessionId)
+          if (fresh !== null) {
+            goals.block(sessionId, { id: fresh.goal.id, revision: fresh.goal.revision }, { code: 'round-reservation-failed', message })
+          }
+        } catch (blockError) {
+          console.warn('[wexora-server] goal 预留失败转 blocked 失败：', blockError)
+        }
+        auditLog.record({
+          type: 'goal.round-reservation-failed',
+          actor: 'system',
+          target: goal.id,
+          outcome: 'blocked',
+          sessionId,
+          data: { error: message },
+        })
         return undefined
       }
       return `继续完成目标：${goal.objective}\n（第 ${roundsStarted + 1}/${goal.maxGoalRounds} 轮；完成后调用 goal 工具结束，或明确说明已完成。）`
+    },
+    goalTokens: (sessionId, tokens) => {
+      const projection = goals.projection(sessionId)
+      if (projection === null || tokens <= 0) return
+      goals.addTokens(sessionId, { id: projection.goal.id, revision: projection.goal.revision }, tokens)
+    },
+    goalRoundRollback: (sessionId) => {
+      const projection = goals.projection(sessionId)
+      if (projection === null) return
+      goals.releaseRound(sessionId, projection.goal.id)
     },
     // 上下文压缩：把被裁剪的旧消息交给 LLM 生成短摘要。
     summarize: async (sessionId, messages) => {
       const selection = sessionsRef?.currentSelection(sessionId) ?? llm.defaultSelection()
       if (selection === undefined) throw new Error('尚未选择模型：请先在设置里登记并选择一个供应商')
-      const text = messages
-        .map((message) => `${message.role}: ${message.content}`)
-        .join('\n')
-        .slice(0, 12_000)
-      const reply = await runLlm(selection.provider, selection.model, [
-        {
-          role: 'user',
-          content: [
-            '请把下面的对话历史压缩成不超过 300 字的中文摘要。',
-            '保留：关键事实、用户决定、文件路径、已完成 / 未完成事项、失败原因。',
-            '不要解释你在做什么，只输出摘要本身。',
-            '',
-            text,
-          ].join('\n'),
-        },
-      ])
-      return reply.text
+      // X-2：分段摘要（map-reduce）。
+      //
+      // 旧实现是 `.map(...).join('\n').slice(0, 12_000)` —— 把超长历史**静默**
+      // 截断。被截掉的部分不仅不进摘要，连「存在过」这件事也一起丢了；而
+      // 压缩恰恰在历史最长时触发，于是越需要摘要的时候丢得越多。
+      // 现在按 6000 字符分段，每段各出一份摘要，再把分段摘要合成一份终稿。
+      const CHUNK = 6_000
+      const MAX_CHUNKS = 8 // 段数上限：再多说明压缩触发点该前移，而不是继续堆调用
+      const chunks: string[] = []
+      let current = ''
+      for (const line of messages.map((message) => `${message.role}: ${message.content}`)) {
+        if (line.length > CHUNK) {
+          if (current.length > 0) {
+            chunks.push(current)
+            current = ''
+          }
+          for (let offset = 0; offset < line.length; offset += CHUNK) chunks.push(line.slice(offset, offset + CHUNK))
+          continue
+        }
+        if (current.length > 0 && current.length + line.length > CHUNK) {
+          chunks.push(current)
+          current = ''
+        }
+        current += (current.length === 0 ? '' : '\n') + line
+      }
+      if (current.length > 0) chunks.push(current)
+      if (chunks.length === 0) chunks.push('（无可压缩内容）')
+      // 超上限时把溢出部分并回最后一段（而不是丢弃）。
+      const segments = chunks.length > MAX_CHUNKS ? [...chunks.slice(0, MAX_CHUNKS - 1), chunks.slice(MAX_CHUNKS - 1).join('\n')] : chunks
+
+      const instruction = (task: string, length: number) =>
+        [
+          task,
+          `请把内容压缩成不超过 ${length} 字的中文摘要。`,
+          '保留：关键事实、用户决定、文件路径、已完成 / 未完成事项、失败原因。',
+          '不要解释你在做什么，只输出摘要本身。',
+        ].join('\n')
+
+      const partials: string[] = []
+      for (const segment of segments) {
+        const reply = await runLlm(
+          selection.provider,
+          selection.model,
+          [{ role: 'user', content: `${instruction('请把下面的对话历史片段压缩成摘要。', 300)}\n\n${segment}` }],
+          undefined,
+          // L-9：压缩也是独立计费调用（且每回合可能触发多次）。
+          { purpose: 'workflow', sessionId },
+        )
+        const text = reply.text.trim()
+        if (text.length > 0) partials.push(text)
+      }
+      if (partials.length === 0) return ''
+      if (partials.length === 1) return partials[0]
+      const merged = await runLlm(
+        selection.provider,
+        selection.model,
+        [
+          {
+            role: 'user',
+            content: [
+              '下面是同一批对话历史的分段摘要。请把它们合并成一份连贯的中文摘要。',
+              '请把内容压缩成不超过 400 字的中文摘要。',
+              '保留：关键事实、用户决定、文件路径、已完成 / 未完成事项、失败原因。',
+              '不要解释你在做什么，只输出摘要本身。',
+              '',
+              partials.join('\n\n'),
+            ].join('\n'),
+          },
+        ],
+        undefined,
+        { purpose: 'workflow', sessionId },
+      )
+      return merged.text
     },
+    // L-3：上下文窗口按「用户登记的 (provider, model)」解析，内置目录只作兜底。
+    modelWindow: (provider, model) => llm.limits(provider, model).contextWindow,
+    // L-2：单次输出上限同理（此前只有 Anthropic 传 max_tokens）。
+    maxOutputTokens: (provider, model) => llm.limits(provider, model).maxTokens,
     // 模型路由：短任务走快模型，长/复杂任务走强模型。
     routeSelection: ({ content, tools, primary }) => {
       const pick = (ns: string): { provider: string; model: string } | undefined => {
@@ -3398,11 +3938,13 @@ async function main(): Promise<void> {
             transcript,
           ].join('\n'),
         },
-      ])
+      ], undefined, { purpose: 'eval', sessionId })
       return reply.text
     },
     // P1-6：回合结束但计划未完成 → stopped 终态；继续执行只跑未完成步骤。
     planStopped: (sessionId) => plans?.markStopped(sessionId),
+    // 逐步审阅执行：模型汇报完本步后允许结束本轮，由用户确认开启下一回合。
+    planYieldTurn: (sessionId) => shouldYieldPlanTurn(sessionId),
     // 回合正常结束（模型给出最终答复）时把计划剩余条目补完，避免残留 pending
     // 条目让会话反复进入 stopped 终态。
     completePlan: (sessionId) => {
@@ -3430,8 +3972,45 @@ async function main(): Promise<void> {
       return focus === undefined ? undefined : `继续执行计划中的下一步：${focus.content}`
     },
     // 自动记忆抽取：启发式，不调用 LLM；只挑带信号的短句。
-    memoryExtract: (_sessionId, messages) => {
-      memory?.extractFromTranscript(messages)
+    memoryExtract: (sessionId, messages) => {
+      const cfg = settings.value<{ autoExtractEnabled?: boolean; autoExtractMode?: string }>('wexora-memory')
+      if (cfg.autoExtractEnabled === false || memory === undefined) return
+      const workspaceId = sessionsRef?.workspaceOf(sessionId)
+      if (cfg.autoExtractMode !== 'llm') {
+        memory.extractFromTranscript(messages, workspaceId !== undefined ? { workspaceId } : {})
+        return
+      }
+      // LLM 语义提炼：后台异步执行，单会话防重入，失败只记日志不影响回合收尾。
+      if (llmMemoryInflight.has(sessionId)) return
+      const selection = sessionsRef?.currentSelection(sessionId) ?? llm.defaultSelection()
+      if (selection === undefined) return
+      llmMemoryInflight.add(sessionId)
+      void runLlmMemoryExtraction(
+        {
+          complete: async (msgs, system, meta) => {
+            const reply = await runLlm(selection.provider, selection.model, msgs, system, {
+              purpose: 'eval',
+              sessionId,
+              maxOutputTokens: meta.maxOutputTokens,
+              timeoutMs: meta.timeoutMs,
+            })
+            return reply.text
+          },
+          listExisting: () => {
+            const globals = memory.list('global', undefined, 100).facts.map((f: { text: string }) => ({ text: f.text, scope: 'global' }))
+            const locals = workspaceId !== undefined ? memory.list('workspace', workspaceId, 100).facts.map((f: { text: string }) => ({ text: f.text, scope: 'workspace' })) : []
+            return [...locals, ...globals]
+          },
+          remember: (rec) => memory.remember(rec),
+        },
+        { ...(workspaceId !== undefined ? { workspaceId } : {}), messages },
+      )
+        .catch((error: unknown) => {
+          console.warn('[wexora-server] LLM 记忆提炼失败（不影响会话回合）：', error instanceof Error ? error.message : String(error))
+        })
+        .finally(() => {
+          llmMemoryInflight.delete(sessionId)
+        })
     },
   }
   if (memory !== undefined) {
@@ -3439,19 +4018,24 @@ async function main(): Promise<void> {
     // 钩子才会真正调用（与 `skillsPrompt` 并列）；未支持时该键被忽略，
     // 不影响现有行为。见交付说明里的待办。
     ;(enhancements as SessionEnhancements & {
-      memoryPrompt?: (sessionId: string, text: string, workspaceId?: string) => string
-    }).memoryPrompt = (sessionId, text, workspaceId) => {
-      // 首次引导设置的默认称呼：每轮都注入，保证「用你喜欢的称呼」稳定生效。
+      memoryPrompt?: SessionEnhancements['memoryPrompt']
+    }).memoryPrompt = (sessionId, text, workspaceId, opts) => {
+      // 首次引导设置的默认称呼：每轮都注入，保证「用你喜欢的称呼」稳定生效（子智能体精简注入时省略）。
       const address = settings.value<{ address?: string }>('wexora-onboarding').address
       const addressPrompt =
-        typeof address === 'string' && address.trim().length > 0
+        opts?.globalOnly !== true && typeof address === 'string' && address.trim().length > 0
           ? `# 用户称呼\n在回复中用「${address.trim()}」称呼用户。`
           : ''
-      const memoryPrompt = memory.buildPrompt({
-        sessionId,
-        text,
-        ...(workspaceId === undefined ? {} : { workspaceId }),
-      })
+      const memoryCfg = settings.value<{ injectEnabled?: boolean }>('wexora-memory')
+      const memoryPrompt = memoryCfg.injectEnabled === false
+        ? ''
+        : memory.buildPrompt({
+            sessionId,
+            text,
+            ...(workspaceId === undefined || opts?.globalOnly === true ? {} : { workspaceId }),
+            ...(opts?.budgetTokens === undefined ? {} : { budgetTokens: opts.budgetTokens }),
+            ...(opts?.globalOnly === true ? { globalOnly: true } : {}),
+          })
       return [addressPrompt, memoryPrompt].filter((part) => part.length > 0).join('\n\n')
     }
   }
@@ -3502,6 +4086,17 @@ async function main(): Promise<void> {
     generateSessionTitle,
   )
   sessionsRef = sessions
+  // L-8：标题模型走 `agent-model-routing.title`（空则回落主模型）；思考预算按任务档位走 `agent-model-routing.thinkingBudget`。
+  sessions.setTitleRouteProvider(() => parseModelRoute(settings.value<ModelRoutingConfig>('agent-model-routing').title))
+  sessions.setThinkingBudgetRouteProvider((kind) =>
+    resolveThinkingBudgetFromRouting(
+      settings.value<ModelRoutingConfig>('agent-model-routing'),
+      kind,
+      settings.value<{ thinkingBudget?: number }>('agent-context').thinkingBudget,
+    ),
+  )
+  // B3：后台提问稍后作答时，把答案作为后续用户输入投递回会话（运行中走工具边界插话）。
+  questionService.setAnswerSink((sessionId, text) => sessions.deliverExternalAnswer(sessionId, text))
   // P2-1：预设治理。runner 用真实 LLM 执行器跑 eval；没有模型时
   // runEval 会明确返回 offline，不会把「没跑」当成「通过」。
   presetGovernanceRef = new PresetGovernanceService({
@@ -3512,7 +4107,16 @@ async function main(): Promise<void> {
       promptOf: (id) => agentPresets.promptOf(id),
       executor,
       tools: registry,
-      selectModel: () => {
+      selectModel: (suiteModel?: string) => {
+        // L-8：suite 指定模型 → agent-model-routing.eval → 全局默认模型。
+        const explicit = parseModelRoute(suiteModel) ?? parseModelRoute(settings.value<ModelRoutingConfig>('agent-model-routing').eval)
+        if (explicit !== undefined && llm.registered(explicit.provider)) {
+          return {
+            provider: explicit.provider,
+            model: explicit.model,
+            ...(explicit.reasoningEffort !== undefined ? { reasoningEffort: explicit.reasoningEffort } : {}),
+          }
+        }
         const value = settings.value<{ provider?: string; model?: string; reasoningEffort?: string }>('agent-default-model')
         if (typeof value.provider === 'string' && typeof value.model === 'string' && llm.registered(value.provider)) {
           return {
@@ -3582,17 +4186,70 @@ async function main(): Promise<void> {
     const value = settings.value<{ thinkingBudget?: number }>('agent-context')
     return typeof value.thinkingBudget === 'number' ? value.thinkingBudget : undefined
   })
+  // B-3：bot 的模型 / 预设 / 权限档位此前只是死配置（存在 bot 记录里但会话从不使用）。
+  // 服务层只在 bot 真配了对应字段时才带键（不是 undefined），所以这里「有键才覆盖」，
+  // 未配置的 bot 继续跟随全局默认模型与全局默认权限档位。
+  // 失败只 warn 不抛：bot 拉起一个会话不该因为配置写错而整个挂掉。
+  const asSessionAccessMode = (mode: string): typeof DEFAULT_SESSION_ACCESS_MODE =>
+    mode === 'read-only' || mode === 'workspace-write' || mode === 'danger-full-access'
+      ? mode
+      : DEFAULT_SESSION_ACCESS_MODE
+  const applyBotIdentity = (
+    sessionId: string,
+    input: {
+      agentPreset?: string
+      model?: { provider: string; model: string; reasoningEffort?: string }
+      permissionMode?: string
+    },
+  ): void => {
+    if (input.agentPreset !== undefined) {
+      try {
+        sessions.setAgentPreset(sessionId, input.agentPreset)
+      } catch (error) {
+        console.warn(`[wexora-server] 应用 bot 预设失败（${input.agentPreset}）：`, error)
+      }
+    }
+    if (input.model !== undefined) {
+      try {
+        sessions.selectModel(
+          sessionId,
+          input.model.provider,
+          input.model.model,
+          input.model.reasoningEffort,
+        )
+      } catch (error) {
+        console.warn(
+          `[wexora-server] 应用 bot 模型失败（${input.model.provider}/${input.model.model}）：`,
+          error,
+        )
+      }
+    }
+    if (input.permissionMode !== undefined) {
+      try {
+        setSessionAccessMode(
+          sessionId,
+          asSessionAccessMode(input.permissionMode === 'default' ? DEFAULT_SESSION_ACCESS_MODE : input.permissionMode),
+        )
+      } catch (error) {
+        console.warn(`[wexora-server] 应用 bot 权限档位失败（${input.permissionMode}）：`, error)
+      }
+    }
+  }
   // bot 域（P0）：身份 / home 文件夹 / SOUL / MEMORY / Home Chat。
   // 会话能力通过 hooks 注入，避免 BotService 反向依赖 SessionService。
   const bots = new BotService({
-    createSession: (input) =>
-      sessions.create({
+    createSession: (input) => {
+      const created = sessions.create({
         cwd: input.cwd,
         ...(input.title === undefined ? {} : { title: input.title }),
         botId: input.botId,
         botChatKind: input.botChatKind,
         ...(input.workspaceId === undefined ? {} : { workspaceId: input.workspaceId }),
-      }),
+        ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }),
+      })
+      applyBotIdentity(created.sessionId, input)
+      return created
+    },
     listSessions: () =>
       sessions.list().items.map((item) => ({
         sessionId: item.sessionId,
@@ -3607,7 +4264,7 @@ async function main(): Promise<void> {
     workspacePath: (workspaceId) => workspace.get(workspaceId ?? 'default')?.path,
     // bot 权限档位 → 会话访问模式（default 跟随全局默认）。
     setAccessMode: (sessionId, mode) =>
-      setSessionAccessMode(sessionId, mode === 'default' ? DEFAULT_SESSION_ACCESS_MODE : mode),
+      setSessionAccessMode(sessionId, asSessionAccessMode(mode)),
     // bot.duplicate：复制身份 / 记忆 / 自动化（复制后默认暂停）。
     duplicateAutomations: (sourceBotId, targetBotId) => {
       for (const automation of automations.list(sourceBotId).automations) {
@@ -3696,21 +4353,51 @@ async function main(): Promise<void> {
       }
     })
   }
+  // C-9：预设 permissions.sandbox / writeScope / network 真正落到会话上。
+  const applyPresetPermissions = (sessionId: string, presetId: string | undefined): void => {
+    try {
+      const permissions = agentPresets.rawPermissionsOf(presetId)
+      if (permissions?.sandbox !== undefined) setSessionSandbox(sessionId, permissions.sandbox)
+      if (permissions?.writeScope !== undefined && permissions.writeScope.length > 0) {
+        const cwd = sessions.cwdOf(sessionId) || process.cwd()
+        sessions.setSubagentCaps(sessionId, {
+          writeScope: permissions.writeScope.map((dir) => (path.isAbsolute(dir) ? dir : path.resolve(cwd, dir))),
+        })
+      }
+      if (permissions?.network !== undefined) setSessionNetworkPolicy(sessionId, permissions.network)
+      else clearSessionNetworkPolicy(sessionId)
+    } catch (error) {
+      console.warn('[wexora-server] 应用预设权限失败：', error)
+    }
+  }
+  sessions.onAgentPresetApplied = applyPresetPermissions
+  for (const item of sessions.list().items) {
+    if (item.agentPreset !== undefined) applyPresetPermissions(item.sessionId, item.agentPreset)
+  }
+
   // bot 自动化（P2）：定时 / 事件 / webhook 的 prompt run。
   const automations = new BotAutomationService({
-    createSession: (input) =>
-      sessions.create({
+    // B-3：把 bot 的模型 / 预设 / 权限档位交给自动化服务（服务层自己 decide 用不用）。
+    botOf: (botId) => bots.get(botId),
+    setAccessMode: (sessionId, mode) =>
+      setSessionAccessMode(sessionId, asSessionAccessMode(mode)),
+    pruneAutomationSessions: (botId, keep) => sessions.pruneAutomationSessions(botId, keep),
+    createSession: (input) => {
+      const created = sessions.create({
         botId: input.botId,
         botChatKind: 'automation',
         title: input.title,
         ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
         ...(input.botItemId === undefined ? {} : { botItemId: input.botItemId }),
-      }),
+        ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }),
+      })
+      applyBotIdentity(created.sessionId, input)
+      return created
+    },
     prompt: async (sessionId, text) => {
       await sessions.prompt(sessionId, { mode: 'queue', content: [{ type: 'text', text }] })
     },
-    isRunning: (sessionId) =>
-      sessions.list().items.find((item) => item.sessionId === sessionId)?.running === true,
+    isRunning: (sessionId) => sessions.isRunning(sessionId),
     finalText: (sessionId) => sessions.finalText(sessionId),
     homeChat: (botId) => {
       try {
@@ -3730,6 +4417,7 @@ async function main(): Promise<void> {
       }
     },
     secret: (ref) => credentials.resolve(ref),
+    setSecret: (ref, value) => credentials.set(ref, value),
     isBotPaused: (botId) => {
       try {
         return bots.get(botId).paused
@@ -3755,20 +4443,26 @@ async function main(): Promise<void> {
   // bot 连接器（P2）：入站消息 → bot 会话 → 回复；未授权 sender 建审批 item。
   const connectors = new BotConnectorService({
     getBot: (botId) => bots.get(botId),
-    createSession: (input) =>
-      sessions.create({
+    // B-3：connector thread 会话也要按 bot 的权限档位走。
+    setAccessMode: (sessionId, mode) =>
+      setSessionAccessMode(sessionId, asSessionAccessMode(mode)),
+    createSession: (input) => {
+      const created = sessions.create({
         ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
         botId: input.botId,
         botChatKind: 'thread',
         title: input.title,
         ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
-      }),
+        ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }),
+      })
+      applyBotIdentity(created.sessionId, input)
+      return created
+    },
     hasSession: (sessionId) => sessions.hasSession(sessionId),
     prompt: async (sessionId, text) => {
       await sessions.prompt(sessionId, { mode: 'queue', content: [{ type: 'text', text }] })
     },
-    isRunning: (sessionId) =>
-      sessions.list().items.find((item) => item.sessionId === sessionId)?.running === true,
+    isRunning: (sessionId) => sessions.isRunning(sessionId),
     finalText: (sessionId) => sessions.finalText(sessionId),
     homeChat: (botId) => {
       try {
@@ -3832,6 +4526,10 @@ async function main(): Promise<void> {
   void connectors.start()
   // bot worker（P3）：独立 worktree / 分支 / 会话；报告回 bot Home Chat。
   const workers = new BotWorkerService({
+    // B-3：worker 会话同样继承 bot 的模型 / 预设 / 权限档位。
+    botOf: (botId) => bots.get(botId),
+    setAccessMode: (sessionId, mode) =>
+      setSessionAccessMode(sessionId, asSessionAccessMode(mode)),
     workspacePath: (botId) => {
       try {
         const bot = bots.get(botId)
@@ -3862,19 +4560,22 @@ async function main(): Promise<void> {
         console.warn(`[wexora-server] 清理 worker worktree 失败（${dir}）：`, error)
       }
     },
-    createSession: (input) =>
-      sessions.create({
+    createSession: (input) => {
+      const created = sessions.create({
         botId: input.botId,
         botChatKind: 'worker',
         ...(input.botItemId === undefined ? {} : { botItemId: input.botItemId }),
         cwd: input.cwd,
         title: input.title,
-      }),
+        ...(input.agentPreset === undefined ? {} : { agentPreset: input.agentPreset }),
+      })
+      applyBotIdentity(created.sessionId, input)
+      return created
+    },
     prompt: async (sessionId, text) => {
       await sessions.prompt(sessionId, { mode: 'queue', content: [{ type: 'text', text }] })
     },
-    isRunning: (sessionId) =>
-      sessions.list().items.find((item) => item.sessionId === sessionId)?.running === true,
+    isRunning: (sessionId) => sessions.isRunning(sessionId),
     finalText: (sessionId) => sessions.finalText(sessionId),
     cancel: (sessionId) => sessions.cancel(sessionId),
     homeChat: (botId) => {
@@ -3896,6 +4597,55 @@ async function main(): Promise<void> {
     },
   })
   // bot 专属工具：只在 bot 会话的工具面里出现（见上面的 toolList 过滤）。
+  // A-9：把 bot 工作项与待批准计划接入统一任务中心视图（执行态之外的待办 / 提案态镜像）。
+  taskCenter.registerSource('botItem', () => {
+    const rows: TaskEntry[] = []
+    for (const { botId, item } of botItems.allItems(500)) {
+      const mapped =
+        item.status === 'working'
+          ? 'running'
+          : item.status === 'done'
+            ? 'completed'
+            : item.status === 'canceled'
+              ? 'cancelled'
+              : 'pending'
+      rows.push({
+        id: 'botItem:' + item.uid,
+        kind: 'botItem',
+        refId: item.uid,
+        sessionId: item.chatId,
+        title: '[' + botId + '] ' + item.title,
+        status: mapped,
+        revision: item.version,
+        createdAt: item.createdAt,
+        updatedAt: item.lastActivityAt,
+      })
+    }
+    return rows
+  })
+  taskCenter.registerSource('plan', () => {
+    const out: TaskEntry[] = []
+    for (const { sessionId, proposal } of listAllProposals(300)) {
+      const mapped =
+        proposal.status === 'approved'
+          ? 'completed'
+          : proposal.status === 'rejected' || proposal.status === 'cancelled'
+            ? 'cancelled'
+            : 'pending'
+      out.push({
+        id: 'plan:' + sessionId + ':' + proposal.id,
+        kind: 'plan',
+        refId: proposal.id,
+        sessionId,
+        title: proposal.title,
+        status: mapped,
+        revision: 1,
+        createdAt: proposal.createdAt,
+        updatedAt: proposal.updatedAt,
+      })
+    }
+    return out
+  })
   for (const definition of botToolDefinitions(bots, botItems, automations, connectors, workers)) {
     registry.register(definition)
   }
@@ -3945,8 +4695,7 @@ async function main(): Promise<void> {
     prompt: async (sessionId, text) => {
       await sessions.prompt(sessionId, { mode: 'queue', content: [{ type: 'text', text }] })
     },
-    isRunning: (sessionId) =>
-      sessions.list().items.find((item) => item.sessionId === sessionId)?.running === true,
+    isRunning: (sessionId) => sessions.isRunning(sessionId),
     finalText: (sessionId) => sessions.finalText(sessionId),
     botName: (botId) => {
       try {
@@ -3969,7 +4718,15 @@ async function main(): Promise<void> {
   // 避免两个实例各自订阅事件流 / 维护父子目录。
   const subagents = new SubagentService(sessions)
   subagents.setTaskCenter(taskCenter)
+  // C-10：全局并发上限热读 settings `agent-subagents.maxConcurrent`；父会话上限取预设 `subagents.maxConcurrent`。
+  subagents.setMaxConcurrentProvider(() => {
+    const value = settings.value<{ maxConcurrent?: unknown }>('agent-subagents').maxConcurrent
+    return typeof value === 'number' && Number.isFinite(value) && value >= 1 && value <= 64 ? Math.floor(value) : undefined
+  })
+  subagents.setParentMaxConcurrentResolver((parentSessionId) => presetConfigOf(parentSessionId)?.subagents?.maxConcurrent)
   subagentsRef = subagents
+  // G-8：模型侧 subagent / send_message / list_agents 工具与 task 共用同一个 SubagentService。
+  registerSubagentModelTools(registry, { subagents, sessions, maxDepth: subagentMaxDepth })
   // 侧栏工作区分组按「最近活跃」倒序：workspace 输出前用会话 updatedAt 排序。
   workspace.setSessionOrderSource((sessionId) => sessions.updatedAtOf(sessionId))
 
@@ -4102,6 +4859,11 @@ async function main(): Promise<void> {
       ingestHttp: (id, body, headers) => connectors.ingestHttp(id, body, headers),
     },
     shares: { get: (token) => sessions.shared(token) },
+    sessionExport: {
+      prepare: ({ sessionId, includeDescendants, format }) =>
+        sessions.exportBundle(sessionId, { includeDescendants, format }),
+    },
+    muxBaseline: { frames: () => [...sessions.muxBaselineFrames(), ...jobs.sessionJobsFrames()] },
     // 终端：右侧面板的 cmd 风格 shell。审批与 agent 执行命令同一套模型——
     // 会话访问模式为「完全权限」时直接开，否则要求先授权。
     terminal: {
@@ -4112,7 +4874,10 @@ async function main(): Promise<void> {
           accessMode !== 'danger-full-access' &&
           !isApproved('run_command', sessionId.length > 0 ? sessionId : undefined)
         ) {
-          throw new Error('执行命令需要授权：请在终端里点「授权并运行」，或把会话切到「完全权限」')
+          throw Object.assign(
+            new Error('Command execution requires approval (switch session to full access or authorize run_command)'),
+            { code: 'needs-approval' },
+          )
         }
         const cwd = input.cwd ?? (sessionId.length > 0 ? sessions.cwdOf(sessionId) : '') ?? ''
         const kind =
@@ -4155,11 +4920,12 @@ async function main(): Promise<void> {
     console.log(`[wexora-server] 监听 http://${host}:${port}`)
     console.log(`[wexora-server] 工具：${registry.list().length} 个（含 MCP）`)
     // 市场预热：启动后后台拉魔搭首屏，用户打开「MCP 与技能」时直接命中缓存。
-    setTimeout(() => warmMarketCache(), 800).unref()
+    if (process.env.WEXORA_SKIP_MARKET_WARMUP !== '1') setTimeout(() => warmMarketCache(), 800).unref()
   })
 
   const shutdown = (signal: string): void => {
     console.log(`[wexora-server] 收到 ${signal}，关闭中…`)
+    closeBrowser()
     void mcp.closeAll()
     void jobs.shutdown()
     scheduler.stop()

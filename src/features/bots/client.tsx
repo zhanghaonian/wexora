@@ -79,7 +79,10 @@ function mountSidebar(injected: BotsSectionInjected): () => void {
 
   let container: HTMLDivElement | null = null
   let root: Root | null = null
+  let disposed = false
+  let rafId: number | null = null
   const ensure = (): void => {
+    if (disposed) return
     const region = document.querySelector('[class*="regionArea"]')
     const parent = region?.parentElement
     if (region === null || !parent) return
@@ -113,22 +116,25 @@ function mountSidebar(injected: BotsSectionInjected): () => void {
       document.querySelector('[data-sidebar-collapsed]') !== null ||
       Boolean(rootEl?.querySelector('[class*="collapsed"]') ?? rootEl?.className.toString().includes('collapsed'))
     container.setAttribute('data-collapsed', collapsed ? '1' : '0')
+    for (const extra of Array.from(document.querySelectorAll(`.${SIDEBAR_CLASS}`))) {
+      if (extra !== container) extra.remove()
+    }
   }
   ensure()
-  let queued = false
   const observer = new MutationObserver(() => {
-    if (queued) return
-    queued = true
-    requestAnimationFrame(() => {
-      queued = false
+    if (disposed || rafId !== null) return
+    rafId = requestAnimationFrame(() => {
+      rafId = null
+      if (disposed) return
       ensure()
     })
   })
   observer.observe(document.body, { childList: true, subtree: true })
-  const timer = window.setInterval(ensure, 1500)
   return () => {
+    disposed = true
+    if (rafId !== null) cancelAnimationFrame(rafId)
+    rafId = null
     observer.disconnect()
-    window.clearInterval(timer)
     root?.unmount()
     root = null
     container?.remove()

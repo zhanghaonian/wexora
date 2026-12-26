@@ -1,165 +1,112 @@
 /**
- * 外观设置（P8-12）：密度 / 字体大小 / 代码字体。
+ * 外观偏好（密度 / 字体大小 / 代码字体）。
  *
- * 存 localStorage（壳静态端口每次启动会变，但外观偏好丢失可接受；
- * 后续可迁到后端 settings）。
+ * P1-6 修复：
+ *   - 不再写/删 `body[data-ds-dark-theme]`——明暗主题由官方 `theme` 运行时独占维护，
+ *     旧实现启动时 `removeAttribute` 会把官方暗色主题抹掉；
+ *   - 桥接官方 token（`--ds-font-family-code`、`--dsw-font-markdown-base`），
+ *     让设置真正作用到对话正文与代码块，而不只是自绘 `--wx-*` 变量；
+ *   - `applyAppearance` 与 `update` 共用同一套 `applyAppearanceValues`，不再两份逻辑漂移。
  */
+import { useT } from '../i18n-bridge'
+import { WEXORA_CHAT_NS } from './locales'
 import React from 'react'
+import { changeTheme } from './rpc-bridge'
 
-type Density = 'compact' | 'comfortable'
-type FontSize = 'small' | 'normal' | 'large'
+export type Density = 'compact' | 'comfortable'
+export type FontSize = 'small' | 'normal' | 'large'
+export type ThemeMode = 'system' | 'light' | 'dark'
 
-interface Appearance {
+export interface Appearance {
   density: Density
   fontSize: FontSize
   codeFont: string
-  /** P3-13：明 / 暗 / 跟随系统。 */
-  theme?: 'system' | 'light' | 'dark'
+  theme: ThemeMode
 }
 
-const KEY = 'wexora-appearance'
-const DEFAULT: Appearance = { density: 'comfortable', fontSize: 'normal', codeFont: 'ui-monospace, Consolas, monospace' }
+export const APPEARANCE_KEY = 'wexora-appearance'
+export const APPEARANCE_DEFAULT: Appearance = {
+  density: 'comfortable',
+  fontSize: 'normal',
+  codeFont: 'ui-monospace, Consolas, monospace',
+  theme: 'system',
+}
 
-function read(): Appearance {
+export function readAppearance(): Appearance {
   try {
-    const raw = localStorage.getItem(KEY)
-    if (raw === null) return { ...DEFAULT }
+    const raw = localStorage.getItem(APPEARANCE_KEY)
+    if (raw === null) return { ...APPEARANCE_DEFAULT }
     const parsed = JSON.parse(raw) as Partial<Appearance>
     return {
       density: parsed.density === 'compact' ? 'compact' : 'comfortable',
       fontSize: parsed.fontSize === 'small' || parsed.fontSize === 'large' ? parsed.fontSize : 'normal',
-      codeFont: typeof parsed.codeFont === 'string' && parsed.codeFont.length > 0 ? parsed.codeFont : DEFAULT.codeFont,
+      codeFont: typeof parsed.codeFont === 'string' && parsed.codeFont.length > 0 ? parsed.codeFont : APPEARANCE_DEFAULT.codeFont,
+      theme: parsed.theme === 'light' || parsed.theme === 'dark' ? parsed.theme : 'system',
     }
   } catch {
-    return { ...DEFAULT }
+    return { ...APPEARANCE_DEFAULT }
   }
 }
 
-export function applyAppearance(): Appearance {
-  const value = read()
+export function applyAppearanceValues(value: Appearance): void {
   const root = document.documentElement
   root.style.setProperty('--wx-density', value.density === 'compact' ? '0' : '1')
   root.style.setProperty('--wx-text-base', value.fontSize === 'small' ? '12.5px' : value.fontSize === 'large' ? '15px' : '13.5px')
   root.style.setProperty('--wx-code-font', value.codeFont)
-  // P3-13：主题。`system` 时不写属性，交给框架按 prefers-color-scheme 决定。
-  if (value.theme === 'dark') document.body.setAttribute('data-ds-dark-theme', '')
-  else document.body.removeAttribute('data-ds-dark-theme')
+  root.style.setProperty('--ds-font-family-code', value.codeFont)
+  if (value.fontSize === 'small') {
+    root.style.setProperty('--dsw-font-markdown-base', '13px/24px var(--dsw-font-family)')
+  } else if (value.fontSize === 'large') {
+    root.style.setProperty('--dsw-font-markdown-base', '17px/28px var(--dsw-font-family)')
+  } else {
+    root.style.removeProperty('--dsw-font-markdown-base')
+  }
+}
+
+export function saveAppearance(value: Appearance): void {
+  try {
+    localStorage.setItem(APPEARANCE_KEY, JSON.stringify(value))
+  } catch {
+    /* ignore */
+  }
+  applyAppearanceValues(value)
+}
+
+export function applyAppearance(): Appearance {
+  const value = readAppearance()
+  applyAppearanceValues(value)
   return value
 }
 
+/** 保留的浮动快捷按钮（若外部挂载则可用；主入口在「设置 → 通用」里）。 */
 export function AppearanceControls(): React.ReactNode {
+  const tUi = useT(WEXORA_CHAT_NS);
   const [open, setOpen] = React.useState(false)
   const [value, setValue] = React.useState<Appearance>(() => applyAppearance())
-  const [language, setLanguage] = React.useState<string>(() => {
-    try {
-      return localStorage.getItem('wexora-language') ?? 'zh'
-    } catch {
-      return 'zh'
-    }
-  })
-
-  const changeLanguage = (next: string): void => {
-    setLanguage(next)
-    try {
-      localStorage.setItem('wexora-language', next)
-    } catch {
-      /* ignore */
-    }
-    document.documentElement.lang = next
-    window.location.reload()
-  }
 
   const update = (patch: Partial<Appearance>): void => {
     const next = { ...value, ...patch }
     setValue(next)
-    try {
-      localStorage.setItem(KEY, JSON.stringify(next))
-    } catch {
-      /* ignore */
-    }
-    const root = document.documentElement
-    root.style.setProperty('--wx-density', next.density === 'compact' ? '0' : '1')
-    root.style.setProperty('--wx-text-base', next.fontSize === 'small' ? '12.5px' : next.fontSize === 'large' ? '15px' : '13.5px')
-    root.style.setProperty('--wx-code-font', next.codeFont)
+    saveAppearance(next)
+    if (patch.theme !== undefined) changeTheme(next.theme)
   }
 
   return (
     <div style={{ position: 'fixed', left: 14, bottom: 14, zIndex: 9998 }}>
-      <button
-        type="button"
-        title="外观"
-        onClick={() => setOpen((current) => !current)}
-        style={{
-          width: 34,
-          height: 34,
-          borderRadius: 999,
-          border: '1px solid var(--wx-border-l2)',
-          background: 'var(--wx-bg-layer-1)',
-          color: 'var(--wx-label-secondary)',
-          cursor: 'pointer',
-        }}
-      >
+      <button type="button" title={tUi('appearance')} onClick={() => setOpen((current) => !current)}>
         ⚙
       </button>
       {open && (
-        <div
-          style={{
-            position: 'absolute',
-            left: 0,
-            bottom: 42,
-            width: 240,
-            padding: 12,
-            background: 'var(--wx-bg-layer-1)',
-            border: '1px solid var(--wx-border-l2)',
-            borderRadius: 12,
-            boxShadow: '0 8px 30px rgba(0,0,0,0.2)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 8,
-          }}
-        >
-          <label style={{ fontSize: 12, color: 'var(--wx-label-secondary)' }}>
-            密度
-            <select
-              value={value.density}
-              onChange={(event) => update({ density: event.target.value as Density })}
-              style={{ width: '100%', marginTop: 4 }}
-            >
-              <option value="comfortable">舒适</option>
-              <option value="compact">紧凑</option>
-            </select>
-          </label>
-          <label style={{ fontSize: 12, color: 'var(--wx-label-secondary)' }}>
-            字体大小
-            <select
-              value={value.fontSize}
-              onChange={(event) => update({ fontSize: event.target.value as FontSize })}
-              style={{ width: '100%', marginTop: 4 }}
-            >
-              <option value="small">小</option>
-              <option value="normal">标准</option>
-              <option value="large">大</option>
-            </select>
-          </label>
-          <label style={{ fontSize: 12, color: 'var(--wx-label-secondary)' }}>
-            语言
-            <select
-              value={language}
-              onChange={(event) => changeLanguage(event.target.value)}
-              style={{ width: '100%', marginTop: 4 }}
-            >
-              <option value="zh">中文</option>
-              <option value="en">English</option>
-            </select>
-          </label>
-          <label style={{ fontSize: 12, color: 'var(--wx-label-secondary)' }}>
-            代码字体
-            <input
-              value={value.codeFont}
-              onChange={(event) => update({ codeFont: event.target.value })}
-              style={{ width: '100%', marginTop: 4 }}
-            />
-          </label>
+        <div style={{ position: 'absolute', left: 0, bottom: 42, width: 240, padding: 12, background: 'var(--dsw-alias-bg-layer-1)', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <select value={value.density} onChange={(event) => update({ density: event.target.value as Density })}>
+            <option value="comfortable">{tUi('comfortable')}</option>
+            <option value="compact">{tUi('compact')}</option>
+          </select>
+          <select value={value.fontSize} onChange={(event) => update({ fontSize: event.target.value as FontSize })}>
+            <option value="small">{tUi('small')}</option>
+            <option value="normal">{tUi('standard')}</option>
+            <option value="large">{tUi('large')}</option>
+          </select>
         </div>
       )}
     </div>

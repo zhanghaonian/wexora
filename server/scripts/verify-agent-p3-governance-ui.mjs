@@ -133,6 +133,37 @@ for (const key of ['presetGovernance', 'presetEvalDone', 'presetSuiteSaved', 'pr
   check(`locales 含 ${key}`, locales.includes(key))
 }
 
+// ---------------------------------------------------------------- E-3 RPC 契约门禁
+{
+  const { spawnSync } = await import('node:child_process')
+  const { evaluateRpcContract } = await import(pathToFileURL(path.join(ROOT, 'scripts', 'check-rpc-contract.mjs')).href)
+  const pure = evaluateRpcContract({
+    contractNames: ['plan.start', 'task.history'],
+    backendRoutes: ['plan.start', 'task.history', 'task.list'],
+    httpEndpoints: ['events.mux'],
+    literalNames: ['plan.start', 'events.mux', 'typo.method'],
+  })
+  check('E-3 纯函数检出「后端有、契约表无」task.list', pure.missingInContract.includes('task.list'))
+  check('E-3 纯函数检出未知字面量 typo.method 且放行 SSE 端点', pure.unknownLiterals.length === 1 && pure.unknownLiterals[0] === 'typo.method' && pure.missingInBackend.length === 0)
+
+  // 真实 CLI 负例：临时把契约文件里 'plan.start' 改成 'plan.starts'，脚本必须 exit 1 并打印「契约表有、后端无」
+  const apiNsFile = path.join(ROOT, 'src', 'features', 'agent', 'api-namespaces.ts')
+  const brokenCopy = path.join(tmp, 'api-namespaces-broken.ts')
+  fs.writeFileSync(brokenCopy, fs.readFileSync(apiNsFile, 'utf8').replace("'plan.start'", "'plan.starts'"), 'utf8')
+  const neg = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'check-rpc-contract.mjs')], {
+    encoding: 'utf8',
+    env: { ...process.env, WEXORA_RPC_CONTRACT_FILE: brokenCopy },
+    timeout: 60_000,
+  })
+  const negOut = `${neg.stdout ?? ''}\n${neg.stderr ?? ''}`
+  check('E-3 CLI 改错契约 key 后 exit 1 且打印「契约表有、后端无」', neg.status === 1 && negOut.includes('契约表有、后端无') && negOut.includes('plan.starts'), `status=${neg.status}`)
+
+  const routerSrc = fs.readFileSync(path.join(ROOT, 'server', 'src', 'rpc', 'router.ts'), 'utf8')
+  check('E-3 router.ts 导出 listRoutes 且重复注册 console.warn', routerSrc.includes('export function listRoutes()') && routerSrc.includes('duplicate route') && routerSrc.includes('console.warn'))
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))
+  check('E-3 package.json check 链挂接 check-rpc-contract', String(pkgJson.scripts?.check ?? '').includes('check-rpc-contract.mjs'))
+}
+
 console.log(`\n${results.filter((item) => item.ok).length}/${results.length} 项通过`)
 fs.rmSync(tmp, { recursive: true, force: true })
 process.exit(results.every((item) => item.ok) ? 0 : 1)

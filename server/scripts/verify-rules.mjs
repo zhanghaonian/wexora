@@ -39,10 +39,12 @@ const result = esbuild.buildSync({
   logLevel: 'silent',
 })
 const {
+  applyPermissionTemplate,
   checkExecutionGate,
   evaluatePermissionRules,
   listPermissionRules,
   removePermissionRule,
+  resetToolPermission,
   restorePermissionRules,
   serializePermissionRules,
   setPermissionRule,
@@ -103,6 +105,26 @@ setPermissionRule({ tool: 'run_command', effect: 'deny', pattern: 'format *' })
 setSessionAccessMode('session-danger', 'danger-full-access')
 const gateDanger = checkExecutionGate('run_command', 'session-danger', { command: 'format C:' })
 check('danger-full-access 下 deny 仍生效', gateDanger.ok === false && gateDanger.code === 'TOOL_DENIED', JSON.stringify(gateDanger))
+
+// 8. T-13：权限模板按 category 全量生成。
+restorePermissionRules('{"rules":[]}')
+setSessionAccessMode('tpl-test', 'workspace-write')
+const tplReadonly = applyPermissionTemplate('readonly')
+check('readonly 模板覆盖全部已知工具', tplReadonly.applied >= 50 && Array.isArray(tplReadonly.skipped), JSON.stringify(tplReadonly))
+const roPatch = checkExecutionGate('apply_patch', 'tpl-test', { patch: '*** Begin Patch\n*** End Patch' })
+const roCommit = checkExecutionGate('git_commit', 'tpl-test', { message: 'x' })
+check('readonly 模板下 apply_patch 返回 TOOL_DENIED', roPatch.ok === false && roPatch.code === 'TOOL_DENIED', JSON.stringify(roPatch))
+check('readonly 模板下 git_commit 返回 TOOL_DENIED', roCommit.ok === false && roCommit.code === 'TOOL_DENIED', JSON.stringify(roCommit))
+
+applyPermissionTemplate('office')
+const offCmd = checkExecutionGate('run_command', 'tpl-test', { command: 'echo hi' })
+const offPatch = checkExecutionGate('apply_patch', 'tpl-test', { patch: '*** Begin Patch\n*** End Patch' })
+check('office 模板下 run_command 返回 TOOL_DENIED', offCmd.ok === false && offCmd.code === 'TOOL_DENIED', JSON.stringify(offCmd))
+check('office 模板下 apply_patch 返回 TOOL_APPROVAL_REQUIRED', offPatch.ok === false && offPatch.code === 'TOOL_APPROVAL_REQUIRED', JSON.stringify(offPatch))
+
+applyPermissionTemplate('dev')
+for (const name of ['apply_patch', 'git_commit', 'run_command']) resetToolPermission(name)
+restorePermissionRules('{"rules":[]}')
 
 let failed = 0
 for (const item of results) {

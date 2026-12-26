@@ -2,9 +2,10 @@
  * 连接器面板（P2）：webhook / Telegram / Feishu / GitHub 的添加、测试、启停、删除。
  */
 
+import { useT } from '../i18n-bridge'
+import { BOTS_NS , Translate } from './locales'
 import React from 'react'
 import type { BotConnector, BotConnectorKind, BotsHost } from './host'
-import type { Translate } from './locales'
 import { Button, Tag } from '@/features/plugins/components'
 import { ensureBotsCss } from './styles'
 
@@ -19,6 +20,7 @@ export interface BotConnectorsPanelProps {
 const SERVICES: BotConnectorKind[] = ['webhook', 'telegram', 'feishu', 'github']
 
 export function BotConnectorsPanel(props: BotConnectorsPanelProps): React.JSX.Element {
+  const tUi = useT(BOTS_NS);
   const { botId, host, t } = props
   const [rows, setRows] = React.useState<BotConnector[]>([])
   const [error, setError] = React.useState<string | null>(null)
@@ -142,11 +144,11 @@ export function BotConnectorsPanel(props: BotConnectorsPanelProps): React.JSX.El
           {service === 'webhook' ? (
             <>
               <input value={path} onChange={(event) => setPath(event.target.value)} placeholder="/hook" aria-label="path" />
-              <input value={callbackUrl} onChange={(event) => setCallbackUrl(event.target.value)} placeholder="callback URL（可选）" aria-label="callback URL" />
+              <input value={callbackUrl} onChange={(event) => setCallbackUrl(event.target.value)} placeholder={tUi('callbackUrlOptional')} aria-label="callback URL" />
             </>
           ) : null}
           {service === 'feishu' ? (
-            <input value={webhookUrl} onChange={(event) => setWebhookUrl(event.target.value)} placeholder="飞书自定义机器人 webhook URL" aria-label="webhook URL" />
+            <input value={webhookUrl} onChange={(event) => setWebhookUrl(event.target.value)} placeholder={tUi('feishuCustomBotWebhookUrl')} aria-label="webhook URL" />
           ) : null}
           {service === 'github' ? (
             <input value={repo} onChange={(event) => setRepo(event.target.value)} placeholder="owner/repo" aria-label="owner/repo" />
@@ -205,15 +207,16 @@ function InboundUrl(props: {
   t: Translate
 }): React.JSX.Element | null {
   const [url, setUrl] = React.useState('')
+  const { inbound, connector } = props
   React.useEffect(() => {
     let alive = true
-    void props.inbound(props.connector).then((value) => {
+    void inbound(connector).then((value) => {
       if (alive) setUrl(value)
     })
     return () => {
       alive = false
     }
-  }, [props.connector, props.inbound])
+  }, [connector, inbound])
   if (url.length === 0) return null
   return <code className="wx-bot-panel-code">{props.t('inboundUrl')}：{url}</code>
 }

@@ -41,6 +41,8 @@ function goalPhaseLabel(t: Translate, phase: GoalPhase): string {
       return t('goalPhasePaused')
     case 'blocked':
       return t('goalPhaseBlocked')
+    case 'budget-limited':
+      return t('goalPhaseBudgetLimited')
     case 'complete':
       return t('goalPhaseComplete')
     default:
@@ -112,6 +114,7 @@ export function GoalTab(props: GoalTabProps): React.ReactNode {
   const [editMaxRounds, setEditMaxRounds] = React.useState('')
   const [blocking, setBlocking] = React.useState(false)
   const [blockReason, setBlockReason] = React.useState('')
+  const [budgetInput, setBudgetInput] = React.useState('')
 
   const projected = useProjection<GoalProjection | null>(projectionFace, sessionId, 'goal')
   const current = projected === undefined ? loaded : projected
@@ -217,6 +220,22 @@ export function GoalTab(props: GoalTabProps): React.ReactNode {
     setBlockReason('')
   }
 
+  const saveBudget = (raiseAboveUsed: boolean): void => {
+    if (ref === undefined || goal === undefined) return
+    const trimmed = budgetInput.trim()
+    const parsed = trimmed.length > 0 ? Number(trimmed) : NaN
+    const minimum = raiseAboveUsed ? goal.tokensUsed + 1 : 1
+    const value = trimmed.length === 0 && raiseAboveUsed ? Math.max(minimum, goal.tokensUsed * 2 || 100_000) : parsed
+    if (!Number.isSafeInteger(value) || value < minimum) {
+      setError(t('goalTokenBudgetInvalid'))
+      return
+    }
+    void run(async () => {
+      await host.goalSetBudget({ sessionId, ref, tokenBudget: value })
+      setBudgetInput('')
+    }, t('goalTokenBudgetSaved'))
+  }
+
   const confirmBlock = (): void => {
     if (ref === undefined) return
     const message = blockReason.trim()
@@ -315,6 +334,14 @@ export function GoalTab(props: GoalTabProps): React.ReactNode {
             {goal.phase === 'blocked' && (
               <AgentButton label={t('goalResume')} disabled={busy} onClick={() => transition('resume')} />
             )}
+            {goal.phase === 'budget-limited' && (
+              <AgentButton
+                label={t('goalRaiseBudgetContinue')}
+                variant="primary"
+                disabled={busy}
+                onClick={() => saveBudget(true)}
+              />
+            )}
             {goal.phase !== 'complete' && (
               <>
                 <AgentButton label={t('goalEdit')} disabled={busy} onClick={startEdit} />
@@ -325,6 +352,34 @@ export function GoalTab(props: GoalTabProps): React.ReactNode {
               </>
             )}
           </div>
+
+          {goal.phase !== 'complete' && (
+            <div className="wx-agent-toolbar" style={{ flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 12 }}>
+                {t('goalTokenBudgetLabel')}：{goal.tokensUsed.toLocaleString()} /{' '}
+                {goal.tokenBudget !== undefined ? goal.tokenBudget.toLocaleString() : '—'}
+              </span>
+              {goal.tokenBudget !== undefined && goal.tokenBudget > 0 && (
+                <progress
+                  max={goal.tokenBudget}
+                  value={Math.min(goal.tokensUsed, goal.tokenBudget)}
+                  style={{ width: 120 }}
+                />
+              )}
+              <input
+                className="wx-agent-search"
+                style={{ width: 200 }}
+                placeholder={t('goalTokenBudgetPlaceholder')}
+                value={budgetInput}
+                onChange={(event) => setBudgetInput(event.target.value)}
+              />
+              <AgentButton
+                label={t('goalSetBudget')}
+                disabled={busy}
+                onClick={() => saveBudget(false)}
+              />
+            </div>
+          )}
 
           {blocking && (
             <div className="wx-agent-toolbar">

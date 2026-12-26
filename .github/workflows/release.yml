@@ -46,6 +46,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # 手动触发（workflow_dispatch）时若指定了 tag，必须构建该 tag 对应的提交，而不是触发分支 HEAD。
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
 
       - uses: actions/setup-node@v4
         with:
@@ -68,8 +70,11 @@ jobs:
 
       - name: 校验标签与 package.json 版本一致
         shell: pwsh
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
         run: |
-          $tag = '${{ github.ref_name }}'
+          $tag = if ($env:DISPATCH_TAG) { $env:DISPATCH_TAG } else { '${{ github.ref_name }}' }
+          if (-not $tag.StartsWith('v')) { throw "发布标签必须以 v 开头（收到 '$tag'）；手动触发请填写完整已有标签如 v0.1.2。" }
           $pkgVersion = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $tagVersion = $tag -replace '^v', ''
           Write-Host "tag=$tag  package.json=$pkgVersion"
@@ -81,6 +86,38 @@ jobs:
         run: |
           npm run check
           npm run test
+
+      # E-1：发布门禁以前只存在于 package.json，没有任何一条路径会执行它——
+      # SBOM 命中 critical、或最近一次 live eval 未通过，流水线照样出包。
+      # 现在 release:gate --strict 与 sca 都拦在 dist:publish 之前，失败即终止。
+      # 证据（server/data/sbom、advisories.json）在 runner 上现采；
+      # preset-governance.json 是 live eval 证据，本流水线**不伪造**：
+      # 没有它时 release:gate --strict 会失败，必须先跑过一次 live eval 再把
+      # server/data 作为 artifact 放到 runner 上（见 docs/OPS.md「发布门禁」）。
+      - name: 发布证据采集（SBOM + advisory 库）
+        run: |
+          npm run build:server
+          npm run prepare:evidence
+
+      # live eval 证据不伪造：若仓库 Actions 里存在名为 preset-governance 的未过期 artifact
+      # （由人工/定时跑完 live eval 后上传），拉下来放进 server/data；没有也不伪造，
+      # 下一步 release:gate --strict 会按 eval:evidence-missing 阻断发版。
+      - name: 拉取已有 live eval 证据 artifact（如有）
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $item = gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts?name=preset-governance&per_page=20" --jq '[.artifacts[] | select(.expired == false)][0] | {id, name, created_at}'
+          if (-not $item) { Write-Host "未找到 preset-governance artifact：release:gate --strict 会按缺证据拦截。"; exit 0 }
+          $obj = $item | ConvertFrom-Json
+          Write-Host "使用 artifact #$($obj.id)（$($obj.created_at)）"
+          gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($obj.id)/zip" > "$env:RUNNER_TEMP/preset-governance.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP/preset-governance.zip" -DestinationPath server/data -Force
+
+      - name: 发布门禁（release:gate --strict）
+        run: npm run release:gate
+
+      - name: 依赖供应链检查（sca）
+        run: npm run sca
 
       - name: 打包并发布到 GitHub Releases
         id: dist
@@ -102,12 +139,22 @@ jobs:
 
       - name: 生成发行说明并正式发布
         shell: pwsh
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
         run: |
-          $tag = '${{ github.ref_name }}'
+          $tag = if ($env:DISPATCH_TAG) { $env:DISPATCH_TAG } else { '${{ github.ref_name }}' }
           # electron-builder --publish always 创建的是 draft，必须显式转成正式发布，
           # 否则匿名访问 /releases/latest 是 404，宣传页与客户端都拿不到安装包。
           $args = @('release', 'edit', $tag, '--draft=false')
-          $notes = gh api -X POST repos/zhanghaonian/wexora/releases/generate-notes -f tag_name=$tag --jq .body
+          # E-10：优先使用 CHANGELOG.md 对应版本段落作为发行说明，取不到再回落 GitHub 自动生成 notes。
+          $version = $tag -replace '^v', ''
+          $notes = ''
+          if (Test-Path CHANGELOG.md) {
+            $raw = Get-Content CHANGELOG.md -Raw -Encoding UTF8
+            $m = [regex]::Match($raw, "(?ms)^## \[$([regex]::Escape($version))\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)")
+            if ($m.Success) { $notes = $m.Groups[1].Value.Trim() }
+          }
+          if (-not $notes) { $notes = gh api -X POST repos/zhanghaonian/wexora/releases/generate-notes -f tag_name=$tag --jq .body }
           if ($notes) { $args += @('--notes', $notes) }
           if ($tag -match '-(alpha|beta|rc)') { $args += '--prerelease' }
           gh @args

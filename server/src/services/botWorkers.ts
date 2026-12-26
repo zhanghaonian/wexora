@@ -57,7 +57,15 @@ export interface BotWorkerHooks {
     botItemId?: string
     cwd: string
     title: string
+    /** B-3：bot 的预设 / 模型 / 权限档位（worker 会话也必须按 bot 配置走）。 */
+    agentPreset?: string
+    model?: { provider: string; model: string; reasoningEffort?: string }
+    permissionMode?: string
   }): { sessionId: string }
+  /** B-3：读 bot 记录（拿 agentPreset / model / permissionMode）。 */
+  botOf?(botId: string): { agentPreset?: string; model?: { provider: string; model: string; reasoningEffort?: string }; permissionMode?: string } | undefined
+  /** B-3：把 bot 的权限档位应用到会话。 */
+  setAccessMode?(sessionId: string, mode: string): void
   prompt(sessionId: string, text: string): Promise<void> | void
   isRunning(sessionId: string): boolean
   finalText(sessionId: string): string | undefined
@@ -86,7 +94,16 @@ export class BotWorkerService {
   private readonly file = path.join(ensureDataDir(), 'bot-workers.json')
   private records: BotWorker[] = []
 
-  constructor(private readonly hooks: BotWorkerHooks) {
+  private readonly waitTimeoutMs: number
+
+  constructor(
+    private readonly hooks: BotWorkerHooks,
+    options?: { waitTimeoutMs?: number },
+  ) {
+    this.waitTimeoutMs =
+      typeof options?.waitTimeoutMs === 'number' && options.waitTimeoutMs >= 10
+        ? Math.floor(options.waitTimeoutMs)
+        : 60 * 60_000
     this.load()
   }
 
@@ -156,20 +173,23 @@ export class BotWorkerService {
     const cwd = this.hooks.workspacePath(input.botId) ?? this.hooks.homeDir(input.botId)
     if (cwd === undefined) throw new RpcFailure('bad-request', 'bot workspace is unavailable', { issues: ['workspace'] })
     const count = this.records.filter((item) => item.botId === input.botId).length + 1
+    const now = Date.now()
+    // B-6：ref 用 worker.id（唯一），不再用会随记录删除回退的 count；无 itemUid 也用 adhoc 前缀隔离。
+    const id = `worker-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    const ref = input.itemUid !== undefined ? `${input.itemUid}-${id}` : `adhoc-${id}`
     let worktree: string | undefined
     let branch: string | undefined
     let isolated = false
-    if (input.worktree !== false && input.itemUid !== undefined) {
-      const created = this.hooks.createWorktree(cwd, input.botId, `${input.itemUid}-${count}`)
+    if (input.worktree !== false) {
+      const created = this.hooks.createWorktree(cwd, input.botId, ref)
       if (created !== undefined) {
         worktree = created.path
         branch = created.branch
         isolated = true
       }
     }
-    const now = Date.now()
     const worker: BotWorker = {
-      id: `worker-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      id,
       botId: input.botId,
       ...(input.itemUid === undefined ? {} : { itemUid: input.itemUid }),
       title: input.title ?? `Worker ${count}`,
@@ -183,14 +203,21 @@ export class BotWorkerService {
       createdAt: now,
       updatedAt: now,
     }
+    const bot = this.hooks.botOf?.(input.botId)
     const created = this.hooks.createSession({
       botId: input.botId,
       botChatKind: 'worker',
       ...(input.itemUid === undefined ? {} : { botItemId: input.itemUid }),
       cwd: worktree ?? cwd,
       title: input.title ?? `Worker ${count}`,
+      ...(bot?.agentPreset === undefined ? {} : { agentPreset: bot.agentPreset }),
+      ...(bot?.model === undefined ? {} : { model: bot.model }),
+      ...(bot?.permissionMode === undefined ? {} : { permissionMode: bot.permissionMode }),
     })
     worker.sessionId = created.sessionId
+    if (bot?.permissionMode !== undefined) {
+      this.hooks.setAccessMode?.(created.sessionId, bot.permissionMode)
+    }
     this.records.push(worker)
     this.persist()
     this.publish(worker)
@@ -245,10 +272,16 @@ export class BotWorkerService {
 
   private async waitFor(sessionId: string): Promise<void> {
     await sleep(100)
-    const deadline = Date.now() + 60 * 60_000
+    const deadline = Date.now() + this.waitTimeoutMs
     while (Date.now() < deadline) {
       if (!this.hooks.isRunning(sessionId)) return
-      await sleep(250)
+      await sleep(Math.min(250, Math.max(20, Math.floor(this.waitTimeoutMs / 4))))
+    }
+    // B-6：超时先把仍在跑的会话停掉，避免状态标 error 后 worker 继续写 worktree。
+    try {
+      this.hooks.cancel(sessionId)
+    } catch (error) {
+      console.warn(`[wexora-server] worker 超时取消失败（${sessionId}）：`, error)
     }
     throw new Error('worker turn timed out')
   }

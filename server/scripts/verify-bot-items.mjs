@@ -321,6 +321,55 @@ await test('RPC：bot.item.* 注册与返回形状', async () => {
   assert.equal(missing.ok, false)
 })
 
+// ---------------------------------------------------------------- B-4 P1 增补
+
+await test('B-4：remove 写 removed 事件，工具 snooze/unsnooze/counts 与来源推导', async () => {
+  const { botToolDefinitions } = await loadModule('tools/botTools.js')
+  const { runWithQuestionSession } = await loadModule('services/questions.js')
+  const autoChat = 's-automation-b4'
+  const fakeBots = {
+    botIdOfSession: (sessionId) => (sessionId === autoChat || sessionId === CHAT ? BOT : undefined),
+    botChatKindOfSession: (sessionId) => (sessionId === autoChat ? 'automation' : 'home'),
+  }
+  const tool = botToolDefinitions(fakeBots, items).find((entry) => entry.name === 'bot_items')
+  assert.ok(tool !== undefined)
+
+  // 自动化会话 create → source.kind === 'automation'
+  const created = await runWithQuestionSession(autoChat, () =>
+    tool.run({ action: 'create', title: '自动化会话建的工作项' }),
+  )
+  assert.equal(created.isError, undefined)
+  assert.equal(created.output.source.kind, 'automation')
+  const uid = created.output.uid
+
+  await runWithQuestionSession(autoChat, () => tool.run({ action: 'status', itemUid: uid, status: 'working' }))
+  const asked = await runWithQuestionSession(autoChat, () => tool.run({ action: 'ask', itemUid: uid, text: '要合并吗？' }))
+  assert.equal(asked.isError, undefined, JSON.stringify(asked))
+  const before = await runWithQuestionSession(autoChat, () => tool.run({ action: 'list', status: 'needs_you' }))
+  assert.ok(before.output.items.some((item) => item.uid === uid), 'snooze 前应在 needs_you 列表')
+
+  const snoozed = await runWithQuestionSession(autoChat, () => tool.run({ action: 'snooze', itemUid: uid }))
+  assert.equal(snoozed.isError, undefined)
+  const afterSnooze = await runWithQuestionSession(autoChat, () => tool.run({ action: 'list', status: 'needs_you' }))
+  assert.ok(!afterSnooze.output.items.some((item) => item.uid === uid), 'snooze 后 needs_you 列表不含该项')
+
+  const unsnoozed = await runWithQuestionSession(autoChat, () => tool.run({ action: 'unsnooze', itemUid: uid }))
+  assert.equal(unsnoozed.isError, undefined)
+  const afterUnsnooze = await runWithQuestionSession(autoChat, () => tool.run({ action: 'list', status: 'needs_you' }))
+  assert.ok(afterUnsnooze.output.items.some((item) => item.uid === uid), 'unsnooze 后恢复出现在 needs_you')
+
+  const counts = await runWithQuestionSession(autoChat, () => tool.run({ action: 'counts' }))
+  assert.equal(counts.isError, undefined)
+  assert.equal(counts.output.needsYou, items.counts(BOT).needsYou)
+  assert.equal(typeof counts.output.working, 'number')
+
+  items.remove(uid)
+  assert.throws(() => items.get(uid), /not found/)
+  const evs = items.eventsFor(uid)
+  assert.equal(evs[evs.length - 1]?.kind, 'removed', 'remove 后事件流末尾应有 removed 事件')
+  assert.ok(!items.list(BOT, { includeSnoozed: true }).items.some((item) => item.uid === uid))
+})
+
 // ---------------------------------------------------------------- 汇总
 
 console.log(`\n${passed} passed, ${failures.length} failed`)

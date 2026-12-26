@@ -17,6 +17,8 @@
  * 顺序只影响诊断，但保持拓扑顺序便于阅读。
  */
 
+import { useT } from '../i18n-bridge'
+import { WEXORA_CHAT_NS } from './locales'
 import React from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import {
@@ -44,6 +46,7 @@ interface DirectoryFlowOwner {
  * 处理器上。浏览器 dev 模式无壳桥时回退到应用内目录浏览。
  */
 function DirectoryFlow(owner: DirectoryFlowOwner): null {
+  const tUi = useT(WEXORA_CHAT_NS);
   const ownerRef = React.useRef(owner)
   ownerRef.current = owner
   /** 每个 `open` 上升沿只武装一次；`open` 落回 false 才重新武装。 */
@@ -81,7 +84,7 @@ function DirectoryFlow(owner: DirectoryFlowOwner): null {
       return () => closeDirectoryFlowDialog()
     }
 
-    bridge.pickDirectory({ title: '添加工作区' }).then(
+    bridge.pickDirectory({ title: tUi('addWorkspace') }).then(
       (result) => {
         if (!mountedRef.current || generation !== generationRef.current) return
         if (result.canceled || result.paths.length === 0) ownerRef.current.onCancel()
@@ -92,7 +95,7 @@ function DirectoryFlow(owner: DirectoryFlowOwner): null {
         ownerRef.current.onError(cause instanceof Error ? cause.message : String(cause))
       },
     )
-  }, [owner.open])
+  }, [owner.open, tUi])
 
   return null
 }

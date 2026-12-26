@@ -64,7 +64,7 @@ docs/            设计文档
 npm run check
 ```
 
-四道静态检查：分层边界 / 协议兼容 / 依赖闭包 / 服务端类型。
+七道静态检查：分层边界 / 协议兼容 / 依赖闭包 / 服务端类型 / 前端类型 / shell 类型。
 
 启用 git 钩子（新 clone 后第一件事）：
 
@@ -74,23 +74,27 @@ git config core.hooksPath .githooks
 
 ### 推送前（pre-push 自动跑）
 
-pre-push 会按改动面跑相关的验证脚本。想手动跑全量：
+pre-push 会按改动面跑相关的验证脚本。想手动跑全量（CI 跑的也是这一条）：
 
 ```powershell
-cd server
-node scripts/verify-tools.mjs          # 工具面（108 项）
-node scripts/verify-agent-extras.mjs   # 计划 / 审批 / 任务 / 目标（85 项）
-node scripts/verify-git.mjs            # git 安全网（24 项）
-node scripts/verify-audit-chain.mjs    # 审计哈希链（15 项）
-node scripts/verify-tool-sandbox.mjs   # 工具执行沙箱（7 项）
-node scripts/verify-p1-protocols.mjs   # LLM 协议（21 项）
-node scripts/verify-p1-session.mjs     # 会话树 / 预算（10 项）
-node scripts/verify-p2-tools.mjs       # P2 工具（31 项）
-node scripts/verify-p2-mcp.mjs         # MCP 传输（9 项）
-node scripts/verify-p4.mjs             # P4 平台（21 项）
+npm run verify:all
 ```
 
-需要真后端的脚本（`verify.mjs`、`verify-shapes.mjs`）要先起服务：
+**验证入口的唯一清单是 `server/scripts/manifest.mjs`**，`verify:all` 由它生成执行计划：
+`scripts/verify-*.mjs`、`server/scripts/verify*.mjs`、`server/tests/*.test.ts`、`e2e/run.mjs`。
+runner 在跑之前做双向覆盖校验——磁盘上有而清单里没有（**漏注册**）、清单里有而磁盘上没有
+（**幽灵登记**）、重复登记、隔离项没写 `reason`，任一条都直接 **exit 2**。
+所以「新写了脚本但忘了接线」现在会立刻红，不会像以前那样静静躺在磁盘上。
+
+```powershell
+node scripts/run-verify.mjs --list     # 看执行计划（A=active / Q=隔离）
+node scripts/run-verify.mjs --only llm # 只跑路径含 llm 的条目
+```
+
+已登记但已知红的条目在 manifest 里标 `state: 'quarantined'` 并写明原因，照跑照报但**不计入退出码**。
+新增脚本就是往 `entries` 里加一行 `{ file: 'server/scripts/verify-xxx.mjs', kind: 'node' }`。
+
+需要真后端的脚本（`verify.mjs`、`verify-shapes.mjs` 等）要先起服务：
 
 ```powershell
 npm run build:server
@@ -110,8 +114,9 @@ npm run docs:check
 
 - **一个提交做一件事。** 不要把「修 bug + 重构 + 加功能」混在一起。
 - 提交信息用中文，开头是动词：`feat:` / `fix:` / `refactor:` / `docs:` / `test:` / `chore:`。
-- 改了后端行为，**必须**在 `server/scripts/` 下补或改对应的 verify 脚本。
-- 改了前端，跑 `npx tsc -p tsconfig.json --noEmit`。
+- 改了后端行为，**必须**在 `server/scripts/` 下补或改对应的 verify 脚本，并**同时把它登记进
+  `server/scripts/manifest.mjs` 的 `entries`**（漏登记会让 `npm run verify:all` 直接 exit 2）。
+- 改了前端，跑 `npm run check`（里面已经包含 `tsc -p tsconfig.json --noEmit` 与 shell 的 tsc）。
 
 ### 分支
 

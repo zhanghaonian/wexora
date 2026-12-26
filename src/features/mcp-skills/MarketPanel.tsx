@@ -15,6 +15,7 @@
 import React from 'react'
 import { Button, Modal, Tag } from '@/features/plugins/components'
 import type { McpSkillsKey } from './locales'
+import { cleanMarketDescription, formatMarketCount } from './market-utils'
 import {
   getMcpPage,
   getSkillPage,
@@ -209,19 +210,23 @@ function McpMarketCard(props: {
             {sourceLabel(t, entry.source)} · {transportLabel(entry.transport)}
           </span>
         </div>
-        <span className="wx-mcp-state" data-state={entry.connectable ? 'ready' : 'disabled'}>
+        <span
+          className="wx-mcp-state"
+          data-state={entry.connectable ? 'ready' : 'disabled'}
+          title={entry.connectable ? undefined : t('marketNoConfig')}
+        >
           <span className="wx-mcp-dot" />
-          {entry.connectable ? t('marketConnect') : t('marketNoConfig')}
+          {entry.connectable ? t('marketConnectable') : t('marketNeedConfigShort')}
         </span>
       </div>
       <p className="wx-mcp-desc" title={entry.description}>
-        {entry.description.length > 0 ? entry.description : entry.name}
+        {(() => { const d = cleanMarketDescription(entry.description); return d.length > 0 ? d : entry.name })()}
       </p>
       <div className="wx-mcp-card-foot">
         <span className="wx-mcp-meta">
           {entry.category.length > 0 && <span className="wx-mcp-chip">{entry.category}</span>}
-          {entry.stars > 0 && <span>★ {entry.stars}</span>}
-          {entry.downloads > 0 && <span>{t('marketDownloads')} {entry.downloads}</span>}
+          {entry.stars > 0 && <span>★ {formatMarketCount(entry.stars)}</span>}
+          {entry.downloads > 0 && <span>{t('marketDownloads')} {formatMarketCount(entry.downloads)}</span>}
           {entry.verified && <span className="wx-mcp-chip" data-tone="beta">{t('marketVerified')}</span>}
           {entry.official && <span className="wx-mcp-chip" data-tone="beta">{t('marketOfficial')}</span>}
         </span>
@@ -231,6 +236,7 @@ function McpMarketCard(props: {
           <button
             type="button"
             className="wx-mcp-act"
+            data-primary="true"
             disabled={!entry.connectable || props.busy}
             onClick={props.onConnect}
           >
@@ -266,23 +272,24 @@ function SkillMarketCard(props: {
         </div>
         <span className="wx-mcp-state" data-state={entry.installable ? 'ready' : 'disabled'}>
           <span className="wx-mcp-dot" />
-          {entry.installable ? t('marketInstall') : t('marketSourceFailed')}
+          {entry.installable ? t('marketInstallable') : t('marketSourceFailed')}
         </span>
       </div>
       <p className="wx-mcp-desc" title={entry.description}>
-        {entry.description.length > 0 ? entry.description : entry.name}
+        {(() => { const d = cleanMarketDescription(entry.description); return d.length > 0 ? d : entry.name })()}
       </p>
       <div className="wx-mcp-card-foot">
         <span className="wx-mcp-meta">
           {entry.category.length > 0 && <span className="wx-mcp-chip">{entry.category}</span>}
-          {entry.downloads > 0 && <span>{t('marketDownloads')} {entry.downloads}</span>}
-          {entry.likes > 0 && <span>{t('marketLikes')} {entry.likes}</span>}
+          {entry.downloads > 0 && <span>{t('marketDownloads')} {formatMarketCount(entry.downloads)}</span>}
+          {entry.likes > 0 && <span>{t('marketLikes')} {formatMarketCount(entry.likes)}</span>}
         </span>
         <div className="wx-mcp-acts">
           <button type="button" className="wx-mcp-act" onClick={props.onDetail}>{t('view')}</button>
           <button
             type="button"
             className="wx-mcp-act"
+            data-primary="true"
             disabled={!entry.installable || props.busy}
             onClick={props.onInstall}
           >

@@ -1,3 +1,4 @@
+import { registerLocalDict } from '../i18n-bridge'
 /**
  * bot 域文案（zh / en）。
  *
@@ -9,6 +10,7 @@ export const BOTS_NS = 'wexora-bots'
 
 export type BotsDict = {
   title: string
+  sidebarSectionTitle: string
   subtitle: string
   newBot: string
   botName: string
@@ -75,6 +77,15 @@ export type BotsDict = {
   webhook: string
   scheduleKind: string
   scheduleExpr: string
+  autoChatTarget: string
+  autoChatNewEachRun: string
+  autoReportTarget: string
+  autoReportNone: string
+  autoReportHomeChat: string
+  autoReportConnector: string
+  autoSigningSecretRef: string
+  autoTimeZone: string
+  autoSystemTimeZone: string
   prompt: string
   enabled: string
   pausedState: string
@@ -176,10 +187,51 @@ export type BotsDict = {
   template: string
   fromScratch: string
   close: string
+  planned: string
+  inProgress: string
+  waitingOnExternal: string
+  needsYou2: string
+  done: string
+  canceled: string
+  file: string
+  botFolderPath: string
+  newBotName: string
+  none: string
+  p0ItemsNeedYou: string
+  homePanel: string
+  newGroupChat: string
+  newFolder: string
+  callbackUrlOptional: string
+  feishuCustomBotWebhookUrl: string
+  inProgress2: string
+  planned2: string
+  done2: string
+  addAWorkItemTo: string
+  workItemTitle: string
+  waitingForYourAnswer: string
+  answer2: string
+  chooseTheBotFolderTo: string
+  importBot: string
+  select: string
+  read: string
+  skills: string
+  automations2: string
+  pausedByDefaultConnectors: string
+  reconnectRequired: string
+  skipped: string
+  workItemP0: string
+  ownerOrBotId: string
+  noMessagesYetMentionA: string
+  botnameMessage: string
+  message: string
+  groupName: string
+  folderName2: string
+  runs: string
 }
 
 export const zh: BotsDict = {
   title: '机器人',
+  sidebarSectionTitle: '我的 Bot',
   subtitle: '有身份的 bot：SOUL / MEMORY、专属 Home Chat。',
   newBot: '新建 bot',
   botName: '名字',
@@ -246,6 +298,15 @@ export const zh: BotsDict = {
   webhook: 'Webhook',
   scheduleKind: '时间类型',
   scheduleExpr: '时间表达式',
+  autoChatTarget: '目标会话',
+  autoChatNewEachRun: '每次新建会话',
+  autoReportTarget: '结果回报',
+  autoReportNone: '不回报（只记历史）',
+  autoReportHomeChat: 'Bot 主页会话（Home Chat）',
+  autoReportConnector: '连接器（指定 ID）',
+  autoSigningSecretRef: '签名密钥引用（Credentials ref）',
+  autoTimeZone: '时区',
+  autoSystemTimeZone: '系统默认时区',
   prompt: 'Prompt',
   enabled: '启用',
   pausedState: '已暂停',
@@ -347,10 +408,53 @@ export const zh: BotsDict = {
   template: '模板',
   fromScratch: '从零开始',
   close: '关闭',
+  planned: '计划中',
+  inProgress: '进行中',
+  waitingOnExternal: '等待外部',
+  needsYou2: '需要你',
+  done: '已完成',
+  canceled: '已取消',
+  file: '文件',
+
+
+  botFolderPath: 'bot 文件夹路径',
+  newBotName: '新 bot 名字',
+  none: '无',
+  p0ItemsNeedYou: '{p0} 项需要你',
+  homePanel: 'Home 面板',
+  newGroupChat: '新建群聊',
+  newFolder: '新建文件夹',
+  callbackUrlOptional: 'callback URL（可选）',
+  feishuCustomBotWebhookUrl: '飞书自定义机器人 webhook URL',
+  inProgress2: '进行中 ·',
+  planned2: '计划 ·',
+  done2: '完成',
+  addAWorkItemTo: '给 bot 加一个工作项…',
+  workItemTitle: '工作项标题',
+  waitingForYourAnswer: '等待你的回答',
+  answer2: '回答…',
+  chooseTheBotFolderTo: '选择要导入的 bot 文件夹',
+  importBot: '导入 bot',
+  select: '选择',
+  read: '读取',
+  skills: '技能：',
+  automations2: '· 自动化：',
+  pausedByDefaultConnectors: '（默认暂停）· 连接器：',
+  reconnectRequired: '（需重新连接）',
+  skipped: '跳过：',
+  workItemP0: '工作项 #{p0}',
+  ownerOrBotId: 'owner 或 bot id',
+  noMessagesYetMentionA: '还没有消息。用 @botName 叫一个 bot。',
+  botnameMessage: '@botName 消息…',
+  message: '消息',
+  groupName: '群聊名字',
+  folderName2: '文件夹名字',
+  runs: '次 ·',
 }
 
 export const en: BotsDict = {
   title: 'Bots',
+  sidebarSectionTitle: 'My Bots',
   subtitle: 'Bots with identity: SOUL / MEMORY and a dedicated Home Chat.',
   newBot: 'New bot',
   botName: 'Name',
@@ -417,6 +521,15 @@ export const en: BotsDict = {
   webhook: 'Webhook',
   scheduleKind: 'Schedule kind',
   scheduleExpr: 'Schedule expression',
+  autoChatTarget: 'Target chat',
+  autoChatNewEachRun: 'New chat each run',
+  autoReportTarget: 'Report result to',
+  autoReportNone: 'Do not report (history only)',
+  autoReportHomeChat: 'Bot Home Chat',
+  autoReportConnector: 'Connector (by ID)',
+  autoSigningSecretRef: 'Signing secret ref (Credentials ref)',
+  autoTimeZone: 'Time zone',
+  autoSystemTimeZone: 'System time zone',
   prompt: 'Prompt',
   enabled: 'Enabled',
   pausedState: 'Paused',
@@ -518,7 +631,51 @@ export const en: BotsDict = {
   template: 'Template',
   fromScratch: 'Start from scratch',
   close: 'Close',
+  planned: 'Planned',
+  inProgress: 'In progress',
+  waitingOnExternal: 'Waiting on external',
+  needsYou2: 'Needs you',
+  done: 'Done',
+  canceled: 'Canceled',
+  file: 'File',
+
+
+  botFolderPath: 'Bot folder path',
+  newBotName: 'New bot name',
+  none: 'None',
+  p0ItemsNeedYou: '{p0} items need you',
+  homePanel: 'Home panel',
+  newGroupChat: 'New group chat',
+  newFolder: 'New folder',
+  callbackUrlOptional: 'Callback URL (optional)',
+  feishuCustomBotWebhookUrl: 'Feishu custom bot webhook URL',
+  inProgress2: ' in progress ·',
+  planned2: ' planned ·',
+  done2: 'done',
+  addAWorkItemTo: 'Add a work item to the bot…',
+  workItemTitle: 'Work item title',
+  waitingForYourAnswer: 'Waiting for your answer',
+  answer2: 'Answer…',
+  chooseTheBotFolderTo: 'Choose the bot folder to import',
+  importBot: 'Import bot',
+  select: 'Select',
+  read: 'Read',
+  skills: 'Skills: ',
+  automations2: ' · Automations: ',
+  pausedByDefaultConnectors: '(paused by default) · Connectors: ',
+  reconnectRequired: '(reconnect required)',
+  skipped: 'Skipped: ',
+  workItemP0: 'Work item #{p0}',
+  ownerOrBotId: 'owner or bot id',
+  noMessagesYetMentionA: 'No messages yet. Mention a bot with @botName.',
+  botnameMessage: '@botName message…',
+  message: 'Message',
+  groupName: 'Group name',
+  folderName2: 'Folder name',
+  runs: ' runs ·',
 }
 
 export type BotsKey = keyof BotsDict
 export type Translate = (key: BotsKey) => string
+
+registerLocalDict(BOTS_NS, zh, en)

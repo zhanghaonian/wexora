@@ -465,6 +465,249 @@ try {
       JSON.stringify(seen[0]),
     )
   }
+
+  // ---------------------------------------------------------------- A-5 工作流引擎硬化
+  {
+    const { WorkflowEngine: WfEngine } = await import(moduleURL('dist/workflow/engine.js'))
+    const { parseWorkflow } = await import(moduleURL('dist/workflow/artifacts.js'))
+    const http = await import('node:http')
+    const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms))
+    const makeSpec = (nodes, outputs = []) => parseWorkflow({ id: 'a5-' + Math.random().toString(36).slice(2, 7), name: 'a5', nodes, outputs })
+
+    // ① wait: 60 在 0.3s 后 abort → 2s 内返回 cancelled
+    {
+      const engine = new WfEngine({ tools: { run: async () => ({}) }, llm: { chat: async () => '' } })
+      const spec = makeSpec([{ id: 'w', type: 'wait', config: { seconds: 60 } }])
+      const controller = new AbortController()
+      const t0 = Date.now()
+      const pending = engine.run(spec, {}, 'a5-wait-abort', controller.signal)
+      setTimeout(() => controller.abort(), 300)
+      const run = await pending
+      const elapsed = Date.now() - t0
+      check('A-5 ① wait 节点响应 abort 并返回 cancelled', run.status === 'cancelled' && elapsed < 2_000, JSON.stringify({ status: run.status, elapsed }))
+    }
+
+    // ② tool 超时后传给 tools.run 的 signal.aborted === true
+    {
+      let seenToolSignal
+      const engine = new WfEngine({
+        nodeTimeoutMs: 200,
+        tools: {
+          run: (_name, _args, opts) => {
+            seenToolSignal = opts?.signal
+            return new Promise(() => {})
+          },
+        },
+        llm: { chat: async () => '' },
+      })
+      const spec = makeSpec([{ id: 'slow-tool', type: 'tool', tool: 'run_command' }])
+      const t0 = Date.now()
+      const run = await engine.run(spec, {}, 'a5-tool-timeout')
+      const elapsed = Date.now() - t0
+      check('A-5 ② tool 超时中止底层 signal 且快速失败', run.status === 'failed' && seenToolSignal?.aborted === true && elapsed < 1_500, JSON.stringify({ status: run.status, aborted: seenToolSignal?.aborted, elapsed }))
+    }
+
+    // ③ foreach parallel:true 耗时 < 串行一半
+    {
+      const makeRunnerEngine = () => new WfEngine({
+        maxParallel: 4,
+        tools: { run: async () => { await sleepMs(150); return { output: 'done' } } },
+        llm: { chat: async () => '' },
+      })
+      const serialEngine = makeRunnerEngine()
+      const serialSpec = makeSpec([{ id: 'fe', type: 'foreach', config: { items: [1, 2, 3, 4, 5, 6] }, body: [{ id: 'fe-body-s', type: 'tool', tool: 'sleep_tool' }] }])
+      let t0 = Date.now()
+      const serialRun = await serialEngine.run(serialSpec, {}, 'a5-fe-serial')
+      const serialMs = Date.now() - t0
+
+      const parallelSpec = makeSpec([{ id: 'fe', type: 'foreach', config: { items: [1, 2, 3, 4, 5, 6], parallel: true, concurrency: 3 }, body: [{ id: 'fe-body-p', type: 'tool', tool: 'sleep_tool' }] }])
+      t0 = Date.now()
+      const parallelRun = await makeRunnerEngine().run(parallelSpec, {}, 'a5-fe-parallel')
+      const parallelMs = Date.now() - t0
+      check('A-5 ③ foreach parallel 耗时 < 串行一半', parallelRun.status === 'finished' && parallelRun.nodes.fe?.output?.length === 6 && parallelMs < serialMs * 0.5, JSON.stringify({ serialMs, parallelMs }))
+    }
+
+    // ④ loop + until 满足条件即停（而非跑满 max_iterations）
+    {
+      let n = 0
+      const engine = new WfEngine({
+        tools: { run: async () => { n += 1; return { output: { count: n } } } },
+        llm: { chat: async () => '' },
+      })
+      const spec = makeSpec([{ id: 'lp', type: 'loop', config: { max_iterations: 10, until: 'loop.last.count >= 3' }, body: [{ id: 'loop-body-tool', type: 'tool', tool: 'incr' }] }])
+      const run = await engine.run(spec, {}, 'a5-loop-until')
+      check('A-5 ④ loop + until 在条件满足时停止', run.status === 'finished' && n === 3, JSON.stringify({ n, status: run.status, err: run.error }))
+    }
+
+    // ⑤ executeNodeInScope 复用 retry 语义
+    {
+      let tries = 0
+      const engine = new WfEngine({
+        tools: { run: async () => { tries += 1; if (tries < 3) throw new Error('transient'); return { output: 'ok-after-retry' } } },
+        llm: { chat: async () => '' },
+      })
+      const spec = makeSpec([{ id: 'fe-retry', type: 'foreach', config: { items: [1] }, body: [{ id: 'retry-body-child', type: 'tool', tool: 'flaky', retry: 2 }] }])
+      const run = await engine.run(spec, {}, 'a5-foreach-retry')
+      check('A-5 ⑤ foreach 子节点复用 retry', run.status === 'finished' && tries === 3 && run.nodes['fe-retry']?.output?.[0] === 'ok-after-retry', JSON.stringify({ tries, out: run.nodes['fe-retry']?.output }))
+    }
+
+    // ⑥ http SSRF：127.0.0.1:1 拒绝且错误含 host not allowed；allowHosts 白名单放行；非白名单带 secrets 拒绝
+    {
+      const server = http.createServer((req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, auth: req.headers['x-api-key'] ?? null }))
+      })
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+      const port = server.address().port
+      try {
+        const engine = new WfEngine({
+          tools: { run: async () => ({}) },
+          llm: { chat: async () => '' },
+          secrets: { TOKEN: 's3cr3t-value' },
+        })
+        const blocked = await engine.run(makeSpec([{ id: 'http-block', type: 'http', config: { url: 'http://127.0.0.1:1/' } }]), {}, 'a5-http-block')
+        check('A-5 ⑥ http 默认拒绝本机回环并含 host not allowed', blocked.status === 'failed' && (blocked.nodes['http-block']?.error ?? '').includes('host not allowed'), JSON.stringify(blocked.nodes['http-block']))
+
+        const allowed = await engine.run(makeSpec([{
+          id: 'http-allow', type: 'http',
+          config: { url: 'http://127.0.0.1:' + port + '/ok', allowHosts: ['127.0.0.1'], headers: { 'X-Api-Key': '{{secrets.TOKEN}}' } },
+        }]), {}, 'a5-http-allow')
+        check('A-5 ⑥ http allowHosts 白名单通过且白名单 host 可注入 secret', allowed.status === 'finished' && allowed.nodes['http-allow']?.output?.body?.auth === 's3cr3t-value', JSON.stringify(allowed.nodes['http-allow']))
+
+        const leakBlocked = await engine.run(makeSpec([{
+          id: 'http-leak', type: 'http',
+          config: { url: 'http://localhost:' + port + '/ok', allowHosts: ['127.0.0.1'], headers: { 'X-Api-Key': '{{secrets.TOKEN}}' } },
+        }]), {}, 'a5-http-leak')
+        check('A-5 ⑥ 非白名单 host 带 secrets 请求头被拒绝', leakBlocked.status === 'failed' && (leakBlocked.nodes['http-leak']?.error ?? '').includes('secrets'), JSON.stringify(leakBlocked.nodes['http-leak']))
+      } finally {
+        server.close()
+      }
+    }
+  }
+
+
+  // ------------------------------------------------------------------ C-11 生命周期事件对与审计 runId
+  {
+    const { SessionService: SS2 } = await import(moduleURL('dist/services/sessions.js'))
+    const { SubagentService: Sub2 } = await import(moduleURL('dist/services/subagents.js'))
+    const { auditLog } = await import(moduleURL('dist/services/audit.js'))
+    const { runWithToolTrace } = await import(moduleURL('dist/services/toolPermissions.js'))
+    let seq2 = 0
+    const ss2 = new SS2(
+      {
+        async *chatStream() {
+          seq2 += 1
+          const text = 'C11-回复-' + seq2
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      },
+      enhancements(),
+    )
+    const { sessionId: parent2 } = ss2.create({ title: 'c11-parent' })
+    const sub2 = new Sub2(ss2)
+    const child2 = await sub2.runAndWait(parent2, 'C11 验证子任务', { selection: { provider: 'test', model: 'test' }, timeoutMs: 5_000 })
+    const types = ['subagent/start', 'subagent/progress', 'subagent/result', 'subagent/end']
+    const allEvents = ss2.history(parent2).events.map((item) => item.event).filter((e) => types.includes(e.type) && e.data?.childSessionId === child2.childSessionId)
+    const starts = allEvents.filter((e) => e.type === 'subagent/start')
+    const progresses = allEvents.filter((e) => e.type === 'subagent/progress')
+    const resultsE = allEvents.filter((e) => e.type === 'subagent/result')
+    const ends = allEvents.filter((e) => e.type === 'subagent/end')
+    const runIds = new Set(allEvents.map((e) => e.data?.runId).filter(Boolean))
+    check(
+      'C-11 ① 一次 runAndWait 产出 1 start + ≥1 progress + ≥1 result + 1 end 且 runId 相同',
+      child2.status === 'done' && starts.length === 1 && progresses.length >= 1 && resultsE.length >= 1 && ends.length === 1 && runIds.size === 1 && typeof ends[0].data.runId === 'string',
+      JSON.stringify({ counts: [starts.length, progresses.length, resultsE.length, ends.length], runIds: [...runIds] }),
+    )
+    const endUsage = ends[0]?.data?.usage
+    const usageRow = sub2.usageBySubagent(parent2).agents.find((a) => a.childSessionId === child2.childSessionId)
+    check(
+      'C-11 ② subagent/end usage.tokens 与 usageBySubagent 一致',
+      endUsage !== undefined && endUsage.tokens === usageRow?.tokens,
+      JSON.stringify({ endUsage, usageRow: usageRow?.tokens }),
+    )
+
+    const runId = ends[0]?.data?.runId
+    runWithToolTrace({ runId, rpcId: 'rpc-c11-99', turn: 3 }, () => {
+      auditLog.record({ type: 'permission.granted', sessionId: child2.childSessionId, actor: 'user', target: 'run_command', outcome: 'allowed-once' })
+    })
+    const found = auditLog.list(2000, 'permission.granted', runId)
+    check(
+      'C-11 ③ 审计条目带 runId 且可按 runId 检索 permission.granted',
+      found.length === 1 && found[0].runId === runId && found[0].rpcId === 'rpc-c11-99' && found[0].turn === 3 && auditLog.verify().ok === true,
+      JSON.stringify(found),
+    )
+    sub2.dispose()
+  }
+
+  // ------------------------------------------------------------------ A-6 值边界 / A-9 任务中心
+  {
+    const { WorkflowEngine, materializeNodeOutput } = await import(moduleURL('dist/workflow/engine.js'))
+    // 1) 纯函数校验：循环引用 / 函数 / NaN 抛可读 WorkflowError，不触发裸 JSON.stringify 异常
+    let cycleMsg = ''
+    try {
+      const cyc = { a: 1 }
+      cyc.self = cyc
+      materializeNodeOutput(cyc, 'bad-cycle')
+    } catch (err) {
+      cycleMsg = err instanceof Error ? err.message : String(err)
+    }
+    check('A-6 循环引用输出报可读边界错误而非 JSON.stringify 抛错', cycleMsg.includes('循环引用') && cycleMsg.includes('bad-cycle'), cycleMsg)
+
+    // 2) 端到端：tool runner 返回循环引用对象 → run() 将该节点判 failed 且错误可读
+    const engine = new WorkflowEngine({
+      tools: {
+        run: async () => {
+          const out = { ok: true }
+          out.self = out
+          return { output: out }
+        },
+      },
+      llm: { chat: async () => 'ok' },
+    })
+    const spec = {
+      version: 1,
+      id: 'wf-a6-cycle',
+      name: 'wf-a6-cycle',
+      description: '',
+      inputs: {},
+      outputs: ['bad'],
+      nodes: [{ id: 'bad', type: 'tool', tool: 'x_cycle', depends_on: [], retry: 0, retry_delay_ms: 0, timeout_secs: 0, optional: false, config: {}, args: {} }],
+    }
+    // spec 若字段不全则用 as any 容错（engine 只读 nodes / outputs / edges）
+    spec.edges = []
+    const runRes = await engine.run(spec, {}, 'run-a6-cycle')
+    check('A-6 引擎端到端拦截循环引用节点输出', runRes.status === 'failed' && String(runRes.error ?? '').includes('循环引用'), JSON.stringify({ status: runRes.status, error: runRes.error }))
+    const okClone = materializeNodeOutput({ list: [1, 2, 3] }, 'ok-node')
+    check('A-6 合法输出 structuredClone 隔离', JSON.stringify(okClone) === '{"list":[1,2,3]}' && okClone !== undefined, JSON.stringify(okClone))
+
+    // A-9：taskCenter.list() 能返回 kind='botItem' 条目；scope 迁移表在 schema.ts
+    const { TaskCenter } = await import(moduleURL('dist/services/taskCenter.js'))
+    const { migrateFile, TASK_SCOPE_MIGRATIONS } = await import(moduleURL('dist/store/schema.js'))
+    const tc = new TaskCenter()
+    tc.registerSource('botItem', () => [{
+      id: 'botItem:test-uid-1',
+      kind: 'botItem',
+      refId: 'test-uid-1',
+      title: '来自 bot 的待办',
+      status: 'pending',
+      revision: 1,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }])
+    const listView = tc.list({ kind: ['botItem'] })
+    check('A-9 taskCenter.list() 返回 kind=botItem 条目', listView.items.some((it) => it.kind === 'botItem' && it.refId === 'test-uid-1'), JSON.stringify(listView.items.slice(0, 2)))
+
+    const legacyFile = path.join(tmp, 'legacy-tasks-scope.json')
+    fs.writeFileSync(legacyFile, JSON.stringify({ tasks: [{ id: 't1', title: 'old' }], crossSession: [{ id: 't2' }] }), 'utf8')
+    const mig = migrateFile(legacyFile, TASK_SCOPE_MIGRATIONS, () => ({}))
+    check('A-9 store/schema.ts 迁移表为旧 tasks 补 scope 且幂等持久化',
+      mig.migrated === true && mig.data.tasks?.[0]?.scope === 'session' && mig.data.crossSession?.[0]?.scope === 'global' && mig.data._schemaVersion === 1,
+      JSON.stringify({ migrated: mig.migrated, data: mig.data }))
+  }
+
 } catch (error) {
   check('执行未预期异常', false, String(error))
 } finally {

@@ -6,7 +6,7 @@
  * - 连续失败达到阈值后打开熔断，冷却期内直接拒绝，避免模型反复撞同一堵墙。
  */
 
-/** 可自动重试的工具（幂等读 / 网络读）。 */
+/** 可自动重试的工具（幂等读 / 网络读）。job_output 是实时流轮询，不自动重试（T-12）。 */
 const RETRYABLE_TOOLS = new Set([
   'read_file',
   'list_dir',
@@ -15,20 +15,25 @@ const RETRYABLE_TOOLS = new Set([
   'web_fetch',
   'web_search',
   'job_list',
-  'job_output',
   'workflow_list',
   'workflow_status',
 ])
 
-/** 瞬态错误码（工具返回的 error.code）。 */
+/**
+ * 瞬态错误码（工具返回的 error.code）。
+ * T-12：移除确定性策略 / 配置 / 兜底异常（NETWORK_BLOCKED、NETWORK_NOT_ALLOWED、
+ * SEARCH_PROVIDER_UNCONFIGURED、TOOL_FAILED），避免无意义重试与误触发熔断。
+ */
 const TRANSIENT_CODES = new Set([
   'TIMEOUT',
-  'NETWORK_BLOCKED',
+  // G-4：宿主给工具设的截止时间到点。只有幂等读工具在 RETRYABLE_TOOLS 里，
+  // 所以不会重复执行 `run_command` 这类有副作用的工具。
+  'TOOL_TIMEOUT',
   'UPSTREAM',
   'RATE_LIMIT',
   'FETCH_FAILED',
-  'SEARCH_PROVIDER_UNCONFIGURED',
-  'TOOL_FAILED',
+  'WEB_NETWORK_ERROR',
+  'WEB_SEARCH_NETWORK_ERROR',
 ])
 
 export interface RetryDecision {

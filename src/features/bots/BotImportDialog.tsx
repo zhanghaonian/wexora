@@ -2,9 +2,10 @@
  * 导入对话框（P3）：从 OpenClaw / Hermes / OpenBot / 通用文件夹导入 bot。
  */
 
+import { useT } from '../i18n-bridge'
+import { BOTS_NS , Translate } from './locales'
 import React from 'react'
 import type { BotImportPlan, BotsHost } from './host'
-import type { Translate } from './locales'
 import { Button, Modal } from '@/features/plugins/components'
 import { ensureBotsCss } from './styles'
 
@@ -25,6 +26,7 @@ function bridge(): BridgeLike {
 }
 
 export function BotImportDialog(props: BotImportDialogProps): React.JSX.Element | null {
+  const tUi = useT(BOTS_NS);
   const { open, host, t } = props
   const [path, setPath] = React.useState('')
   const [name, setName] = React.useState('')
@@ -45,7 +47,7 @@ export function BotImportDialog(props: BotImportDialogProps): React.JSX.Element 
   }, [open])
 
   const pick = async (): Promise<void> => {
-    const chosen = await bridge().pickDirectory?.({ title: '选择要导入的 bot 文件夹' })
+    const chosen = await bridge().pickDirectory?.({ title: tUi('chooseTheBotFolderTo') })
     if (chosen === undefined || chosen.canceled || chosen.paths.length === 0) return
     setPath(chosen.paths[0]!)
     setPlan(null)
@@ -83,7 +85,7 @@ export function BotImportDialog(props: BotImportDialogProps): React.JSX.Element 
   return (
     <Modal
       open={open}
-      title="导入 bot"
+      title={tUi('importBot')}
       closeLabel={t('close')}
       onClose={props.onClose}
       footer={
@@ -95,22 +97,21 @@ export function BotImportDialog(props: BotImportDialogProps): React.JSX.Element 
     >
       <div className="wx-bot-import">
         <div className="wx-bot-import-row">
-          <input value={path} onChange={(event) => setPath(event.target.value)} placeholder="bot 文件夹路径" aria-label="bot 文件夹路径" />
-          <Button onClick={() => void pick()}>选择</Button>
-          <Button disabled={busy || path.trim().length === 0} onClick={() => void read()}>读取</Button>
+          <input value={path} onChange={(event) => setPath(event.target.value)} placeholder={tUi('botFolderPath')} aria-label={tUi('botFolderPath')} />
+          <Button onClick={() => void pick()}>{tUi('select')}</Button>
+          <Button disabled={busy || path.trim().length === 0} onClick={() => void read()}>{tUi('read')}</Button>
         </div>
         <div className="wx-bot-import-row">
-          <input value={name} onChange={(event) => setName(event.target.value)} placeholder="新 bot 名字" aria-label="新 bot 名字" />
+          <input value={name} onChange={(event) => setName(event.target.value)} placeholder={tUi('newBotName')} aria-label={tUi('newBotName')} />
         </div>
         {plan !== null ? (
           <div className="wx-bot-import-plan">
-            <div>SOUL：{plan.soul.length > 0 ? `${plan.soul.length} 字符` : '无'}</div>
-            <div>MEMORY：{plan.memory.length > 0 ? `${plan.memory.length} 字符` : '无'}</div>
-            <div>技能：{plan.skills.length} · 自动化：{plan.automations.length}（默认暂停）· 连接器：{plan.connectors.length}（需重新连接）</div>
+            <div>SOUL：{plan.soul.length > 0 ? `${plan.soul.length} 字符` : tUi('none')}</div>
+            <div>MEMORY：{plan.memory.length > 0 ? `${plan.memory.length} 字符` : tUi('none')}</div>
+            <div>{tUi('skills')}{plan.skills.length} {tUi('automations2')}{plan.automations.length}{tUi('pausedByDefaultConnectors')}{plan.connectors.length}{tUi('reconnectRequired')}</div>
             {plan.skipped.length > 0 ? (
               <div>
-                跳过：
-                {plan.skipped.map((item) => `${item.path}（${item.reason}）`).join('、')}
+                {tUi('skipped')}{plan.skipped.map((item) => `${item.path}（${item.reason}）`).join('、')}
               </div>
             ) : null}
           </div>

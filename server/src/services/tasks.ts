@@ -18,7 +18,7 @@ import path from 'node:path'
 import { RpcFailure } from '../rpc/protocol.js'
 import { eventBus } from './events.js'
 import { ensureDataDir } from '../store/paths.js'
-import { migrateFile, withSchemaVersion } from '../store/schema.js'
+import { migrateFile, withSchemaVersion, TASK_SCOPE_MIGRATIONS } from '../store/schema.js'
 import { startStateSync } from './state-persist.js'
 
 export type TaskStatus = 'pending' | 'in_progress' | 'completed' | 'blocked'
@@ -77,7 +77,7 @@ const crossSession: TaskItem[] = []
 
 // P4-4：落盘。任务板（含依赖 / 截止时间 / 优先级）重启后恢复。
 const TASKS_FILE = path.join(ensureDataDir(), 'tasks.json')
-const tasksMigration = migrateFile(TASKS_FILE, [], () => ({ boards: {}, crossSession: [] }))
+const tasksMigration = migrateFile(TASKS_FILE, TASK_SCOPE_MIGRATIONS, () => ({ boards: {}, crossSession: [] }))
 for (const [scope, list] of Object.entries(
   (tasksMigration.data.boards ?? {}) as Record<string, TaskItem[]>,
 )) {

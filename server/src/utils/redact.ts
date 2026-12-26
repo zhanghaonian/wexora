@@ -50,13 +50,27 @@ export function redactSecrets(value: string): string {
  * 深脱敏任意 JSON 值：字符串走 `redactSecrets`，数组/对象递归，
  * 其他类型原样返回。不会修改入参。
  */
+const SENSITIVE_FIELD_KEY =
+  /^(password|passwd|secret|api_?key|access_?token|refresh_?token|auth_?token|client_?secret|private_?key|authorization|credential|token|signing_?secret|encrypt_?key|webhook_?secret)$/
+
+/** 精确按字段名判断（camelCase 转 snake_case 后匹配，不误伤 tokenCount / tokensUsed 等计数字段）。 */
+function isSensitiveFieldKey(key: string): boolean {
+  const normalized = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[-\s]/g, '_')
+    .toLowerCase()
+  return SENSITIVE_FIELD_KEY.test(normalized)
+}
+
 export function redactValue(value: unknown): unknown {
   if (typeof value === 'string') return redactSecrets(value)
   if (Array.isArray(value)) return value.map((item) => redactValue(item))
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {}
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = redactValue(item)
+      // 值级模式优先（先递归走 redactSecrets 的高置信度规则），同时对敏感键名下的
+      // 短口令（如 password: 'hunter2hunter2'，值本身没有 password= 前缀）按键名兜底。
+      out[key] = typeof item === 'string' && isSensitiveFieldKey(key) ? REDACTED : redactValue(item)
     }
     return out
   }

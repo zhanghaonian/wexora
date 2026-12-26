@@ -2,13 +2,15 @@
  * 用量面板（P4）：按 bot 聚合 token / 成本 / 调用次数。
  */
 
+import { useT } from '../i18n-bridge'
+import { BOTS_NS , Translate } from './locales'
 import React from 'react'
 import type { BotsHost, BotUsage } from './host'
-import type { Translate } from './locales'
 import { ensureBotsCss } from './styles'
 import { formatNumber } from './visual'
 
 export function BotUsagePanel(props: { botId: string; host: BotsHost; t: Translate }): React.JSX.Element {
+  const tUi = useT(BOTS_NS);
   const { botId, host, t } = props
   const [usage, setUsage] = React.useState<BotUsage | null>(null)
   const [error, setError] = React.useState<string | null>(null)
@@ -67,7 +69,7 @@ export function BotUsagePanel(props: { botId: string; host: BotsHost; t: Transla
                   <li key={`${model.provider}/${model.model}`} className="wx-bot-panel-list-row">
                     <span className="wx-bot-panel-name">{model.provider}/{model.model}</span>
                     <span className="wx-bot-panel-meta">
-                      {model.calls} 次 · {formatNumber(model.inputTokens + model.outputTokens)} tokens · ${model.cost.toFixed(4)}
+                      {model.calls} {tUi('runs')}{' '}{formatNumber(model.inputTokens + model.outputTokens)} tokens · ${model.cost.toFixed(4)}
                     </span>
                   </li>
                 ))}

@@ -5,6 +5,19 @@
  * 调用这里暴露的少量能力；浏览器 dev 模式下该对象不存在，前端按无壳处理。
  */
 import { contextBridge, ipcRenderer } from 'electron'
+import type {
+  NotificationAction,
+  NotificationSettings,
+  NotificationSettingsPatch,
+  NotifyPayload,
+} from './notification-policy'
+import type { UpdateSettings, UpdateSettingsPatch } from './update-policy'
+
+export interface NotificationStatus {
+  supported: boolean
+  canOpenSystemSettings: boolean
+  settings: NotificationSettings
+}
 
 export interface WexoraServerInfo {
   /** 后端基址（含端口）；空串表示当前离线。 */
@@ -33,14 +46,21 @@ export interface UpdateState {
     | 'not-available'
     | 'downloading'
     | 'downloaded'
+    | 'installing'
     | 'error'
   currentVersion: string
   version?: string
   notes?: string
+  releaseDate?: string
   percent?: number
   received?: number
   total?: number
+  bytesPerSecond?: number
   error?: string
+  backgroundError?: string
+  lastCheckedAt?: number
+  settings?: UpdateSettings
+  rollbackNotice?: { rapidExits: number; previousVersion?: string; releasesUrl: string }
 }
 
 const api = {
@@ -64,6 +84,17 @@ const api = {
   },
   /** 手动要求主进程重新解析后端（启动失败时给用户使用）。 */
   retryBackend: () => ipcRenderer.send('wexora:retry-backend'),
+  /** 内嵌浏览器（跨源 iframe）内执行选取脚本，仅主进程允许直接子 frame。 */
+  browserFrameEval: (payload: { frameUrl?: string; script: string }) =>
+    ipcRenderer.invoke('wexora:browser-frame-eval', payload) as Promise<{ ok: boolean; result?: unknown; error?: string }>,
+  /** 截取主窗口指定矩形区域（DIP 像素），返回 PNG dataURL。 */
+  captureRegion: (rect: { x: number; y: number; width: number; height: number }) =>
+    ipcRenderer.invoke('wexora:capture-region', rect) as Promise<{
+      ok: boolean
+      dataUrl?: string
+      size?: { width: number; height: number }
+      error?: string
+    }>,
   /**
    * 顶部应用栏：请求主进程在 (x, y) 弹原生菜单。
    * @param name 'application'（应用）或 'edit'（编辑）
@@ -106,12 +137,36 @@ const api = {
   /** 在系统文件管理器里打开一个路径（技能目录）。成功返回 true。 */
   openPath: (target: string): Promise<boolean> =>
     ipcRenderer.invoke('wexora:open-path', target) as Promise<boolean>,
-  /**
-   * P3-8：系统通知。`body` 为空时返回 false（不发空通知）。
-   * 点击通知会聚焦主窗口。
-   */
-  notify: (payload: { title?: string; body: string }): Promise<boolean> =>
+  /** 系统通知：主进程统一执行持久化开关 / 分类 / 免打扰 / 前台抑制 / 去重，并支持点击深链动作。 */
+  notify: (payload: NotifyPayload): Promise<boolean> =>
     ipcRenderer.invoke('wexora:notify', payload) as Promise<boolean>,
+  getNotificationSettings: (): Promise<NotificationSettings> =>
+    ipcRenderer.invoke('wexora:notification-settings') as Promise<NotificationSettings>,
+  setNotificationSettings: (patch: NotificationSettingsPatch): Promise<NotificationSettings> =>
+    ipcRenderer.invoke('wexora:notification-settings-set', patch) as Promise<NotificationSettings>,
+  getNotificationStatus: (): Promise<NotificationStatus> =>
+    ipcRenderer.invoke('wexora:notification-status') as Promise<NotificationStatus>,
+  openSystemNotificationSettings: (): Promise<boolean> =>
+    ipcRenderer.invoke('wexora:notification-open-system-settings') as Promise<boolean>,
+  onNotificationSettings: (callback: (settings: NotificationSettings) => void): (() => void) => {
+    const listener = (_event: unknown, settings: NotificationSettings): void => callback(settings)
+    ipcRenderer.on('wexora:notification-settings', listener)
+    return () => {
+      ipcRenderer.removeListener('wexora:notification-settings', listener)
+    }
+  },
+  setAttentionCount: (count: number): Promise<number> =>
+    ipcRenderer.invoke('wexora:set-attention-count', count) as Promise<number>,
+  onNotificationAction: (callback: (action: NotificationAction) => void): (() => void) => {
+    const listener = (_event: unknown, action: NotificationAction): void => callback(action)
+    ipcRenderer.on('wexora:notification-action', listener)
+    return () => {
+      ipcRenderer.removeListener('wexora:notification-action', listener)
+    }
+  },
+  /** 在当前窗口直接打开设置面板（可指定分区，如 'system'）。 */
+  openSettings: (section?: string): Promise<void> =>
+    ipcRenderer.invoke('wexora:open-settings', section) as Promise<void>,
   /** P3-10：开机自启当前是否开启。 */
   getLoginItem: (): Promise<boolean> => ipcRenderer.invoke('wexora:login-item') as Promise<boolean>,
   /** P3-10：设置开机自启。 */
@@ -126,8 +181,15 @@ const api = {
   /** P3-9：下载更新（检查到新版本后；进度经 onUpdateState 推送）。 */
   downloadUpdate: (): Promise<UpdateState> =>
     ipcRenderer.invoke('wexora:update-download') as Promise<UpdateState>,
-  /** P3-9：退出并安装（已下载完成）。 */
-  installUpdate: (): void => ipcRenderer.send('wexora:update-install'),
+  /** 取消正在进行的更新下载（保留已下载块以便重试）。 */
+  cancelUpdateDownload: (): Promise<UpdateState> =>
+    ipcRenderer.invoke('wexora:update-cancel-download') as Promise<UpdateState>,
+  /** 更新偏好（自动检查 / 自动下载 / 退出时安装 / 静默安装 / 通道 / 更新通知）。 */
+  setUpdateSettings: (patch: UpdateSettingsPatch): Promise<UpdateState> =>
+    ipcRenderer.invoke('wexora:update-settings-set', patch) as Promise<UpdateState>,
+  /** P3-9：确认后退出并安装（已下载完成）。 */
+  installUpdate: (): Promise<UpdateState> =>
+    ipcRenderer.invoke('wexora:update-install') as Promise<UpdateState>,
   /** P3-9：更新状态推送（检查 / 下载进度 / 完成 / 错误）。 */
   onUpdateState: (callback: (state: UpdateState) => void): (() => void) => {
     const listener = (_event: unknown, state: UpdateState): void => callback(state)

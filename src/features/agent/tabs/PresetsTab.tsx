@@ -636,7 +636,7 @@ export function PresetsTab(props: PresetsTabProps): React.ReactNode {
                             {item.mode === 'live' ? ` · ${t('presetEvalModeLive')}` : ` · ${t('presetEvalModeOffline')}`}
                           </span>
                           <span className="wx-agent-row-meta">
-                            {`${t('presetEvalPassRate')}: ${Math.round(item.passRate * 100)}% · ${t('presetEvalCost')}: ${item.totalCostUsd} · ${t('presetEvalLatency')}: ${item.avgLatencyMs}ms · ${t('presetEvalToolDenial')}: ${Math.round(item.toolDenialRate * 100)}%`}
+                            {`${t('presetEvalPassRate')}: ${Math.round(item.passRate * 100)}% · ${t('presetEvalCost')}: ${(item.avgCostUsd ?? item.totalCostUsd).toFixed(4)} · ${t('presetEvalLatency')}: ${item.avgLatencyMs}ms · ${t('presetEvalToolDenial')}: ${Math.round(item.toolDenialRate * 100)}%`}
                           </span>
                         </div>
                         <StatusChip

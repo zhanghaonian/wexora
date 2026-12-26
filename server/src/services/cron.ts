@@ -114,6 +114,29 @@ export function nextCronRun(spec: CronSpec, after: number): number | undefined {
   return undefined
 }
 
+/** A-7：按解析后的 CronSpec 判断某时刻是否命中（供带时区的扫描复用同一解析结果）。 */
+export function cronSpecMatches(
+  spec: CronSpec,
+  minute: number,
+  hour: number,
+  day: number,
+  month: number,
+  weekday: number,
+): boolean {
+  return (
+    spec.minutes.includes(minute) &&
+    spec.hours.includes(hour) &&
+    spec.days.includes(day) &&
+    spec.months.includes(month) &&
+    spec.weekdays.includes(weekday === 7 ? 0 : weekday)
+  )
+}
+
+/** A-7：严格校验 cron 表达式（非法时抛出「周字段超出范围」等可读错误）。 */
+export function validateCronExpression(expr: string): CronSpec {
+  return parseCron(expr)
+}
+
 /** 人类可读描述（设置面板 / 日志用）。 */
 export function describeCron(spec: CronSpec): string {
   const join = (values: number[], full: number[], unit: string): string => {

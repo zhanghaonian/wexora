@@ -2,7 +2,7 @@
  * electron-builder afterPack 钩子：
  *   1. 把 Electron 主 exe 改名为 Wexora-core.exe；
  *   2. 用 Rust 启动器（shell/launcher/wexora-launcher.exe）占据 Wexora.exe 的位置；
- *   3. 给两个 exe 签名并剥离 Mark-of-the-Web（SmartScreen 相关）。
+ *   3. 剥离 launcher 旧签名（两个 exe 的签名统一在 afterSign 完成，见 U-2）。
  *
  * 启动器在进程启动前设置 ELECTRON_DISABLE_SANDBOX=1，规避受限 Windows 环境下
  * Chromium 沙箱初始化失败导致的 0x80000003 静默崩溃。
@@ -10,27 +10,6 @@
 const fs = require('fs')
 const path = require('path')
 const { execFileSync } = require('child_process')
-
-/**
- * 给产物签名 + 剥离 MotW。签名失败不阻断打包（自签名证书只是改善项，不是
- * 构建必需），但会打印警告，避免 CI 在没有证书时直接失败。
- */
-function signAndStrip(files) {
-  const script = path.resolve(__dirname, 'sign-exe.ps1')
-  if (!fs.existsSync(script)) {
-    console.warn('[wexora] 跳过签名：找不到 ' + script)
-    return
-  }
-  const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script]
-  for (const f of files) args.push(f)
-  try {
-    const out = execFileSync('powershell', args, { encoding: 'utf8' })
-    if (out && out.trim()) console.log(out.trim())
-  } catch (err) {
-    const detail = ((err.stdout || '') + (err.stderr || '')).trim() || err.message
-    console.warn('[wexora] 签名步骤失败（不阻断打包）：' + detail)
-  }
-}
 
 /**
  * 剥掉 exe 里已有的签名（证书表）。
@@ -128,7 +107,7 @@ module.exports = async function afterPack(context) {
   fs.copyFileSync(launcher, coreExe)
   console.log('[wexora] 已安装沙箱兼容启动器：' + coreExe)
 
-  // 签名 + 剥离 Mark-of-the-Web。两个 exe 都要签：用户双击的是 Wexora.exe
-  // （启动器），SmartScreen 也会检查它拉起的 Wexora-core.exe。
-  signAndStrip([coreExe, renamed])
+  // U-2：签名统一放到 afterSign（electron-builder 主程序签名完成后，对
+  // Wexora.exe（启动器）与 Wexora-core.exe 一起补签并硬校验），这里不再做
+  // best-effort 补签，避免「launcher 顶替主程序后签名失败只打 warn 照出包」。
 }

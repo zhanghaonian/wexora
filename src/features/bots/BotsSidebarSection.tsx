@@ -8,6 +8,8 @@
  * 通知：首次加载只记录基线，不弹「需要你」（否则每次启动都误报）。
  */
 
+import { useT } from '../i18n-bridge'
+import { BOTS_NS } from './locales'
 import React from 'react'
 import type { BotFolder, BotRecord, BotRoom, BotWorker } from './host'
 import type { BotsSectionInjected } from './client'
@@ -18,6 +20,8 @@ import { openBotTab, openRoomTab } from '@/features/preview/right-panel-store'
 import { avatarGlyph, avatarTint } from './visual'
 import { ensureBotsCss } from './styles'
 import { Modal, Button } from '@/features/plugins/components'
+import { usePoll } from '@/features/shared/use-poll'
+import { notifyIfBackground } from '@/features/chat/notify'
 
 export interface BotsSidebarSectionProps extends BotsSectionInjected {}
 
@@ -84,6 +88,7 @@ function PromptDialog(props: {
 }
 
 export function BotsSidebarSection(props: BotsSidebarSectionProps): React.JSX.Element {
+  const tUi = useT(BOTS_NS);
   const { t, host, openSession, archiveSession } = props
   const [bots, setBots] = React.useState<BotRecord[]>([])
   const [needsYou, setNeedsYou] = React.useState<Record<string, number>>({})
@@ -124,18 +129,19 @@ export function BotsSidebarSection(props: BotsSidebarSectionProps): React.JSX.El
       if (seq !== refreshSeq.current) return
       const nextNeeds = Object.fromEntries(counts)
       // 首次加载只建立基线：启动时已有 needs_you 不该弹系统通知。
+      // 统一走原生通知桥（支持主进程持久化总开关、免打扰、点击直达 bot、无需网页 Notification 权限）。
       if (!firstLoad.current) {
         for (const [botId, count] of Object.entries(nextNeeds)) {
           const previous = previousNeeds.current[botId] ?? 0
           if (count > previous && localStorage.getItem(`wexora.bot.notify.${botId}`) !== '0') {
-            try {
-              const bot = value.bots.find((item) => item.id === botId)
-              if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-                new Notification(`${bot?.name ?? 'Bot'} 需要你`, { body: `${count} 项等待回答` })
-              }
-            } catch {
-              /* 通知权限被拒时忽略 */
-            }
+            const bot = value.bots.find((item) => item.id === botId)
+            void notifyIfBackground({
+              title: `${bot?.name ?? 'Bot'} · 待处理`,
+              body: `${count} 项等待回答`,
+              category: 'bot',
+              key: `bot-needs:${botId}:${count}`,
+              action: { type: 'bot', botId },
+            })
           }
         }
       }
@@ -175,16 +181,8 @@ export function BotsSidebarSection(props: BotsSidebarSectionProps): React.JSX.El
     }
   }, [host])
 
-  React.useEffect(() => {
-    void refresh()
-    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
-      void Notification.requestPermission().catch(() => undefined)
-    }
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void refresh()
-    }, 8_000)
-    return () => window.clearInterval(timer)
-  }, [refresh])
+  // 共享 8s 轮询；开启后台继续以便窗口最小化时「需要你」原生通知仍能触发。
+  usePoll('bots-sidebar:summary', refresh, 8_000, { background: true })
 
   // 菜单：点外部 / Esc 关闭。
   React.useEffect(() => {
@@ -279,15 +277,15 @@ export function BotsSidebarSection(props: BotsSidebarSectionProps): React.JSX.El
             </span>
             <span className="wb-name">{bot.name}</span>
             {needs > 0 ? (
-              <span className="wb-badge" aria-label={`${needs} 项需要你`}>{needs}</span>
+              <span className="wb-badge" aria-label={tUi('p0ItemsNeedYou', { p0: (needs) })}>{needs}</span>
             ) : null}
             <span className="wb-dot" data-state={statusOf(bot, workers[bot.id])} />
           </button>
           <button
             type="button"
             className="wb-row-action"
-            aria-label="Home 面板"
-            title="Home 面板"
+            aria-label={tUi('homePanel')}
+            title={tUi('homePanel')}
             onClick={() => openBotTab(bot.id, bot.name)}
           >
             ▤
@@ -354,7 +352,7 @@ export function BotsSidebarSection(props: BotsSidebarSectionProps): React.JSX.El
   return (
     <div className="wexora-bots-section">
       <div className="wb-head">
-        <span>{t('title')}</span>
+        <span>{t('sidebarSectionTitle')}</span>
         <span>
           <button
             type="button"
@@ -389,8 +387,7 @@ export function BotsSidebarSection(props: BotsSidebarSectionProps): React.JSX.El
                   setPrompt('room')
                 }}
               >
-                新建群聊
-              </button>
+                {tUi('newGroupChat')}</button>
               <button
                 type="button"
                 role="menuitem"
@@ -399,8 +396,7 @@ export function BotsSidebarSection(props: BotsSidebarSectionProps): React.JSX.El
                   setPrompt('folder')
                 }}
               >
-                新建文件夹
-              </button>
+                {tUi('newFolder')}</button>
               <button
                 type="button"
                 role="menuitem"
@@ -460,7 +456,7 @@ export function BotsSidebarSection(props: BotsSidebarSectionProps): React.JSX.El
             >
               <span className="wb-folder-toggle" aria-hidden="true">{isCollapsed ? '▸' : '▾'}</span>
               <span className="wb-folder-name">{folder.icon ? `${folder.icon} ` : ''}{folder.name}</span>
-              {badge > 0 ? <span className="wb-badge" aria-label={`${badge} 项需要你`}>{badge}</span> : null}
+              {badge > 0 ? <span className="wb-badge" aria-label={tUi('p0ItemsNeedYou', { p0: (badge) })}>{badge}</span> : null}
               <span className="wb-folder-count">{rows.length}</span>
             </button>
             {isCollapsed ? null : rows.map(renderBot)}
@@ -508,8 +504,8 @@ export function BotsSidebarSection(props: BotsSidebarSectionProps): React.JSX.El
       />
       <PromptDialog
         open={prompt !== null}
-        title={prompt === 'room' ? '新建群聊' : '新建文件夹'}
-        label={prompt === 'room' ? '群聊名字' : '文件夹名字'}
+        title={prompt === 'room' ? tUi('newGroupChat') : tUi('newFolder')}
+        label={prompt === 'room' ? tUi('groupName') : tUi('folderName2')}
         confirmLabel="创建"
         onCancel={() => setPrompt(null)}
         onConfirm={(value) => {

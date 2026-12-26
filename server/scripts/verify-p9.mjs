@@ -8,23 +8,23 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const SERVER_ROOT = path.resolve(HERE, '..')
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wexora-p9-'))
 process.env.WEXORA_SERVER_DATA = tmp
 
-const { recordUsage, listUsage, usageSummary } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'usage.js'))
-const { recordTurn, recordError, metricsSnapshot } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'metrics.js'))
-const { saveEvalCases, runEval, listEvalCases } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'eval.js'))
-const { recordFeedback, feedbackStats, listFeedback } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'feedback.js'))
-const { runModelCompare } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'modelCompare.js'))
-const { recordCrash, listCrashes } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'crash.js'))
+const { recordUsage, listUsage, usageSummary } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'usage.js')).href)
+const { recordTurn, recordError, metricsSnapshot } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'metrics.js')).href)
+const { saveEvalCases, runEval, listEvalCases } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'eval.js')).href)
+const { recordFeedback, feedbackStats, listFeedback } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'feedback.js')).href)
+const { runModelCompare } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'modelCompare.js')).href)
+const { recordCrash, listCrashes } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'crash.js')).href)
 const { setTelemetryEnabled, recordTelemetry, listTelemetry, telemetryEnabled } = await import(
-  path.join(SERVER_ROOT, 'dist', 'services', 'telemetry.js')
+  pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'telemetry.js')).href
 )
-const { auditLog } = await import(path.join(SERVER_ROOT, 'dist', 'services', 'audit.js'))
+const { auditLog } = await import(pathToFileURL(path.join(SERVER_ROOT, 'dist', 'services', 'audit.js')).href)
 
 const results = []
 function check(name, ok, detail = '') {

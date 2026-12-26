@@ -18,6 +18,8 @@
  * 用户可显式切到「完全权限」。
  */
 
+import { useT , translate } from '../i18n-bridge'
+import { WEXORA_CHAT_NS } from './locales'
 import React from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import * as P from '@deepseek-ai/dsh-client-ui-primitives'
@@ -69,13 +71,13 @@ function ShieldIcon(): React.JSX.Element {
 }
 
 const MODES: ReadonlyArray<{ value: AccessMode; label: string; icon: React.ReactNode }> = [
-  { value: 'read-only', label: '仅可查看', icon: <P.IconBrowseOutline16 size={14} /> },
-  { value: 'workspace-write', label: '工作区内修改', icon: <P.IconEditOutline16 size={14} /> },
-  { value: 'danger-full-access', label: '完全权限', icon: <ShieldIcon /> },
+  { value: 'read-only', label: 'readOnly', icon: <P.IconBrowseOutline16 size={14} /> },
+  { value: 'workspace-write', label: 'workspaceWrite', icon: <P.IconEditOutline16 size={14} /> },
+  { value: 'danger-full-access', label: 'fullAccess', icon: <ShieldIcon /> },
 ]
 
 function labelOf(mode: AccessMode): string {
-  return MODES.find((entry) => entry.value === mode)?.label ?? '工作区内修改'
+  return translate(WEXORA_CHAT_NS, MODES.find((entry) => entry.value === mode)?.label ?? 'workspaceWrite')
 }
 
 function iconOf(mode: AccessMode): React.ReactNode {
@@ -97,6 +99,7 @@ function readMode(connection: ConnectionLike | undefined, sessionId: string): Pr
 }
 
 export function AccessModeChip({ session, connection }: AccessModeProps): React.JSX.Element | null {
+  const tUi = useT(WEXORA_CHAT_NS);
   const sessionId = session?.sessionId
   const [mode, setMode] = React.useState<AccessMode>(DEFAULT_MODE)
   const [open, setOpen] = React.useState(false)
@@ -150,7 +153,7 @@ export function AccessModeChip({ session, connection }: AccessModeProps): React.
       <P.Menu
         open={open}
         onClose={() => setOpen(false)}
-        items={MODES.map((entry) => ({ id: entry.value, label: entry.label, icon: entry.icon }))}
+        items={MODES.map((entry) => ({ id: entry.value, label: tUi(entry.label), icon: entry.icon }))}
         selectedId={mode}
         onSelect={(id: string) => select(id as AccessMode)}
         align="start"
@@ -162,7 +165,7 @@ export function AccessModeChip({ session, connection }: AccessModeProps): React.
             className="wx-access-mode__trigger"
             aria-haspopup="menu"
             aria-expanded={open}
-            aria-label={`访问模式，当前：${labelOf(mode)}`}
+            aria-label={tUi('accessModeCurrentlyP0', { p0: (labelOf(mode)) })}
             disabled={busy}
             onClick={() => setOpen((value) => !value)}
           >
@@ -178,11 +181,11 @@ export function AccessModeChip({ session, connection }: AccessModeProps): React.
       />
       <P.RiskConfirmation
         open={confirmOpen}
-        title="切换到「完全权限」？"
-        description="完全权限会跳过工具审批，agent 可以直接修改工作区外的文件、执行任意命令、访问网络。只在可信工作区使用。"
-        acknowledgeLabel="我了解风险，仍要切换"
-        cancelLabel="取消"
-        confirmLabel="切换到完全权限"
+        title={tUi('switchToFullAccess')}
+        description={tUi('fullAccessSkipsToolApprovals')}
+        acknowledgeLabel={translate(WEXORA_CHAT_NS, 'iUnderstandTheRisksSwitch')}
+        cancelLabel={translate(WEXORA_CHAT_NS, 'cancel2')}
+        confirmLabel={translate(WEXORA_CHAT_NS, 'switchToFullAccess2')}
         acknowledged={acknowledged}
         onAcknowledgedChange={setAcknowledged}
         onCancel={() => {

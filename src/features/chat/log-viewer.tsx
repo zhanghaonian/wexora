@@ -4,6 +4,8 @@
  * 读主进程 `<userData>/logs/main.log` 的尾部，支持按关键词过滤与导出。
  * 之前用户遇到问题只能靠猜；现在至少能看到主进程侧的报错。
  */
+import { translate , useT } from '../i18n-bridge'
+import { WEXORA_CHAT_NS } from './locales'
 import React from 'react'
 
 interface LogsResult {
@@ -15,6 +17,7 @@ interface LogsResult {
 }
 
 export function LogViewer(props: { onClose: () => void }): React.ReactNode {
+  const tUi = useT(WEXORA_CHAT_NS);
   const { onClose } = props
   const [state, setState] = React.useState<{ phase: 'loading' } | { phase: 'done'; data: LogsResult } | { phase: 'error'; message: string }>({ phase: 'loading' })
   const [filter, setFilter] = React.useState('')
@@ -23,7 +26,7 @@ export function LogViewer(props: { onClose: () => void }): React.ReactNode {
     setState({ phase: 'loading' })
     const bridge = (window as unknown as { wexora?: { logs?: (limit?: number) => Promise<LogsResult> } }).wexora
     if (bridge?.logs === undefined) {
-      setState({ phase: 'error', message: '当前环境不支持读取日志（浏览器 dev 模式）' })
+      setState({ phase: 'error', message: translate(WEXORA_CHAT_NS, 'readingLogsIsNotSupported') })
       return
     }
     try {
@@ -55,7 +58,7 @@ export function LogViewer(props: { onClose: () => void }): React.ReactNode {
   return (
     <div
       role="dialog"
-      aria-label="日志"
+      aria-label={tUi('logs')}
       style={{
         position: 'fixed',
         inset: 0,
@@ -85,20 +88,20 @@ export function LogViewer(props: { onClose: () => void }): React.ReactNode {
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 14px', borderBottom: '1px solid var(--wx-border, rgba(127,127,127,0.2))' }}>
-          <strong style={{ fontSize: 14 }}>主进程日志</strong>
+          <strong style={{ fontSize: 14 }}>{tUi('mainProcessLogs')}</strong>
           <span style={{ fontSize: 11, color: 'var(--wx-label-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {state.phase === 'done' ? state.data.path : ''}
           </span>
           <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
-            <button type="button" onClick={() => void load()} style={{ cursor: 'pointer' }}>刷新</button>
-            <button type="button" onClick={exportLogs} disabled={state.phase !== 'done'} style={{ cursor: 'pointer' }}>导出</button>
-            <button type="button" onClick={onClose} style={{ cursor: 'pointer' }}>关闭</button>
+            <button type="button" onClick={() => void load()} style={{ cursor: 'pointer' }}>{tUi('refresh')}</button>
+            <button type="button" onClick={exportLogs} disabled={state.phase !== 'done'} style={{ cursor: 'pointer' }}>{tUi('export')}</button>
+            <button type="button" onClick={onClose} style={{ cursor: 'pointer' }}>{tUi('close')}</button>
           </div>
         </div>
         <div style={{ padding: '8px 14px', borderBottom: '1px solid var(--wx-border, rgba(127,127,127,0.2))' }}>
           <input
             value={filter}
-            placeholder="过滤关键词（如 error / failed）"
+            placeholder={tUi('filterKeywordsEGError')}
             onChange={(event) => setFilter(event.target.value)}
             style={{ width: '100%', boxSizing: 'border-box' }}
           />

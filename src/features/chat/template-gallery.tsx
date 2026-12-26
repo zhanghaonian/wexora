@@ -5,6 +5,8 @@
  * 这里不再渲染标题 / tab，尽量把空间留给模板本身。
  */
 
+import { useT } from '../i18n-bridge'
+import { WEXORA_CHAT_NS } from './locales'
 import React from 'react'
 import { TEMPLATES, type TemplateCategory, type TemplateItem } from './templates'
 import { TemplatePreviewModal, TemplateThumbnail } from './template-preview'
@@ -17,6 +19,7 @@ export interface TemplateGalleryProps {
 }
 
 export function TemplateGallery({ category, onUse }: TemplateGalleryProps): React.JSX.Element {
+  const tUi = useT(WEXORA_CHAT_NS);
   const [preview, setPreview] = React.useState<TemplateItem | null>(null)
   const [picked, setPicked] = React.useState<string | null>(null)
 
@@ -25,7 +28,7 @@ export function TemplateGallery({ category, onUse }: TemplateGalleryProps): Reac
     [category],
   )
 
-  const useTemplate = (item: TemplateItem): void => {
+  const applyTemplate = (item: TemplateItem): void => {
     onUse(item)
     setPicked(item.id)
     setPreview(null)
@@ -45,14 +48,14 @@ export function TemplateGallery({ category, onUse }: TemplateGalleryProps): Reac
               type="button"
               className="wx-template-gallery__thumbBtn"
               onClick={() => setPreview(item)}
-              title={`预览 ${item.name}`}
+              title={tUi('previewP0', { p0: (item.name) })}
             >
               <TemplateThumbnail item={item} />
             </button>
             <div className="wx-template-gallery__meta">
               <div className="wx-template-gallery__name">
                 {item.name}
-                {picked === item.id ? <span className="wx-template-gallery__ok">已填入</span> : null}
+                {picked === item.id ? <span className="wx-template-gallery__ok">{tUi('inserted')}</span> : null}
               </div>
               <div className="wx-template-gallery__desc">{item.description}</div>
               <div className="wx-template-gallery__tags">
@@ -65,18 +68,16 @@ export function TemplateGallery({ category, onUse }: TemplateGalleryProps): Reac
             </div>
             <div className="wx-template-gallery__actions">
               <button type="button" className="wx-template-gallery__preview" onClick={() => setPreview(item)}>
-                预览
-              </button>
-              <button type="button" className="wx-template-gallery__use" onClick={() => useTemplate(item)}>
-                使用
-              </button>
+                {tUi('preview')}</button>
+              <button type="button" className="wx-template-gallery__use" onClick={() => applyTemplate(item)}>
+                {tUi('use')}</button>
             </div>
           </div>
         ))}
       </div>
 
       {preview !== null ? (
-        <TemplatePreviewModal item={preview} onClose={() => setPreview(null)} onUse={useTemplate} />
+        <TemplatePreviewModal item={preview} onClose={() => setPreview(null)} onUse={applyTemplate} />
       ) : null}
     </div>
   )

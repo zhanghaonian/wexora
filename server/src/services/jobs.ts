@@ -17,9 +17,11 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { ensureDataDir } from '../store/paths.js'
 import { decodeConsoleOutput } from '../utils/console-output.js'
 import { buildToolEnv } from './toolEnv.js'
-import { findSandboxHelper, toolSandboxEnabled } from '../sandbox/helper.js'
-import { sandboxArgvFor, shellSpawnCommand, type ShellKind } from '../utils/shell.js'
+import { requireSandboxHelper, sandboxWriteArgs, toolSandboxEnabled } from '../sandbox/helper.js'
+import { sandboxArgvFor, sandboxHelperArgs, shellSpawnCommand, type ShellKind } from '../utils/shell.js'
 import { safeAtomicWriteFileSync } from '../utils/atomic-write.js'
+import { getSessionAccessMode, getSessionSandbox } from './toolPermissions.js'
+import { eventBus } from './events.js'
 import type { TaskCenter } from './taskCenter.js'
 
 export type JobStatus = 'running' | 'finished' | 'failed' | 'stopped' | 'timeout'
@@ -84,6 +86,52 @@ export class JobService {
               : 'failed',
       ...(record.error.length > 0 ? { error: record.error } : {}),
     })
+    this.publishSessionJobs(record.session_id)
+  }
+
+  /** 推送官方 `session/jobs` 帧，点亮会话页头后台任务按钮与任务浮层。 */
+  private publishSessionJobs(sessionId: string): void {
+    if (sessionId.length === 0) return
+    eventBus.publishMux('session/jobs', {
+      type: 'session/jobs',
+      sessionId,
+      jobs: this.runningJobViews(sessionId),
+    })
+  }
+
+  private runningJobViews(sessionId: string): Array<{
+    id: string
+    kind: string
+    label: string
+    status: 'running'
+    detail: string
+    startedAt: number
+  }> {
+    return this.records
+      .filter((job) => job.session_id === sessionId && job.status === 'running')
+      .map((job) => ({
+        id: job.id,
+        kind: 'command',
+        label: (job.name.trim().length > 0 ? job.name.trim() : job.command).slice(0, 80),
+        status: 'running' as const,
+        detail: job.command.slice(0, 200),
+        startedAt: Math.max(0, Math.round((job.started_at || job.created_at) * 1000)),
+      }))
+  }
+
+  /** mux 建连基线：把当前运行中的后台任务快照推给新连接。 */
+  sessionJobsFrames(): Array<{ method: string; payload: unknown }> {
+    const sessionIds = new Set(
+      this.records.filter((job) => job.status === 'running' && job.session_id.length > 0).map((job) => job.session_id),
+    )
+    return [...sessionIds].map((sessionId) => ({
+      method: 'session/jobs',
+      payload: {
+        type: 'session/jobs',
+        sessionId,
+        jobs: this.runningJobViews(sessionId),
+      },
+    }))
   }
 
   constructor(private readonly maxConcurrent = 4) {
@@ -137,7 +185,14 @@ export class JobService {
   start(
     command: string,
     cwd: string,
-    opts: { name?: string; sessionId?: string; timeoutMs?: number; shell?: 'cmd' | 'bash' | 'powershell' } = {},
+    opts: {
+      name?: string
+      sessionId?: string
+      timeoutMs?: number
+      shell?: 'cmd' | 'bash' | 'powershell'
+      /** 工作区根，用于 G-1 的写入限制授权。缺省用 cwd。 */
+      workspaceRoot?: string
+    } = {},
   ): JobRecord {
     const trimmed = command.trim()
     if (trimmed.length === 0) throw new Error('命令不能为空')
@@ -198,7 +253,25 @@ export class JobService {
       // P0-6：后台任务与 run_command 走同一套 OS 沙箱。之前 job_start 直接
       // spawn，绕过了 Job Object 进程树隔离。
       const sandboxArgv = sandboxArgvFor(shell, trimmed, tempFile)
-      const helper = sandboxArgv === undefined || !toolSandboxEnabled() ? undefined : findSandboxHelper()
+      // G-1：后台任务与 run_command 用同一套写入限制。`danger-full-access`
+      // 不加限制；其余模式按会话访问模式授权。
+      const sessionId = opts.sessionId ?? ''
+      const accessMode = getSessionAccessMode(sessionId)
+      const sessionSandbox = getSessionSandbox(sessionId)
+      const sandboxWrite =
+        accessMode === 'danger-full-access'
+          ? []
+          : sandboxWriteArgs({
+              mode: accessMode,
+              workspaceRoot: opts.workspaceRoot ?? cwd,
+              sessionId,
+            })
+      const sandboxEnabled =
+        sessionSandbox === 'none' ? false : sessionSandbox === 'full' ? true : toolSandboxEnabled()
+      const helper =
+        sandboxArgv === undefined || !sandboxEnabled
+          ? undefined
+          : requireSandboxHelper('job_start')
       const childEnv = buildToolEnv()
       proc =
         helper === undefined || sandboxArgv === undefined
@@ -213,12 +286,16 @@ export class JobService {
               env: childEnv,
               stdio: ['ignore', 'pipe', 'pipe'],
             }) as unknown as ChildProcessWithoutNullStreams)
-          : (spawn(helper, ['--cwd', record.cwd, '--', ...sandboxArgv], {
-              cwd: record.cwd,
-              windowsHide: true,
-              env: childEnv,
-              stdio: ['ignore', 'pipe', 'pipe'],
-            }) as unknown as ChildProcessWithoutNullStreams)
+          : (spawn(
+              helper,
+              sandboxHelperArgs(sandboxArgv, { cwd: record.cwd, writeArgs: sandboxWrite }),
+              {
+                cwd: record.cwd,
+                windowsHide: true,
+                env: childEnv,
+                stdio: ['ignore', 'pipe', 'pipe'],
+              },
+            ) as unknown as ChildProcessWithoutNullStreams)
     } catch (error) {
       cleanupTemp()
       logFile.close()
@@ -375,6 +452,7 @@ export class JobService {
       record.status = reason === 'timeout' ? 'timeout' : 'stopped'
       record.finished_at = Date.now() / 1000
       this.persist()
+      this.syncTask(record, record.session_id)
     }
     return record
   }

@@ -17,10 +17,13 @@ import { FilePreview } from './FilePreview'
 import { TerminalTab } from './TerminalTab'
 import { BrowserTab } from './BrowserTab'
 import { ToolsTab } from './ToolsTab'
+import { OutlineTab } from './OutlineTab'
+import { ChangesTab } from '@/features/chat/changes-tab'
+import { SideChatTab } from './SideChatTab'
 import { BotHomePanel } from '@/features/bots/BotHomePanel'
 import { BotRoomView } from '@/features/bots/BotRoomView'
 import { getBotsRuntime } from '@/features/bots/runtime'
-import { ensureProduced, producedTurns } from './produced'
+import { ensureProduced, getProducedVersion, producedTurns, subscribeProduced } from './produced'
 import { formatSize } from './deliverable-meta'
 import { DeliverableFileCard } from './FileCard'
 import {
@@ -31,17 +34,49 @@ import {
   openBrowserTab,
   openDeliverablesTab,
   openFilesTab,
+  openChangesTab,
+  openOutlineTab,
   openPreviewTab,
   openTerminalTab,
   openToolsTab,
+  moveTab,
   setActiveTab,
   setSecondaryTab,
+  splitWithTab,
   subscribeRightPanel,
   toggleFullscreen,
   toggleSplit,
   type RightTab,
 } from './right-panel-store'
 import './right-panel.css'
+import { useT } from '@/features/i18n-bridge'
+import { WEXORA_PREVIEW_NS } from './locales'
+
+type PreviewT = ReturnType<typeof useT>
+
+/** U-15：固定 kind 的标签标题按当前语言实时求值（切语言后已打开的标签也会变）。 */
+function localizedTabTitle(tab: RightTab, t: PreviewT): string {
+  switch (tab.kind) {
+    case 'guide':
+      return t('tabStart')
+    case 'files':
+      return t('tabFiles')
+    case 'deliverables':
+      return t('tabDeliverables')
+    case 'terminal':
+      return t('tabTerminal')
+    case 'browser':
+      return t('tabBrowser')
+    case 'tools':
+      return t('tabTools')
+    case 'outline':
+      return t('tabOutline')
+    case 'changes':
+      return t('tabChanges')
+    default:
+      return tab.title
+  }
+}
 
 interface FileEntry {
   name: string
@@ -52,7 +87,14 @@ interface FileEntry {
 
 export function RightPanel(): React.JSX.Element | null {
   const state = useSyncExternalStore(subscribeRightPanel, getRightPanel, getRightPanel)
+  const tabStripRef = React.useRef<HTMLDivElement | null>(null)
+  // 标签较多超出标签条宽度时，把当前激活标签滚动到可视区内，避免新标签只露出半截。
+  React.useEffect(() => {
+    const activeEl = tabStripRef.current?.querySelector<HTMLElement>('[data-active="true"]')
+    activeEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [state.activeId, state.tabs.length])
   const fullscreen = state.fullscreen
+  const t = useT(WEXORA_PREVIEW_NS)
 
   // 恢复上次拖拽的宽度（只在挂载时读一次）。
   useEffect(() => {
@@ -69,29 +111,61 @@ export function RightPanel(): React.JSX.Element | null {
   if (!state.open) return null
 
   const active = state.tabs.find((tab) => tab.id === state.activeId) ?? null
-  const closable = active !== null && active.kind !== 'guide'
+  const secondaryTab =
+    state.secondaryId !== null ? (state.tabs.find((tab) => tab.id === state.secondaryId) ?? null) : null
+  const splitActive = state.split && secondaryTab !== null && active !== null
+
+  const readDraggedTabId = (event: React.DragEvent): string => {
+    const fromMime = event.dataTransfer.getData('text/wexora-tab-id')
+    if (fromMime.length > 0) return fromMime
+    const plain = event.dataTransfer.getData('text/plain')
+    return state.tabs.some((tab) => tab.id === plain) ? plain : ''
+  }
 
   return (
     <div className="wxrp-panel" data-wexora-right-panel="" data-fullscreen={fullscreen || undefined}>
       {!fullscreen && <DockResizeHandle />}
       <div className="wxrp-header">
-        <div className="wxrp-tabStrip" role="tablist">
+        <div className="wxrp-tabStrip" ref={tabStripRef} role="tablist">
           {state.tabs.map((tab) => (
-            <button
+            <div
               key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={tab.id === state.activeId}
               className="wxrp-tab"
-              onClick={() => setActiveTab(tab.id)}
+              data-active={tab.id === state.activeId || undefined}
+              data-secondary={splitActive && tab.id === state.secondaryId ? true : undefined}
+              draggable
+              onDragStart={(event) => {
+                event.dataTransfer.effectAllowed = 'move'
+                event.dataTransfer.setData('text/wexora-tab-id', tab.id)
+                event.dataTransfer.setData('text/plain', tab.id)
+              }}
+              onDragOver={(event) => {
+                event.preventDefault()
+                event.dataTransfer.dropEffect = 'move'
+              }}
+              onDrop={(event) => {
+                event.preventDefault()
+                event.stopPropagation()
+                const draggedId = readDraggedTabId(event)
+                if (draggedId.length > 0) moveTab(draggedId, tab.id)
+              }}
             >
-              {tab.kind === 'guide' && <CompassIcon />}
-              <span className="wxrp-tabLabel">{tab.title}</span>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab.id === state.activeId}
+                className="wxrp-tabMain"
+                onClick={() => setActiveTab(tab.id)}
+              >
+                {tab.kind === 'guide' && <CompassIcon />}
+                <span className="wxrp-tabLabel">{localizedTabTitle(tab, t)}</span>
+              </button>
               {tab.kind !== 'guide' && (
-                <span
-                  className="wxrp-tabClose"
-                  role="button"
-                  aria-label="关闭"
+                <button
+                  type="button"
+                  className="wxrp-tabClose wxrp-tabCloseBtn"
+                  aria-label={`${t('close')} ${localizedTabTitle(tab, t)}`}
+                  title={t('close')}
                   onClick={(event) => {
                     event.stopPropagation()
                     closeTab(tab.id)
@@ -100,63 +174,107 @@ export function RightPanel(): React.JSX.Element | null {
                   <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden="true">
                     <path d="M2 2l6 6M8 2 2 8" />
                   </svg>
-                </span>
+                </button>
               )}
-            </button>
+            </div>
           ))}
         </div>
         <div className="wxrp-headerActions">
-          <P.Tooltip label={state.split ? '退出分屏' : '分屏'} side="bottom" delayMs={500}>
+          <P.Tooltip label={t('tabOutline')} side="bottom" delayMs={500}>
             <button
               type="button"
               className="wxrp-iconButton"
-              aria-label={state.split ? '退出分屏' : '分屏'}
+              aria-label={t('tabOutline')}
+              onClick={() => openOutlineTab()}
+            >
+              <OutlineIcon />
+            </button>
+          </P.Tooltip>
+          <P.Tooltip label={state.split ? t('exitSplit') : t('split')} side="bottom" delayMs={500}>
+            <button
+              type="button"
+              className="wxrp-iconButton"
+              aria-label={state.split ? t('exitSplit') : t('split')}
               aria-pressed={state.split}
-              disabled={state.tabs.length < 2}
               onClick={toggleSplit}
             >
               <SplitIcon />
             </button>
           </P.Tooltip>
-          <P.Tooltip label={fullscreen ? '退出全屏' : '全屏'} side="bottom" delayMs={500}>
+          <P.Tooltip label={fullscreen ? t('exitFullscreen') : t('fullscreen')} side="bottom" delayMs={500}>
             <button
               type="button"
               className="wxrp-iconButton"
-              aria-label={fullscreen ? '退出全屏' : '全屏'}
+              aria-label={fullscreen ? t('exitFullscreen') : t('fullscreen')}
               aria-keyshortcuts="Ctrl+Alt+Enter"
               onClick={toggleFullscreen}
             >
               {fullscreen ? <ExitFullscreenIcon /> : <FullscreenIcon />}
             </button>
           </P.Tooltip>
-          <P.Tooltip label="收起" side="bottom" delayMs={500}>
+          <P.Tooltip label={t('collapse')} side="bottom" delayMs={500}>
             <button
               type="button"
               className="wxrp-iconButton"
-              aria-label="收起"
+              aria-label={t('collapse')}
               aria-keyshortcuts="Ctrl+Alt+B"
               onClick={closeRightPanel}
             >
               <PanelIcon />
             </button>
           </P.Tooltip>
-          <P.Tooltip label={closable ? '关闭' : '关闭面板'} side="bottom" delayMs={500}>
+          <P.Tooltip label={t('closePanel')} side="bottom" delayMs={500}>
             <button
               type="button"
               className="wxrp-iconButton"
-              aria-label={closable ? '关闭' : '关闭面板'}
-              onClick={closable ? () => closeTab(active.id) : closeRightPanel}
+              aria-label={t('closePanel')}
+              onClick={closeRightPanel}
             >
               <CloseIcon />
             </button>
           </P.Tooltip>
         </div>
       </div>
-      <div className="wxrp-body" data-split={state.split || undefined}>
-        {state.split && state.secondaryId !== null ? (
+      {splitActive && (
+        <div className="wxrp-splitBar">
+          <label htmlFor="wxrp-secondary-select">{t('splitSecondary')}</label>
+          <select
+            id="wxrp-secondary-select"
+            className="wxrp-splitSelect"
+            aria-label={t('splitSecondary')}
+            value={state.secondaryId ?? ''}
+            onChange={(event) => {
+              if (event.target.value.length > 0) setSecondaryTab(event.target.value)
+            }}
+          >
+            {state.tabs
+              .filter((tab) => tab.id !== state.activeId)
+              .map((tab) => (
+                <option key={tab.id} value={tab.id}>
+                  {localizedTabTitle(tab, t)}
+                </option>
+              ))}
+          </select>
+        </div>
+      )}
+      <div className="wxrp-body" data-split={splitActive || undefined}>
+        {splitActive && secondaryTab !== null ? (
           <>
             <div className="wxrp-splitPane">{renderTabBody(active)}</div>
-            <div className="wxrp-splitPane">{renderTabBody(state.tabs.find((tab) => tab.id === state.secondaryId) ?? null)}</div>
+            <div
+              className="wxrp-splitPane"
+              onDragOver={(event) => {
+                event.preventDefault()
+                event.dataTransfer.dropEffect = 'move'
+              }}
+              onDrop={(event) => {
+                event.preventDefault()
+                const draggedId = readDraggedTabId(event)
+                if (draggedId.length > 0) splitWithTab(draggedId, active?.id)
+              }}
+            >
+              {renderTabBody(secondaryTab)}
+            </div>
           </>
         ) : (
           renderTabBody(active)
@@ -174,6 +292,9 @@ function renderTabBody(active: RightTab | null): React.ReactNode {
   if (active.kind === 'terminal') return <TerminalTab sessionId={active.sessionId} />
   if (active.kind === 'browser') return <BrowserTab url={active.url} />
   if (active.kind === 'tools') return <ToolsTab sessionId={active.sessionId} />
+  if (active.kind === 'outline') return <OutlineTab sessionId={active.sessionId} />
+  if (active.kind === 'changes') return <ChangesTab sessionId={active.sessionId} turn={active.turn} />
+  if (active.kind === 'chat') return <SideChatTab sessionId={active.sessionId} title={active.title} />
   if (active.kind === 'bot') {
     const runtime = getBotsRuntime()
     if (runtime === undefined || active.botId === undefined) return null
@@ -184,7 +305,10 @@ function renderTabBody(active: RightTab | null): React.ReactNode {
     if (runtime === undefined || active.roomId === undefined) return null
     return <BotRoomView roomId={active.roomId} host={runtime.host} t={runtime.t} />
   }
-  if (active.kind === 'preview') return <FilePreview path={active.path ?? ''} sessionId={active.sessionId} />
+  if (active.kind === 'preview') {
+    if (active.inlineHtml !== undefined) return <InlineHtmlPreview html={active.inlineHtml} />
+    return <FilePreview path={active.path ?? ''} sessionId={active.sessionId} />
+  }
   return null
 }
 
@@ -209,6 +333,7 @@ function applyDockWidth(px: number): void {
 }
 
 function DockResizeHandle(): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0) return
     event.preventDefault()
@@ -254,8 +379,8 @@ function DockResizeHandle(): React.JSX.Element {
       className="wxrp-dockHandle"
       role="separator"
       aria-orientation="vertical"
-      aria-label="调整面板宽度"
-      title="拖拽调整宽度，双击恢复默认"
+      aria-label={tUi('resizePanelWidth')}
+      title={tUi('dragToResizeWidthDouble')}
       onPointerDown={onPointerDown}
       onDoubleClick={onDoubleClick}
     />
@@ -263,40 +388,54 @@ function DockResizeHandle(): React.JSX.Element {
 }
 
 /** 开始指南：指南针 + 入口胶囊（对齐框架 `GuideBody`）。 */
-function GuideTab(): React.JSX.Element {  return (
+function GuideTab(): React.JSX.Element {
+  const t = useT(WEXORA_PREVIEW_NS)
+  return (
     <div className="wxrp-guide" data-wexora-guide>
       <span className="wxrp-guideHero" aria-hidden="true">
         <CompassIcon size={56} />
       </span>
       <GuideEntry
         icon={<FolderIcon />}
-        title="工作区文件"
-        description="浏览会话工作区的文件"
+        title={t('tabFiles')}
+        description={t('guideFilesDesc')}
         shortcut="Ctrl + P"
         onClick={() => openFilesTab(getCurrentSession())}
       />
       <GuideEntry
         icon={<DeliverableIcon />}
-        title="交付物"
-        description="本会话产出的文件汇总"
+        title={t('tabDeliverables')}
+        description={t('guideDeliverablesDesc')}
         onClick={() => openDeliverablesTab(getCurrentSession())}
       />
       <GuideEntry
+        icon={<OutlineIcon size={20} />}
+        title={t('tabOutline')}
+        description={t('guideOutlineDesc')}
+        onClick={() => openOutlineTab(getCurrentSession())}
+      />
+      <GuideEntry
+        icon={<OutlineIcon size={20} />}
+        title={t('tabChanges')}
+        description={t('guideChangesDesc')}
+        onClick={() => openChangesTab(getCurrentSession())}
+      />
+      <GuideEntry
         icon={<TerminalIcon />}
-        title="新建终端"
-        description="在会话工作区运行命令"
+        title={t('guideTerminal')}
+        description={t('guideTerminalDesc')}
         shortcut="Ctrl + `"
         chevron
         onClick={() => openTerminalTab(getCurrentSession())}
       />
       <GuideEntry
         icon={<GlobeIcon />}
-        title="浏览器"
-        description="浏览网页"
+        title={t('tabBrowser')}
+        description={t('guideBrowserDesc')}
         shortcut="Ctrl + T"
         onClick={() => openBrowserTab()}
       />
-      <GuideEntry icon={<GridIcon />} title="更多工具" onClick={() => openToolsTab()} />
+      <GuideEntry icon={<GridIcon />} title={t('tabTools')} onClick={() => openToolsTab()} />
     </div>
   )
 }
@@ -332,6 +471,7 @@ function GuideEntry(props: {
 
 /** 工作区文件浏览器：可进子目录、有面包屑、显示大小。 */
 function FilesTab({ sessionId }: { sessionId?: string }): React.JSX.Element {
+  const t = useT(WEXORA_PREVIEW_NS)
   const [cwd, setCwd] = useState('.')
   const [entries, setEntries] = useState<FileEntry[] | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -361,7 +501,7 @@ function FilesTab({ sessionId }: { sessionId?: string }): React.JSX.Element {
   }, [sessionId])
 
   if (entries === null) {
-    return <div className="wxrp-filesEmpty">正在读取工作区…</div>
+    return <div className="wxrp-filesEmpty">{t('readingWorkspace')}</div>
   }
 
   const crumbs = cwd === '.' ? [] : cwd.split('/').filter((part) => part.length > 0)
@@ -370,7 +510,7 @@ function FilesTab({ sessionId }: { sessionId?: string }): React.JSX.Element {
     <div className="wxrp-filesWrap">
       <div className="wxrp-crumbs">
         <button type="button" className="wxrp-crumb" onClick={() => setCwd('.')}>
-          工作区
+          {t('workspaceRoot')}
         </button>
         {crumbs.map((part, index) => {
           const target = crumbs.slice(0, index + 1).join('/')
@@ -386,16 +526,16 @@ function FilesTab({ sessionId }: { sessionId?: string }): React.JSX.Element {
       </div>
       <div className="wxrp-files">
         {cwd !== '.' && (
-          <button type="button" className="wxrp-fileRow" title="返回上一级" onClick={() => setCwd(parentOf(cwd))}>
+          <button type="button" className="wxrp-fileRow" title={t('backUp')} onClick={() => setCwd(parentOf(cwd))}>
             <span className="wxrp-fileIcon">
               <UpIcon />
             </span>
             <span className="wxrp-fileName">..</span>
           </button>
         )}
-        {error !== null && <div className="wxrp-filesEmpty">读取失败：{error}</div>}
+        {error !== null && <div className="wxrp-filesEmpty">{t('readFailed')}{error}</div>}
         {error === null && entries.length === 0 && (
-          <div className="wxrp-filesEmpty">{cwd === '.' ? '工作区还没有文件' : '这个文件夹是空的'}</div>
+          <div className="wxrp-filesEmpty">{cwd === '.' ? t('workspaceEmpty') : t('folderEmpty')}</div>
         )}
         {entries.map((entry) => (
           <button
@@ -429,20 +569,66 @@ function parentOf(dir: string): string {
   return parts.length === 0 ? '.' : parts.join('/')
 }
 
+/** 内存 HTML 沙箱预览（代码块 HTML 片段在右栏预览打开，禁同源存储与顶层跳转）。 */
+function InlineHtmlPreview({ html }: { html: string }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%', minHeight: 0 }}>
+      <div
+        style={{
+          flex: 'none',
+          padding: '6px 10px',
+          fontSize: 12,
+          color: 'var(--dsw-alias-label-caption)',
+          borderBottom: '1px solid var(--dsw-alias-border-l1)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+        }}
+      >
+        <span>{tUi('sandboxedPreviewNoSameOrigin')}</span>
+        <button
+          type="button"
+          className="wx-dtable-btn"
+          onClick={() => {
+            const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
+            const url = URL.createObjectURL(blob)
+            const a = document.createElement('a')
+            a.href = url
+            a.download = 'preview.html'
+            a.click()
+            window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+          }}
+        >
+          {tUi('downloadHtml')}</button>
+      </div>
+      <iframe
+        title={tUi('inlineHtmlPreview')}
+        sandbox="allow-scripts"
+        srcDoc={html}
+        referrerPolicy="no-referrer"
+        style={{ flex: 1, width: '100%', border: 0, background: '#fff' }}
+      />
+    </div>
+  )
+}
+
 /** 交付物页：本会话产出的文件汇总（按轮次分组）。 */
 function DeliverablesTab({ sessionId }: { sessionId?: string }): React.JSX.Element {
+  const tUi = useT(WEXORA_PREVIEW_NS);
+  const t = useT(WEXORA_PREVIEW_NS)
   const [groups, setGroups] = useState<Array<{ turn: number; paths: string[] }> | null>(null)
+  const producedVersion = useSyncExternalStore(subscribeProduced, getProducedVersion)
 
   useEffect(() => {
     let alive = true
-    setGroups(null)
     if (sessionId === undefined) {
       setGroups([])
       return () => {
         alive = false
       }
     }
-    // 回合结束会作废缓存；这里只做增量扫描，避免长会话每次打开都全量重扫。
+    // 订阅缓存版本：回合结束精准失效或重扫完成时自动刷新，不闪空 loading。
     void ensureProduced(sessionId).then(() => {
       if (!alive) return
       setGroups(producedTurns(sessionId))
@@ -450,28 +636,27 @@ function DeliverablesTab({ sessionId }: { sessionId?: string }): React.JSX.Eleme
     return () => {
       alive = false
     }
-  }, [sessionId])
+  }, [sessionId, producedVersion])
 
   if (groups === null) {
-    return <div className="wxrp-filesEmpty">正在读取交付物…</div>
+    return <div className="wxrp-filesEmpty">{t('readingDeliverables')}</div>
   }
   if (groups.length === 0) {
-    return <div className="wxrp-filesEmpty">本会话还没有产出文件</div>
+    return <div className="wxrp-filesEmpty">{t('noDeliverables')}</div>
   }
   const total = groups.reduce((sum, group) => sum + group.paths.length, 0)
   return (
     <div className="wxrp-filesWrap">
       <div className="wxrp-deliverableSummary">
         <span className="wxrp-deliverableSummaryText">
-          共 {total} 个文件 · {groups.length} 轮
+          {t('deliverablesSummary', { total, turns: groups.length })}
         </span>
       </div>
       <div className="wxrp-files">
         {groups.map((group) => (
           <div key={group.turn} className="wxrp-deliverableGroup">
             <div className="wxrp-filesGroup">
-              第 {group.turn} 轮
-              <span className="wxrp-filesGroupCount">{group.paths.length}</span>
+              {tUi('line')}{' '}{group.turn} {tUi('turns')}<span className="wxrp-filesGroupCount">{group.paths.length}</span>
             </div>
             {group.paths.map((path) => (
               <DeliverableFileCard
@@ -565,6 +750,17 @@ function DeliverableIcon(): React.JSX.Element {
       <path d="M5 2.5h6l4 4v11H5V2.5Z" />
       <path d="M11 2.5v4h4" />
       <path d="M7.5 11.5l1.5 1.5 3-3" />
+    </svg>
+  )
+}
+
+function OutlineIcon({ size }: { size?: number }): React.JSX.Element {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" aria-hidden="true">
+      <circle cx="3" cy="4" r="1.2" fill="currentColor" stroke="none" />
+      <circle cx="3" cy="8" r="1.2" fill="currentColor" stroke="none" />
+      <circle cx="3" cy="12" r="1.2" fill="currentColor" stroke="none" />
+      <path d="M6 4h7M6 8h7M6 12h5" />
     </svg>
   )
 }

@@ -31,8 +31,12 @@ export class EventBus {
     ['host', []],
   ])
   private rpcSeq = 0
-  /** 单调递增的帧序号，用于 SSE `id:` 与客户端 Last-Event-ID 续传。 */
-  private frameSeq = 0
+  /**
+   * 每条流各自独立的单调递增帧序号（C-5）。
+   * 原先 mux / host 共用一个全局计数器，两条流交错发布时单流内的 seq 会有空洞，
+   * 导致 `hasGap` 把「邻流帧插进来」误判成「本流丢帧」而频繁断链全量重建。
+   */
+  private readonly frameSeq: Record<EventStream, number> = { mux: 0, host: 0 }
 
   /** 订阅某一条流；返回退订函数。 */
   subscribe(stream: EventStream, listener: Listener): () => void {
@@ -51,8 +55,8 @@ export class EventBus {
   publish(stream: EventStream, method: string, payload: unknown, rpcId?: string): void {
     const id = rpcId ?? this.nextRpcId()
     const frame: ServerRequest = { type: 'server-request', rpcId: id, method, payload }
-    this.frameSeq += 1
-    const seq = this.frameSeq
+    this.frameSeq[stream] += 1
+    const seq = this.frameSeq[stream]
     const buffer = this.buffers.get(stream)
     if (buffer !== undefined) {
       buffer.push({ seq, frame })
@@ -91,14 +95,19 @@ export class EventBus {
    */
   hasGap(stream: EventStream, afterSeq: number): boolean {
     if (afterSeq <= 0) return false
-    if (afterSeq > this.frameSeq) return true
+    if (afterSeq > this.frameSeq[stream]) return true
     const buffer = this.buffers.get(stream)
     if (buffer === undefined || buffer.length === 0) return false
-    return buffer[0]!.seq > afterSeq + 1
+    const next = buffer.find((item) => item.seq > afterSeq)
+    return next !== undefined && next.seq > afterSeq + 1
+  }
+
+  currentSeqOf(stream: EventStream): number {
+    return this.frameSeq[stream]
   }
 
   get currentSeq(): number {
-    return this.frameSeq
+    return Math.max(this.frameSeq.mux, this.frameSeq.host)
   }
 
   private nextRpcId(): string {

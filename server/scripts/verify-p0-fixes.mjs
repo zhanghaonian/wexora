@@ -60,25 +60,29 @@ async function waitFor(predicate, timeoutMs = 5_000, intervalMs = 10) {
   return false
 }
 
-// ---------------------------------------------------------------- steer 打断
+// ---------------------------------------------------- steer 非打断插话（B1 契约）
 
 {
+  // B1 起产品语义有意改为「Steer 与 Queue 分离」：运行中的 steer 不 abort 当前回合，
+  // 返回 steered:true 进入插话缓冲，在安全边界注入后续模型调用（与 steer-queue.test.ts 一致）。
   let calls = 0
+  let sawAbort = false
+  let releaseFirst
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve })
+  let sawSteerInMessages = false
   const executor = {
     async *chatStream(request) {
       calls += 1
       const call = calls
-      for (const chunk of textChunk(call === 1 ? '第一轮' : '第二轮')) yield chunk
+      request.signal?.addEventListener('abort', () => { sawAbort = true })
+      for (const chunk of textChunk(call === 1 ? '第一轮答复' : '结合插话的答复')) yield chunk
       if (call === 1) {
-        // 第一轮挂住，直到被 abort。
-        await new Promise((resolve) => {
-          const timer = setTimeout(resolve, 5_000)
-          request.signal?.addEventListener('abort', () => {
-            clearTimeout(timer)
-            resolve()
-          })
-        })
-        if (request.signal?.aborted === true) return
+        await firstGate
+      } else {
+        const msgs = request.messages ?? []
+        sawSteerInMessages = msgs.some(
+          (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('插话补充'),
+        )
       }
       yield { type: 'finish', reason: { kind: 'stop' } }
     },
@@ -91,20 +95,23 @@ async function waitFor(predicate, timeoutMs = 5_000, intervalMs = 10) {
     model: 'test',
   })
   await waitFor(() => service.record(sessionId).running === true)
-  const second = service.prompt(sessionId, {
+  const second = await service.prompt(sessionId, {
     mode: 'steer',
-    content: [{ type: 'text', text: '插话' }],
+    content: [{ type: 'text', text: '插话补充' }],
     provider: 'test',
     model: 'test',
   })
-  await Promise.all([first, second])
+  const acceptedWithoutAbort = second?.steered === true && service.record(sessionId).running === true
+  releaseFirst()
+  await first
   const ended = await waitFor(() => service.record(sessionId).running !== true, 8_000)
+  await waitFor(() => sawSteerInMessages, 5_000)
   const events = service.record(sessionId).events
   const aborted = events.some(
     (event) => event.type === 'turn/end' && event.data?.reason?.kind === 'aborted',
   )
-  check('steer 打断在途回合', ended && aborted, `aborted=${aborted}`)
-  check('steer 后新回合执行', calls >= 2, `calls=${calls}`)
+  check('steer 不打断在途回合（立即受理且不 abort）', acceptedWithoutAbort && ended && !sawAbort && !aborted, `accepted=${acceptedWithoutAbort} sawAbort=${sawAbort} aborted=${aborted}`)
+  check('steer 内容在安全边界注入后续模型调用', calls >= 2 && sawSteerInMessages, `calls=${calls} sawSteer=${sawSteerInMessages}`)
 }
 
 // ---------------------------------------------------------------- 队列帧

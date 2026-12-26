@@ -1,0 +1,11 @@
+{
+  "coldP50Ms": 724,
+  "hotP50Ms": 762,
+  "p50Ms": 730,
+  "tolerance": 1.25,
+  "coldRuns": 3,
+  "hotRuns": 8,
+  "runs": 11,
+  "at": "2026-12-25T06:48:28.413Z",
+  "commit": "b40f785a2d595ea72f55b138cad16865436af2aa"
+}

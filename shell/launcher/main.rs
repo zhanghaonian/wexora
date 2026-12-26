@@ -1,8 +1,9 @@
-//! Wexora 启动器：设置 ELECTRON_DISABLE_SANDBOX 后拉起真正的 Electron 主程序。
+//! Wexora 启动器：默认启用 Chromium 沙箱拉起真正的 Electron 主程序（U-3）。
 //!
-//! 背景：受限 Windows 环境下 Chromium 沙箱初始化失败会让 Electron 以
-//! 0x80000003 静默崩溃，且 main.js 里的 appendSwitch('no-sandbox') 太晚。
-//! 环境变量必须在进程启动前设置，所以用一个极小的原生包装器。
+//! 背景：此前默认设 ELECTRON_DISABLE_SANDBOX=1，导致渲染进程整体无沙箱运行。
+//! 现在默认移除该变量启用沙箱；仅当显式设 WEXORA_DISABLE_SANDBOX=1（或
+//! WEXORA_ENABLE_SANDBOX=0）时才在启动前禁用。若受限 Windows 环境沙箱初始化
+//! 仍失败（0x80000003 退出码），由主进程 main.ts 检测并一次性回退重启并告警。
 //!
 //! 关键：本文件用 `#![windows_subsystem = "windows"]` 编成 **GUI 子系统**，
 //! 双击 `Wexora.exe` 不会弹出黑色控制台窗口（控制台子系统一定会弹）。
@@ -50,9 +51,13 @@ fn main() {
         std::process::exit(1);
     }
 
-    // 只在本机策略要求时禁用沙箱；用户可用环境变量反向控制。
-    if env::var("WEXORA_ENABLE_SANDBOX").ok().as_deref() != Some("1") {
+    // U-3：默认启用沙箱；仅显式 opt-out 时禁用，避免外部环境残留旧默认。
+    let disable_sandbox = env::var("WEXORA_DISABLE_SANDBOX").ok().as_deref() == Some("1")
+        || env::var("WEXORA_ENABLE_SANDBOX").ok().as_deref() == Some("0");
+    if disable_sandbox {
         env::set_var("ELECTRON_DISABLE_SANDBOX", "1");
+    } else {
+        env::remove_var("ELECTRON_DISABLE_SANDBOX");
     }
 
     let mut cmd = Command::new(&core);

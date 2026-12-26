@@ -24,10 +24,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { RpcFailure } from '../rpc/protocol.js'
 import { eventBus } from './events.js'
+import { sessionProjections } from './sessionProjections.js'
 import { questionService } from './questions.js'
 import { redactValue } from '../utils/redact.js'
 import { auditLog } from './audit.js'
-import { setPlanMode } from './toolPermissions.js'
+import { setPlanMode, suggestPermissionRule, addSessionPermissionRule, setPermissionRule, type PermissionRuleField } from './toolPermissions.js'
+import { mergeApprovedArgs, parseApprovalScope, sanitizeModifiedArgs, type ApprovalDecisionScope } from './approvalDecision.js'
 import { ensureDataDir } from '../store/paths.js'
 import { migrateFile, withSchemaVersion } from '../store/schema.js'
 import { startStateSync } from './state-persist.js'
@@ -35,6 +37,9 @@ import { startStateSync } from './state-persist.js'
 // ------------------------------------------------------------------ 词汇
 
 export type PlanStatus = 'pending' | 'approved' | 'rejected' | 'cancelled'
+
+/** Plan 审批卡可选执行模式：自动连续执行 / 逐步审阅执行 / Goal 循环执行。 */
+export type PlanExecutionMode = 'auto' | 'stepwise' | 'goal'
 
 export type PlanItemStatus = 'pending' | 'in_progress' | 'completed' | 'blocked'
 
@@ -71,6 +76,10 @@ export interface PlanProposal {
   updatedAt: number
   /** 收束原因（approved/rejected/cancelled 时的说明）。 */
   closedReason?: string
+  /** 批准时选择的执行模式（缺省 auto，与旧行为一致）。 */
+  executionMode?: PlanExecutionMode
+  /** 用户在审批卡编辑/保存过的 Markdown 原文。 */
+  markdown?: string
 }
 
 /** `plan` 投影值：无提案时为 null。 */
@@ -156,7 +165,29 @@ export interface PlanSessionEvent {
 }
 
 const proposals = new Map<string, PlanProposal[]>()
+
+/** A-9：跨会话列出最近计划提案（供任务中心统一视图镜像）。 */
+export function listAllProposals(limit = 500): Array<{ sessionId: string; proposal: PlanProposal }> {
+  const all: Array<{ sessionId: string; proposal: PlanProposal }> = []
+  for (const [sessionId, list] of proposals) {
+    for (const proposal of list) all.push({ sessionId, proposal })
+  }
+  all.sort((a, b) => b.proposal.updatedAt - a.proposal.updatedAt)
+  return all.slice(0, Math.max(1, limit))
+}
+
 const pending = new Map<string, PendingApproval>()
+
+/** B2：审批后一次性决策结果（由执行器 `consumeApprovalDecision` 消费并删除，避免驻留内存）。 */
+export interface ApprovalDecisionResult {
+  outcome: ApprovalOutcome | 'timeout'
+  modifiedArgs?: Record<string, unknown>
+  decisionScope?: ApprovalDecisionScope
+  appliedRule?: { tool: string; field?: PermissionRuleField; pattern: string }
+}
+const decisionResults = new Map<string, ApprovalDecisionResult>()
+/** 服务端私有的未脱敏原始入参（绝不写入 RPC / 事件日志，仅在改参合并时还原真实密钥值）。 */
+const originalApprovalArgs = new Map<string, Record<string, unknown>>()
 const eventLogs = new Map<string, PlanSessionEvent[]>()
 
 // P4-4：落盘。计划审批到一半重启，计划不能丢。
@@ -234,13 +265,7 @@ function publishProjection(sessionId: string): void {
   const projection = planProjection(sessionId)
   if (projection === null) return
   const seq = eventLog(sessionId).length
-  eventBus.publishMux('session/projection', {
-    type: 'session/projection',
-    sessionId,
-    key: 'plan',
-    value: projection,
-    seq,
-  })
+  sessionProjections.publishExternal('plan', sessionId, projection, seq)
 }
 
 // ------------------------------------------------------------------ 服务
@@ -560,8 +585,29 @@ export class PlanService {
 
   // -------------------------------------------------------------- 状态机
 
-  approve(sessionId: string, proposalId: string, reason = ''): { proposal: PlanProposal } {
-    return this.close(sessionId, proposalId, 'approved', reason)
+  /** 更新 pending 提案的摘要与 Markdown 原文（条目替换走 replaceItems）。 */
+  updateDraftMeta(
+    sessionId: string,
+    proposalId: string,
+    patch: { summary?: string; markdown?: string },
+  ): { proposal: PlanProposal } {
+    const id = requireSession(sessionId)
+    const proposal = this.get(id, proposalId)
+    this.assertOpen(proposal)
+    if (patch.summary !== undefined) proposal.summary = patch.summary.trim()
+    if (patch.markdown !== undefined) proposal.markdown = patch.markdown
+    proposal.updatedAt = Date.now()
+    publishProjection(id)
+    return { proposal: this.get(id, proposalId) }
+  }
+
+  approve(
+    sessionId: string,
+    proposalId: string,
+    reason = '',
+    executionMode?: PlanExecutionMode,
+  ): { proposal: PlanProposal } {
+    return this.close(sessionId, proposalId, 'approved', reason, executionMode)
   }
 
   reject(sessionId: string, proposalId: string, reason = ''): { proposal: PlanProposal } {
@@ -572,13 +618,20 @@ export class PlanService {
     return this.close(sessionId, proposalId, 'cancelled', reason)
   }
 
-  private close(sessionId: string, proposalId: string, status: 'approved' | 'rejected' | 'cancelled', reason: string): { proposal: PlanProposal } {
+  private close(
+    sessionId: string,
+    proposalId: string,
+    status: 'approved' | 'rejected' | 'cancelled',
+    reason: string,
+    executionMode?: PlanExecutionMode,
+  ): { proposal: PlanProposal } {
     const id = requireSession(sessionId)
     const proposal = this.get(id, proposalId)
     if (proposal.status !== 'pending') {
       throw new RpcFailure('bad-request', `plan "${proposalId}" is already ${proposal.status}`, { issues: [`plan "${proposalId}" is already ${proposal.status}`] })
     }
     proposal.status = status
+    if (executionMode !== undefined) proposal.executionMode = executionMode
     proposal.closedReason = reason.trim().length > 0 ? reason.trim() : undefined
     proposal.updatedAt = Date.now()
     append(id, 'plan/end', {
@@ -633,6 +686,9 @@ export class PlanService {
       ...(input.risk === undefined ? {} : { risk: input.risk }),
       rpcId: '',
       createdAt: Date.now(),
+    }
+    if (input.arguments !== undefined) {
+      originalApprovalArgs.set(approval.approvalId, structuredClone(input.arguments))
     }
     pending.set(approval.approvalId, approval)
     // 审批帧的 rpcId 必须由服务层指定：客户端回执要原样带回它（框架同款）。
@@ -714,7 +770,57 @@ export class PlanService {
     // rpcId 必须与 requested 帧一致（框架：respond 回显 requested 帧的 rpcId）。
     if (approval.rpcId !== message.rpcId) return { accepted: false, reason: 'not-pending' }
     const outcome: ApprovalOutcome = payload.outcome === 'allowed-once' ? 'allowed-once' : 'rejected'
-    this.resolveApproval(approval, outcome, payload.sessionId)
+
+    // B2：解析改参与总是允许范围（wire 上的 outcome 仍是 allowed-once，兼容官方帧 schema）。
+    const decisionScope: ApprovalDecisionScope = outcome === 'allowed-once' ? parseApprovalScope(payload.decisionScope) : 'once'
+    let modifiedArgs: Record<string, unknown> | undefined
+    if (outcome === 'allowed-once' && payload.modifiedArgs !== undefined) {
+      const sanitized = sanitizeModifiedArgs(payload.modifiedArgs)
+      if (!sanitized.ok) return { accepted: false, reason: 'bad-response' }
+      modifiedArgs = mergeApprovedArgs(
+        originalApprovalArgs.get(approval.approvalId) ?? (approval.arguments ?? {}),
+        approval.arguments,
+        sanitized.args,
+      )
+    }
+
+    let appliedRule: { tool: string; field?: PermissionRuleField; pattern: string } | undefined
+    if (outcome === 'allowed-once' && decisionScope !== 'once') {
+      const ruleArgs = modifiedArgs ?? originalApprovalArgs.get(approval.approvalId) ?? approval.arguments ?? {}
+      const suggestion = suggestPermissionRule(approval.toolName, ruleArgs, 'allow')
+      if (suggestion !== undefined) {
+        if (decisionScope === 'session-similar') {
+          addSessionPermissionRule(approval.sessionId, {
+            tool: suggestion.tool,
+            effect: 'allow',
+            pattern: suggestion.pattern,
+            field: suggestion.field,
+            reason: suggestion.reason,
+          })
+        } else {
+          const allowRule = {
+            tool: suggestion.tool,
+            effect: 'allow' as const,
+            pattern: suggestion.pattern,
+            field: suggestion.field,
+            reason: suggestion.reason,
+          }
+          if (this.persistentAllowHook !== undefined) this.persistentAllowHook(allowRule)
+          else setPermissionRule(allowRule)
+        }
+        appliedRule = {
+          tool: suggestion.tool,
+          field: suggestion.field,
+          pattern: suggestion.pattern,
+        }
+      }
+    }
+
+    this.resolveApproval(approval, outcome, payload.sessionId, {
+      ...(modifiedArgs === undefined ? {} : { modifiedArgs }),
+      decisionScope,
+      ...(appliedRule === undefined ? {} : { appliedRule }),
+    })
     return { accepted: true }
   }
 
@@ -743,16 +849,50 @@ export class PlanService {
     return count
   }
 
-  private resolveApproval(approval: PendingApproval, outcome: ApprovalOutcome, sessionId: string): void {
+  private persistentAllowHook:
+    | ((suggestion: { tool: string; effect: 'allow'; field?: PermissionRuleField; pattern: string; reason?: string }) => void)
+    | undefined
+
+  /** 装配持久化「总是允许」规则的落盘回调（在 methods 层注入，避免 plans.ts 直接写工具规则文件）。 */
+  setPersistentAllowHook(hook: (suggestion: { tool: string; effect: 'allow'; field?: PermissionRuleField; pattern: string; reason?: string }) => void): void {
+    this.persistentAllowHook = hook
+  }
+
+  /** 取走并删除一次审批的决策详情（modifiedArgs / 作用范围 / 已应用规则）。 */
+  consumeApprovalDecision(approvalId: string): ApprovalDecisionResult | undefined {
+    const result = decisionResults.get(approvalId)
+    decisionResults.delete(approvalId)
+    return result
+  }
+
+  private resolveApproval(
+    approval: PendingApproval,
+    outcome: ApprovalOutcome,
+    sessionId: string,
+    extra?: { modifiedArgs?: Record<string, unknown>; decisionScope?: ApprovalDecisionScope; appliedRule?: { tool: string; field?: PermissionRuleField; pattern: string } },
+  ): void {
     approval.outcome = outcome
     approval.resolvedAt = Date.now()
     pending.delete(approval.approvalId)
-    // 审计事件（框架 approval/decided）。
+    originalApprovalArgs.delete(approval.approvalId)
+    if (decisionResults.size >= 500) {
+      const oldest = decisionResults.keys().next().value
+      if (oldest !== undefined) decisionResults.delete(oldest)
+    }
+    decisionResults.set(approval.approvalId, {
+      outcome,
+      ...(extra?.modifiedArgs === undefined ? {} : { modifiedArgs: extra.modifiedArgs }),
+      ...(extra?.decisionScope === undefined ? {} : { decisionScope: extra.decisionScope }),
+      ...(extra?.appliedRule === undefined ? {} : { appliedRule: extra.appliedRule }),
+    })
+    // 审计事件（框架 approval/decided）。只记「是否改参 / 作用范围」，不把可能含敏感值的参数全文写进日志。
     append(sessionId, 'approval/decided', {
       approvalId: approval.approvalId,
       toolName: approval.toolName,
       outcome,
       ...(approval.callId === undefined ? {} : { callId: approval.callId }),
+      ...(extra?.decisionScope === undefined ? {} : { decisionScope: extra.decisionScope }),
+      modified: extra?.modifiedArgs !== undefined,
     })
     auditLog.record({
       type: 'approval.decided',
@@ -760,7 +900,12 @@ export class PlanService {
       actor: 'user',
       target: approval.toolName,
       outcome,
-      data: { approvalId: approval.approvalId },
+      data: {
+        approvalId: approval.approvalId,
+        decisionScope: extra?.decisionScope ?? 'once',
+        modified: extra?.modifiedArgs !== undefined,
+        ...(extra?.appliedRule === undefined ? {} : { rule: `${extra.appliedRule.tool}:${extra.appliedRule.field ?? ''}:${extra.appliedRule.pattern}` }),
+      },
     })
     // resolved 帧（客户端靠它收起待办卡）。
     eventBus.publishMux('approval/resolved', {
@@ -785,6 +930,8 @@ export class PlanService {
     return await new Promise<ApprovalOutcome | 'timeout'>((resolve) => {
       const timer = setTimeout(() => {
         this.approvalWaiters.delete(approvalId)
+        originalApprovalArgs.delete(approvalId)
+        decisionResults.set(approvalId, { outcome: 'timeout' })
         resolve('timeout')
       }, timeoutMs)
       this.approvalWaiters.set(approvalId, {
@@ -824,6 +971,8 @@ export class PlanService {
     const id = requireSession(sessionId)
     const proposal = list(id).at(-1)
     if (proposal === undefined || proposal.status !== 'approved') return { completed: 0 }
+    // 逐步审阅执行：剩余条目必须留给后续用户确认的新回合，绝不在回合末批量补完。
+    if (proposal.executionMode === 'stepwise') return { completed: 0 }
     // P0-9：只补完「进行中 / 待办」的条目。blocked 是模型明确报告的阻塞，
     // 不能因为回合结束就伪造完成——它应该继续以 stopped 终态暴露给用户。
     const open = proposal.items.filter((item) => item.status !== 'completed' && item.status !== 'blocked')

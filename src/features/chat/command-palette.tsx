@@ -9,20 +9,28 @@
  * 切换会话走框架的 `sessions.open`（同样由桥注入）。
  */
 import React from 'react'
-import { callRpc, getOpenSessionBridge } from './rpc-bridge'
+import { callRpc, getOpenSessionBridge, openSessionById, resyncSession } from './rpc-bridge'
 import { openPage, type PageId } from '@/features/pages/store'
+import { openCustomCommandsModal } from './custom-commands-modal-store'
 import { getCurrentSession, openPreviewTab } from '@/features/preview/right-panel-store'
+import { useT } from '@/features/i18n-bridge'
+import { WEXORA_CHAT_NS, type ChatLocaleKey } from './locales'
+import { AGENT_NS } from '@/features/agent/locales'
+import { AGENT_TAB_CATALOG } from '@/features/agent/tab-catalog'
+
+type GroupKey = 'nav' | 'session' | 'app'
 
 interface Command {
   id: string
   label: string
   hint: string
-  group: '导航' | '会话' | '应用'
+  group: GroupKey
   run(): void | Promise<void>
 }
 
 interface SessionHit {
   sessionId: string
+  title?: string
   snippet: string
 }
 
@@ -34,7 +42,7 @@ interface FileEntry {
   depth: number
 }
 
-function shellCommand(command: 'settings' | 'reload' | 'restart' | 'about'): void {
+function shellCommand(command: 'settings' | 'reload' | 'restart' | 'check-update'): void {
   const bridge = (window as unknown as { wexora?: { command?: (name: string) => Promise<void> } }).wexora
   if (bridge?.command !== undefined) void bridge.command(command)
 }
@@ -44,16 +52,19 @@ function currentSessionId(): string | undefined {
   return getCurrentSession()
 }
 
-const PAGES: Array<{ id: PageId; label: string; hint: string }> = [
-  { id: 'agent', label: '智能体', hint: '计划 / 任务 / 目标 / 工作流 / 权限 / 审计' },
-  { id: 'bots', label: '机器人', hint: 'bot 身份 / 记忆 / 自动化 / 连接器' },
-  { id: 'mcp-skills', label: 'MCP 与技能', hint: 'MCP 服务器 / 技能市场 / 本地技能' },
+const PAGES: Array<{ id: PageId; nameKey: ChatLocaleKey; hintKey: ChatLocaleKey }> = [
+  { id: 'agent', nameKey: 'pageAgent', hintKey: 'pageAgentHint' },
+  { id: 'bots', nameKey: 'pageBots', hintKey: 'pageBotsHint' },
+  { id: 'mcp-skills', nameKey: 'pageMcp', hintKey: 'pageMcpHint' },
 ]
 
 export function CommandPalette(): React.ReactNode {
+  const t = useT(WEXORA_CHAT_NS)
+  const tAgent = useT(AGENT_NS)
   const [open, setOpen] = React.useState(false)
   const [mode, setMode] = React.useState<'command' | 'file'>('command')
   const [query, setQuery] = React.useState('')
+  const [activeIndex, setActiveIndex] = React.useState(0)
   const [sessions, setSessions] = React.useState<SessionHit[]>([])
   const [files, setFiles] = React.useState<FileEntry[]>([])
   const [notice, setNotice] = React.useState('')
@@ -77,19 +88,34 @@ export function CommandPalette(): React.ReactNode {
     () => [
       ...PAGES.map<Command>((page) => ({
         id: `page-${page.id}`,
-        label: `打开${page.label}`,
-        hint: page.hint,
-        group: '导航',
+        label: t('openPage', { name: t(page.nameKey) }),
+        hint: t(page.hintKey),
+        group: 'nav',
         run: () => openPage(page.id),
       })),
+      // U-11：智能体页全部标签直达（如输入「权限」过滤出「工具权限」）。
+      ...AGENT_TAB_CATALOG.map<Command>((tab) => ({
+        id: `agent-tab-${tab.id}`,
+        label: tAgent(tab.key),
+        hint: `${t('pageAgent')} · ${t('openPage', { name: tAgent(tab.key) })}`,
+        group: 'nav',
+        run: () => openPage('agent', { tab: tab.id }),
+      })),
+      {
+        id: 'custom-slash-commands',
+        label: t('openCustomCommandsCmd'),
+        hint: t('openCustomCommandsHint'),
+        group: 'nav',
+        run: () => openCustomCommandsModal(),
+      },
       {
         id: 'session-export',
-        label: '导出当前会话（Markdown）',
-        hint: '把当前会话导出为 Markdown 文件',
-        group: '会话',
+        label: t('cmdExport'),
+        hint: t('cmdExportHint'),
+        group: 'session',
         run: async () => {
           const sessionId = currentSessionId()
-          if (sessionId === undefined) throw new Error('没有打开的会话')
+          if (sessionId === undefined) throw new Error(t('noSession'))
           const result = (await callRpc('session.export', { sessionId, format: 'markdown' })) as { text?: string } | undefined
           const text = result?.text ?? ''
           const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' })
@@ -103,83 +129,116 @@ export function CommandPalette(): React.ReactNode {
       },
       {
         id: 'session-share',
-        label: '复制会话分享链接',
-        hint: '生成只读分享 token 并复制到剪贴板',
-        group: '会话',
+        label: t('cmdShare'),
+        hint: t('cmdShareHint'),
+        group: 'session',
         run: async () => {
           const sessionId = currentSessionId()
-          if (sessionId === undefined) throw new Error('没有打开的会话')
+          if (sessionId === undefined) throw new Error(t('noSession'))
           const result = (await callRpc('session.share', { sessionId })) as { token?: string; url?: string } | undefined
-          const link = result?.url ?? (result?.token === undefined ? '' : `wexora://share/${result.token}`)
-          if (link.length === 0) throw new Error('分享链接生成失败')
+          const rawUrl = result?.url ?? ''
+          const link = rawUrl.startsWith('/')
+            ? window.location.origin.startsWith('http')
+              ? new URL(rawUrl, window.location.origin).href
+              : rawUrl
+            : rawUrl.length > 0
+              ? rawUrl
+              : result?.token === undefined
+                ? ''
+                : `wexora://share/${result.token}`
+          if (link.length === 0) throw new Error(t('shareLinkFailed'))
           await navigator.clipboard.writeText(link)
         },
       },
       {
-        id: 'session-checkpoint',
-        label: '保存会话检查点',
-        hint: '记录当前回合位置，之后可一键回滚（保留最近 10 个）',
-        group: '会话',
+        id: 'session-fork-turn',
+        label: t('cmdForkTurn'),
+        hint: t('cmdForkTurnHint'),
+        group: 'session',
         run: async () => {
           const sessionId = currentSessionId()
-          if (sessionId === undefined) throw new Error('没有打开的会话')
+          if (sessionId === undefined) throw new Error(t('noSession'))
+          // U-7：从本轮末尾分叉——取最近一条 turn/end 的事件 seq，找不到则用最新事件 seq。
+          const history = (await callRpc('session.history', { sessionId, limit: 500 })) as
+            | { events?: Array<{ event?: { seq?: number; type?: string } }> }
+            | undefined
+          const events = (history?.events ?? []).map((item) => item.event)
+          const turnEnds = events.filter((event) => event?.type === 'turn/end' && typeof event.seq === 'number')
+          const seq = turnEnds.length > 0 ? turnEnds[turnEnds.length - 1]!.seq! : events.at(-1)?.seq
+          if (seq === undefined) throw new Error(t('forkFailed'))
+          const forked = (await callRpc('session.forkAt', { sessionId, seq })) as { sessionId?: string } | undefined
+          if (forked?.sessionId === undefined) throw new Error(t('forkFailed'))
+          const open = getOpenSessionBridge()
+          if (open !== undefined) open(forked.sessionId)
+          else openSessionById(forked.sessionId)
+        },
+      },
+      {
+        id: 'session-checkpoint',
+        label: t('cmdCheckpoint'),
+        hint: t('cmdCheckpointHint'),
+        group: 'session',
+        run: async () => {
+          const sessionId = currentSessionId()
+          if (sessionId === undefined) throw new Error(t('noSession'))
           const result = (await callRpc('session.checkpoint', { sessionId })) as { id?: string } | undefined
-          if (result?.id === undefined) throw new Error('检查点保存失败')
+          if (result?.id === undefined) throw new Error(t('checkpointFailed'))
         },
       },
       {
         id: 'session-rollback-latest',
-        label: '回滚到最近检查点',
-        hint: '截断消息并恢复检查点时的 LLM 上下文（事件流保留审计）',
-        group: '会话',
+        label: t('cmdRollback'),
+        hint: t('cmdRollbackHint'),
+        group: 'session',
         run: async () => {
           const sessionId = currentSessionId()
-          if (sessionId === undefined) throw new Error('没有打开的会话')
+          if (sessionId === undefined) throw new Error(t('noSession'))
           const listed = (await callRpc('session.checkpoints', { sessionId })) as
             | { checkpoints?: Array<{ id: string }> }
             | undefined
           const checkpoints = listed?.checkpoints ?? []
           const latest = checkpoints[checkpoints.length - 1]
-          if (latest === undefined) throw new Error('没有可用的检查点')
+          if (latest === undefined) throw new Error(t('noCheckpoint'))
           await callRpc('session.rollback', { sessionId, checkpointId: latest.id })
+          await resyncSession(sessionId)
         },
       },
       {
         id: 'logs',
-        label: '查看主进程日志',
-        hint: '排查启动 / 后端 / 插件问题时用',
-        group: '应用',
+        label: t('cmdLogs'),
+        hint: t('cmdLogsHint'),
+        group: 'app',
         run: () => {
           window.dispatchEvent(new CustomEvent('wexora:open-logs'))
         },
       },
       {
         id: 'new-window',
-        label: '在新窗口打开当前会话',
-        hint: '把当前会话放到独立窗口（可拖到第二屏）',
-        group: '应用',
+        label: t('cmdNewWindow'),
+        hint: t('cmdNewWindowHint'),
+        group: 'app',
         run: async () => {
           const bridge = (window as unknown as { wexora?: { openWindow?: (id?: string) => Promise<{ ok: boolean }> } }).wexora
-          if (bridge?.openWindow === undefined) throw new Error('当前环境不支持多窗口')
+          if (bridge?.openWindow === undefined) throw new Error(t('multiWindowUnsupported'))
           await bridge.openWindow(currentSessionId())
         },
       },
       {
         id: 'focus-input',
-        label: '聚焦输入框',
-        hint: '把光标放到对话输入框',
-        group: '应用',
+        label: t('cmdFocusInput'),
+        hint: t('cmdFocusInputHint'),
+        group: 'app',
         run: () => {
           const textarea = document.querySelector<HTMLTextAreaElement>('textarea')
           textarea?.focus()
         },
       },
-      { id: 'settings', label: '打开设置', hint: '模型 / Agent 预设 / 通用设置', group: '应用', run: () => shellCommand('settings') },
-      { id: 'reload', label: '刷新界面', hint: '重新加载前端', group: '应用', run: () => shellCommand('reload') },
-      { id: 'restart', label: '重新启动', hint: '重启 Wexora', group: '应用', run: () => shellCommand('restart') },
-      { id: 'about', label: '关于 Wexora', hint: '版本信息', group: '应用', run: () => shellCommand('about') },
+      { id: 'settings', label: t('cmdSettings'), hint: t('cmdSettingsHint'), group: 'app', run: () => shellCommand('settings') },
+      { id: 'reload', label: t('cmdReload'), hint: t('cmdReloadHint'), group: 'app', run: () => shellCommand('reload') },
+      { id: 'restart', label: t('cmdRestart'), hint: t('cmdRestartHint'), group: 'app', run: () => shellCommand('restart') },
+      { id: 'check-update', label: t('cmdCheckUpdate'), hint: t('cmdCheckUpdateHint'), group: 'app', run: () => shellCommand('check-update') },
     ],
-    [],
+    [t, tAgent],
   )
 
   // 会话搜索：输入 >= 1 个字符后异步查（防抖 200ms）。
@@ -203,7 +262,8 @@ export function CommandPalette(): React.ReactNode {
   React.useEffect(() => {
     if (!open || mode !== 'file') return undefined
     let alive = true
-    void callRpc('workspaceFiles.tree', {})
+    // 后端 workspaceFileTree 要求非空 path（否则报 path is required）；传 '.' 解析到会话 cwd。
+    void callRpc('workspaceFiles.tree', { sessionId: currentSessionId(), path: '.' })
       .then((result) => {
         if (!alive) return
         const entries = (result as { entries?: FileEntry[] } | undefined)?.entries
@@ -244,7 +304,10 @@ export function CommandPalette(): React.ReactNode {
     if (open) inputRef.current?.focus()
   }, [open])
 
-  if (!open) return null
+  // U-11：查询、模式或开关变化时回到首项。
+  React.useEffect(() => {
+    setActiveIndex(0)
+  }, [query, mode, open])
 
   const needle = query.trim().toLowerCase()
   const filteredCommands = commands.filter((command) => {
@@ -257,12 +320,23 @@ export function CommandPalette(): React.ReactNode {
         .filter((file) => file.name.toLowerCase().includes(needle) || file.path.toLowerCase().includes(needle))
         .slice(0, 20)
 
-  const groups = ['导航', '会话', '应用'] as const
+  const groups: Array<{ key: GroupKey; label: string }> = [
+    { key: 'nav', label: t('groupNav') },
+    { key: 'session', label: t('groupSession') },
+    { key: 'app', label: t('groupApp') },
+  ]
+  const orderedCommands = groups.flatMap((group) =>
+    filteredCommands.filter((command) => command.group === group.key),
+  )
+  const itemCount = mode === 'file' ? filteredFiles.length : orderedCommands.length
+  const clampedActive = itemCount === 0 ? -1 : Math.min(Math.max(activeIndex, 0), itemCount - 1)
+
+  if (!open) return null
 
   return (
     <div
       role="dialog"
-      aria-label={mode === 'file' ? '文件跳转' : '命令面板'}
+      aria-label={mode === 'file' ? t('ariaFileJump') : t('ariaCommandPalette')}
       style={{
         position: 'fixed',
         inset: 0,
@@ -292,21 +366,34 @@ export function CommandPalette(): React.ReactNode {
       >
         <input
           ref={inputRef}
+          role="combobox"
+          aria-expanded={open}
+          aria-controls="wexora-cmd-listbox"
+          aria-activedescendant={clampedActive >= 0 ? `wexora-cmd-opt-${clampedActive}` : undefined}
+          aria-autocomplete="list"
           value={query}
-          placeholder={mode === 'file' ? '输入文件名跳转…' : '输入命令，或输入关键词搜索会话…'}
+          placeholder={mode === 'file' ? t('placeholderFile') : t('placeholderCommand')}
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+              event.preventDefault()
+              if (itemCount === 0) return
+              const delta = event.key === 'ArrowDown' ? 1 : -1
+              const next = clampedActive < 0 ? 0 : (clampedActive + delta + itemCount) % itemCount
+              setActiveIndex(next)
+              return
+            }
             if (event.key !== 'Enter') return
             event.preventDefault()
             if (mode === 'file') {
-              const file = filteredFiles[0]
+              const file = clampedActive >= 0 ? filteredFiles[clampedActive] : undefined
               if (file === undefined) return
               void run(async () => {
                 openPreviewTab(file.path, currentSessionId(), file.name)
               })
               return
             }
-            const command = filteredCommands[0]
+            const command = clampedActive >= 0 ? orderedCommands[clampedActive] : undefined
             if (command === undefined) return
             void run(command.run)
           }}
@@ -325,18 +412,24 @@ export function CommandPalette(): React.ReactNode {
         {notice.length > 0 && (
           <div style={{ padding: '6px 12px', color: 'var(--wx-error-secondary)', fontSize: 12 }}>{notice}</div>
         )}
-        {busy && <div style={{ padding: '6px 12px', color: 'var(--wx-label-secondary)', fontSize: 12 }}>处理中…</div>}
+        {busy && <div style={{ padding: '6px 12px', color: 'var(--wx-label-secondary)', fontSize: 12 }}>{t('busy')}</div>}
 
+        <div id="wexora-cmd-listbox" role="listbox">
         {mode === 'file' ? (
           filteredFiles.length === 0 ? (
             <div style={{ padding: '12px', color: 'var(--wx-label-secondary)', fontSize: 13 }}>
-              {needle.length === 0 ? '输入文件名开始搜索' : '没有匹配的文件'}
+              {needle.length === 0 ? t('filePrompt') : t('noMatchFiles')}
             </div>
           ) : (
-            filteredFiles.map((file) => (
+            filteredFiles.map((file, index) => (
               <button
                 key={file.path}
+                id={`wexora-cmd-opt-${index}`}
                 type="button"
+                role="option"
+                aria-selected={index === clampedActive}
+                data-active={index === clampedActive || undefined}
+                onMouseEnter={() => setActiveIndex(index)}
                 onClick={() =>
                   void run(async () => {
                     openPreviewTab(file.path, currentSessionId(), file.name)
@@ -351,7 +444,7 @@ export function CommandPalette(): React.ReactNode {
                   padding: '8px 12px',
                   border: 'none',
                   borderRadius: 8,
-                  background: 'transparent',
+                  background: index === clampedActive ? 'var(--wx-interactive-bg-hover, rgba(127,127,127,0.14))' : 'transparent',
                   color: 'inherit',
                   textAlign: 'left',
                   cursor: 'pointer',
@@ -365,42 +458,51 @@ export function CommandPalette(): React.ReactNode {
         ) : (
           <>
             {groups.map((group) => {
-              const rows = filteredCommands.filter((command) => command.group === group)
+              const rows = orderedCommands.filter((command) => command.group === group.key)
               if (rows.length === 0) return null
               return (
-                <div key={group}>
-                  <div style={{ padding: '8px 12px 4px', fontSize: 11, color: 'var(--wx-label-secondary)' }}>{group}</div>
-                  {rows.map((command) => (
-                    <button
-                      key={command.id}
-                      type="button"
-                      onClick={() => void run(command.run)}
-                      style={{
-                        display: 'flex',
-                        flexDirection: 'column',
-                        alignItems: 'flex-start',
-                        gap: 2,
-                        width: '100%',
-                        padding: '8px 12px',
-                        border: 'none',
-                        borderRadius: 8,
-                        background: 'transparent',
-                        color: 'inherit',
-                        textAlign: 'left',
-                        cursor: 'pointer',
-                      }}
-                    >
-                      <span style={{ fontSize: 13 }}>{command.label}</span>
-                      <span style={{ fontSize: 11, color: 'var(--wx-label-secondary)' }}>{command.hint}</span>
-                    </button>
-                  ))}
+                <div key={group.key}>
+                  <div style={{ padding: '8px 12px 4px', fontSize: 11, color: 'var(--wx-label-secondary)' }}>{group.label}</div>
+                  {rows.map((command) => {
+                    const index = orderedCommands.indexOf(command)
+                    const selected = index === clampedActive
+                    return (
+                      <button
+                        key={command.id}
+                        id={`wexora-cmd-opt-${index}`}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        data-active={selected || undefined}
+                        onMouseEnter={() => setActiveIndex(index)}
+                        onClick={() => void run(command.run)}
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'flex-start',
+                          gap: 2,
+                          width: '100%',
+                          padding: '8px 12px',
+                          border: 'none',
+                          borderRadius: 8,
+                          background: selected ? 'var(--wx-interactive-bg-hover, rgba(127,127,127,0.14))' : 'transparent',
+                          color: 'inherit',
+                          textAlign: 'left',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <span style={{ fontSize: 13 }}>{command.label}</span>
+                        <span style={{ fontSize: 11, color: 'var(--wx-label-secondary)' }}>{command.hint}</span>
+                      </button>
+                    )
+                  })}
                 </div>
               )
             })}
 
             {sessions.length > 0 && (
               <div>
-                <div style={{ padding: '8px 12px 4px', fontSize: 11, color: 'var(--wx-label-secondary)' }}>会话</div>
+                <div style={{ padding: '8px 12px 4px', fontSize: 11, color: 'var(--wx-label-secondary)' }}>{t('groupSession')}</div>
                 {sessions.map((hit) => (
                   <button
                     key={hit.sessionId}
@@ -408,7 +510,7 @@ export function CommandPalette(): React.ReactNode {
                     onClick={() => {
                       const open = getOpenSessionBridge()
                       if (open === undefined) {
-                        setNotice('会话桥尚未就绪')
+                        setNotice(t('bridgeNotReady'))
                         return
                       }
                       open(hit.sessionId)
@@ -429,7 +531,7 @@ export function CommandPalette(): React.ReactNode {
                       cursor: 'pointer',
                     }}
                   >
-                    <span style={{ fontSize: 13 }}>{hit.sessionId}</span>
+                    <span style={{ fontSize: 13 }}>{hit.title ?? hit.sessionId}</span>
                     <span style={{ fontSize: 11, color: 'var(--wx-label-secondary)' }}>{hit.snippet}</span>
                   </button>
                 ))}
@@ -437,6 +539,7 @@ export function CommandPalette(): React.ReactNode {
             )}
           </>
         )}
+        </div>
       </div>
     </div>
   )

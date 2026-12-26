@@ -8,6 +8,8 @@ import type { Translate } from './locales'
 import { Button, Switch, Tag } from '@/features/plugins/components'
 import { ensureBotsCss } from './styles'
 import { formatDateTime } from './visual'
+import { usePoll } from '@/features/shared/use-poll'
+import { sharedPollHub } from '@/features/shared/poll-hub'
 
 export interface BotWorkersPanelProps {
   botId: string
@@ -28,22 +30,25 @@ export function BotWorkersPanel(props: BotWorkersPanelProps): React.JSX.Element 
     ensureBotsCss()
   }, [])
 
+  const workersKey = `bot-workers:${botId}`
+  const loadWorkers = React.useCallback(() => host.listWorkers(botId), [botId, host])
   const refresh = React.useCallback(async () => {
     try {
-      setRows(await host.listWorkers(botId))
-      setError(null)
+      sharedPollHub.publish(workersKey, await loadWorkers())
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
     }
-  }, [botId, host])
-
+  }, [workersKey, loadWorkers])
+  const workersPoll = usePoll(workersKey, loadWorkers, 5_000)
   React.useEffect(() => {
-    void refresh()
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void refresh()
-    }, 5_000)
-    return () => window.clearInterval(timer)
-  }, [refresh])
+    if (workersPoll.revision === 0) return
+    if (workersPoll.data !== undefined) {
+      setRows(workersPoll.data)
+      setError(null)
+    } else if (workersPoll.error !== undefined) {
+      setError(workersPoll.error instanceof Error ? workersPoll.error.message : String(workersPoll.error))
+    }
+  }, [workersPoll.revision, workersPoll.data, workersPoll.error])
 
   const guard = (reason: unknown): void => {
     setError(reason instanceof Error ? reason.message : String(reason))

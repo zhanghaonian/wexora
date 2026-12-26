@@ -45,6 +45,7 @@ export function BackupTab(props: BackupTabProps): React.ReactNode {
   const [busy, setBusy] = React.useState(false)
   const [label, setLabel] = React.useState('')
   const [includePlugins, setIncludePlugins] = React.useState(false)
+  const [includeCredentials, setIncludeCredentials] = React.useState(true)
 
   const load = React.useCallback(async (): Promise<void> => {
     setLoading(true)
@@ -77,7 +78,7 @@ export function BackupTab(props: BackupTabProps): React.ReactNode {
 
   const create = (): void => {
     void run(async () => {
-      await host.backupCreate(label.trim().length === 0 ? undefined : label.trim(), includePlugins)
+      await host.backupCreate(label.trim().length === 0 ? undefined : label.trim(), includePlugins, includeCredentials)
       setLabel('')
     })
   }
@@ -85,7 +86,7 @@ export function BackupTab(props: BackupTabProps): React.ReactNode {
   const restore = (id: string): void => {
     if (!window.confirm(t('backupRestoreConfirm'))) return
     void run(async () => {
-      await host.backupRestore(id, includePlugins)
+      await host.backupRestore(id, includePlugins, includeCredentials)
     })
   }
 
@@ -113,10 +114,19 @@ export function BackupTab(props: BackupTabProps): React.ReactNode {
           />
           {t('backupIncludePlugins')}
         </label>
+        <label className="wx-agent-backup-check">
+          <input
+            type="checkbox"
+            checked={includeCredentials}
+            onChange={(event) => setIncludeCredentials(event.target.checked)}
+          />
+          {t('backupIncludeCredentials')}
+        </label>
         <AgentButton label={t('backupCreate')} disabled={busy || loading} onClick={create} />
         <AgentButton label={t('refresh')} disabled={loading} onClick={() => void load()} />
       </div>
 
+      {includeCredentials && <Hint text={t('backupCredentialsHint')} />}
       <ErrorText text={error} />
 
       {rows.length === 0 ? (
