@@ -472,6 +472,7 @@
   }
   var EXT_TONE = {
     doc: 'word', docx: 'word', xls: 'excel', xlsx: 'excel', csv: 'excel', tsv: 'excel', ppt: 'ppt', pptx: 'ppt', pdf: 'pdf',
+    png: 'image', jpg: 'image', jpeg: 'image', webp: 'image', gif: 'image', svg: 'image',
     md: 'markdown', markdown: 'markdown', js: 'code', mjs: 'code', ts: 'code', tsx: 'code', jsx: 'code', json: 'code', css: 'code', html: 'code', py: 'code', sh: 'code', yml: 'code', yaml: 'code',
     txt: 'text', log: 'text', zip: 'zip'
   }
@@ -555,7 +556,8 @@
     { name: '默认助手', desc: '通用任务助手' },
     { name: '规划顾问', desc: '拆解目标、制定方案、跟踪执行' },
     { name: '研究助手', desc: '检索资料、归纳证据、整理结论' },
-    { name: '工程搭档', desc: '编写代码、排查问题、辅助调试' }
+    { name: '工程搭档', desc: '编写代码、排查问题、辅助调试' },
+    { name: '设计创作', desc: '海报 / UI / 插图 / PPT 与视觉交付物创作' }
   ]
   /* 与 server/src/llm/catalog.ts 对齐：12 家内置提供方、32 个目录模型（Ollama / Azure 自动发现） */
   function catalogModels(list) {
@@ -912,7 +914,7 @@
         user: '读取 sales-2026Q3.xlsx 做区域销售分析，生成一份瑞士极简风的汇报 PPT 和详细复盘 Word 文档。',
         snapDuration: 16400,
         items: [
-          { kind: 'reason', text: '先用 document_ingest 将 XLSX 解析进本地记忆知识库，再用 sheet_calc 复核公式汇总；office_write 生成 PPTX（10 主题 × 9 版式 × 4 预设）和 DOCX。办公二进制写盘按权限走审批，产物由右侧预览面板直接渲染。' },
+          { kind: 'reason', text: '先用 document_ingest 将 XLSX 解析进本地记忆知识库，再用 sheet_calc 复核公式汇总；office_write 生成 PPTX（10 主题 × 12 版式 × 4 预设）和 DOCX。办公二进制写盘按权限走审批，产物由右侧预览面板直接渲染。' },
           {
             kind: 'tool', tool: {
               name: 'document_ingest', summary: 'document_ingest · data/sales-2026Q3.xlsx', bodyKind: 'io', mutating: false,
@@ -964,8 +966,76 @@
             }
           }
         ],
-        answer: '## Q3 复盘材料已生成\n\n- **整体盘面**：Q3 营收 **5,671 万元**（环比 **+15.8%**），毛利率 **67.4%**；海外（欧洲）以 **+38.5%** 增速和 **71.3%** 毛利率成为最强增长引擎（`sheet_calc` 已复核公式）。\n- **汇报 PPT**：`office_write` 采用 **minimal** 主题与 **report** 预设（支持 **10 主题 × 9 版式 × 4 预设**：training / pitch / report / academic），共 12 页。\n- **复盘 Word**：`office_write` 生成 6 个章节，含区域明细表与 Q4 行动清单。\n\n点击对话下方的 **文件卡片主体** 可直接在右侧面板打开预览（PPT 幻灯片缩略页、Word 章节排版，支持多标签），点本轮变更卡的「查看全部」可在右侧 **变更审阅** 页统一查看 Diff。',
+        answer: '## Q3 复盘材料已生成\n\n- **整体盘面**：Q3 营收 **5,671 万元**（环比 **+15.8%**），毛利率 **67.4%**；海外（欧洲）以 **+38.5%** 增速和 **71.3%** 毛利率成为最强增长引擎（`sheet_calc` 已复核公式）。\n- **汇报 PPT**：`office_write` 采用 **minimal** 主题与 **report** 预设（支持 **10 主题 × 12 版式 × 4 预设**：training / pitch / report / academic），共 12 页。\n- **复盘 Word**：`office_write` 生成 6 个章节，含区域明细表与 Q4 行动清单。\n\n点击对话下方的 **文件卡片主体** 可直接在右侧面板打开预览（PPT 幻灯片缩略页、Word 章节排版，支持多标签），点本轮变更卡的「查看全部」可在右侧 **变更审阅** 页统一查看 Diff。',
         partialAnswer: '数据读取（`document_ingest`）与公式复核（`sheet_calc`）已完成，但交付物写入未获全部授权，因此**暂未能生成完整 PPT 与 Word 文件**。\n\n核心结论预览：Q3 总营收 **5,671 万元**（环比 +15.8%），海外业务增速最快（**+38.5%**）。请切回「工作区内修改」并在审批时点「允许一次」，即可生成完整交付物。'
+      },
+      creator: {
+        tab: 'creator',
+        title: 'Wexora 0.1.3 发布海报与配套物料',
+        user: '用「设计创作」预设做一套 Wexora 0.1.3 发布物料：先生成一张无字玻璃质感底图，再用 design_render 叠加中文标题输出社媒卡 PNG 与可编辑 HTML，把发布说明导出成 PDF，最后用 browser_cdp 与 computer_use 校验预览效果。',
+        snapDuration: 21200,
+        items: [
+          { kind: 'reason', text: '按「设计创作」专项能力工作流分工：带中文排版的海报与 UI 稿交给 design_render（6 模板 × 6 主题，HTML/Chromium 精确排版并自检文字截断）；无字质感底图交给 image_generate（自动复用已配置的 LLM 提供方凭据，支持 OpenAI Images / Gemini 与参考图编辑）；PDF 发布说明交给 office_write；本地预览与桌面校验用 browser_cdp 和 computer_use。' },
+          {
+            kind: 'tool', tool: {
+              name: 'image_generate', summary: '无字玻璃质感底图 · 1024x1536', bodyKind: 'io', mutating: false,
+              input: '{"provider":"auto","size":"1024x1536","count":1,"negative_prompt":"text, letters, watermark, logo","background":"transparent"}',
+              output: '已自动复用已配置 LLM 提供方凭据（OpenAI Images），生成 1 张无字底图并回传预览；已通过逐跳 SSRF 校验，无文字与水印。\noutput.paths: ["output/wexora-launch-bg.png"]',
+              produces: {
+                path: 'output/wexora-launch-bg.png', size: 1843200, previewType: 'image',
+                desc: '1024 × 1536 · 无字玻璃质感底图',
+                text: 'Wexora 0.1.3 · 无字玻璃质感底图（1024 × 1536）\n\n用于 design_render 叠加精确中文标题与信息层级。'
+              },
+              ms: 760
+            }
+          },
+          {
+            kind: 'tool', tool: {
+              name: 'design_render', summary: 'social-card · dark-tech · 输出 PNG + 可编辑 HTML', bodyKind: 'io', mutating: true,
+              input: '{"template":"social-card","theme":"dark-tech","format":"png","scale":2,"items":[{"title":"抵达未至之境","text":"Wexora 0.1.3 · 89 个内置工具，全部跑在本机"}]}',
+              output: '已渲染 output/wexora-0.1.3-social-card.png（2160 × 2880，scale=2）并保留同名可编辑 HTML。\n溢出检测 warnings: [] · 回传 1x 预览自检通过，无文字截断。',
+              produces: {
+                path: 'output/wexora-0.1.3-social-card.png', size: 2418680, previewType: 'image',
+                desc: '社媒卡 · dark-tech · 2160 × 2880 · PNG + HTML',
+                text: 'Wexora 0.1.3\n抵达未至之境\n\n89 内置工具 · 5 大智能体能力\n设计渲染 / 生图 / 办公文件 / 浏览器自动化 / 电脑操作\n127.0.0.1 only · MIT 开源'
+              },
+              rejectNote: '视觉渲染写入未获放行，已保留排版参数与自检结果，未生成 PNG / HTML 文件。',
+              ms: 980
+            }
+          },
+          {
+            kind: 'tool', tool: {
+              name: 'office_write', summary: 'format=pdf · 发布说明排版与 Chromium 打印', bodyKind: 'io', mutating: true,
+              input: '{"format":"pdf","title":"Wexora 0.1.3 发布说明","header_text":"Wexora · 本地优先的智能体工作台","page_numbers":true}',
+              output: '已通过 Chromium 打印生成 output/Wexora-0.1.3-release-notes.pdf（4 页，含页眉与页码），自动进入右侧「交付物」面板。',
+              produces: {
+                path: 'output/Wexora-0.1.3-release-notes.pdf', size: 512400, previewType: 'document',
+                desc: '4 页 · PDF · 页眉与页码',
+                text: '# Wexora 0.1.3 发布说明\n\n## 核心新增\n\n- 五大智能体能力：design_render / image_generate / office_write PDF / browser_cdp 重写 / computer_use\n- 静态内置工具 87 → 89（普通会话 81 → 83，Bots 专属 6）\n- 新增「设计创作」Agent 预设与 5 个可一键安装的技能市场模板\n- 系统通知分类开关、免打扰与 electron-updater 下载进度 / 一键安装'
+              },
+              rejectNote: 'PDF 发布说明写入未获放行，已在下方回复中给出完整版本要点。',
+              ms: 720
+            }
+          },
+          {
+            kind: 'tool', tool: {
+              name: 'browser_cdp', summary: 'snapshot → screenshot 校验渲染结果', bodyKind: 'io', mutating: false,
+              input: '{"action":"snapshot","headless":true,"url":"file:///output/wexora-0.1.3-social-card.html"}',
+              output: '已自动发现 Edge 并打开受控标签；snapshot 返回 e1/e3 等 ref，截图回传确认中文标题与按钮区无截断，控制台无报错。',
+              ms: 620
+            }
+          },
+          {
+            kind: 'tool', tool: {
+              name: 'computer_use', summary: 'observe + ui_tree 校验桌面预览窗口', bodyKind: 'io', mutating: false,
+              input: '{"action":"observe","grid":true,"focus_window":"Wexora"}',
+              output: 'observe 返回带坐标网格的窗口截图；ui_tree 枚举到交付物预览区与文件卡片，DPI 感知与多显示器坐标校验通过。',
+              ms: 540
+            }
+          }
+        ],
+        answer: '## Wexora 0.1.3 发布物料已就绪\n\n- **底图**：`image_generate` 自动复用已配置的 LLM 提供方凭据，生成无字玻璃质感底图（1024 × 1536），支持参考图 / 蒙版编辑与透明背景。\n- **社媒卡**：`design_render` 采用 `social-card` × `dark-tech` 模板叠加精确中文标题，输出 PNG + 可编辑 HTML，自带文字截断 / 溢出检测与 1x 预览自检（本次 `warnings: []`）。\n- **发布说明**：`office_write` 以 Chromium 打印生成 4 页 PDF（含页眉与页码），自动进入右侧「交付物」面板；PPTX 现支持 **10 主题 × 12 版式 × 4 预设**，含原生矢量图表与演讲者备注。\n- **闭环校验**：`browser_cdp` 以 `snapshot → ref 操作 → screenshot` 验证页面渲染；`computer_use` 通过 `observe / ui_tree` 校验桌面预览，中文长文本走剪贴板粘贴并自动恢复原剪贴板。\n\n点击对话下方的文件卡片即可在右侧预览，或切到「设计创作」预设直接复用这套工作流。',
+        partialAnswer: '底图生成与 `browser_cdp` / `computer_use` 只读校验已完成，但海报或 PDF 写入未获授权，因此**没有生成最终交付文件**。\n\n切回「工作区内修改」并批准 `design_render` / `office_write` 后，即可补齐 PNG + 可编辑 HTML 与 PDF 发布说明。'
       },
       security: {
         tab: 'security',
@@ -1039,7 +1109,8 @@
     plan: '计划与目标：非阻塞提问（后台作答/跳过全部）→ 计划预览/编辑/逐行批注 + 逐步/自动/Goal 三模式审批 → 授权范围内落地执行。',
     bots: 'Bots 协作：bot_items 工作项看板、Bot home 制度核对、审批拦截与拒绝降级、im_send 飞书 Webhook 通知。',
     tools: '工具与审批：write_file / apply_patch 原子补丁、run_command 终端流、受限令牌写沙箱拦截与三档访问模式。',
-    office: '办公交付物：document_ingest 解析入库、sheet_calc 公式、office_write 生成 PPTX / DOCX 并在右侧预览。',
+    office: '办公交付物：document_ingest 解析入库、sheet_calc 公式、office_write 生成 PPTX / DOCX / PDF 并在右侧预览。',
+    creator: '设计创作：image_generate 无字底图 → design_render 叠加中文排版与自检 → office_write PDF → browser_cdp / computer_use 闭环校验。',
     security: '权限与审计：search_text 风险排查、HMAC-SHA256 审计链校验与受限令牌沙箱边界。',
     new: '新会话：真实 hero / blank 头行与输入提示，输入任意问题或点下方提示开始。'
   }
@@ -1352,7 +1423,7 @@
     if (name === 'run_command' || name === 'run_interactive' || name === 'job_start') return 'bash'
     if (name === 'read_file' || name === 'stat' || name === 'list_dir' || name === 'view_image' || name === 'web_fetch') return 'read'
     if (name === 'web_search' || name === 'search_text' || name === 'glob' || name === 'semantic_search' || name === 'memory_search') return 'search'
-    if (name === 'write_file' || name === 'office_write') return 'write'
+    if (name === 'write_file' || name === 'office_write' || name === 'design_render') return 'write'
     if (name === 'edit_file' || name === 'apply_patch' || name === 'notebook_edit') return 'edit'
     if (name === 'notebook_exec' || name === 'notebook_run' || name === 'notebook_open') return 'code'
     return 'others'
@@ -1369,7 +1440,8 @@
     if (/search|grep|glob/i.test(name)) return oi('SearchOutline16', 14)
     if (/edit|write/i.test(name)) return oi('EditOutline16', 14)
     if (/bash|pwsh|command|shell/i.test(name)) return oi('ApiOutline14', 14)
-    if (/web|http/i.test(name)) return oi('GlobeOutline14', 14)
+    if (/web|http|browser_cdp/i.test(name)) return oi('GlobeOutline14', 14)
+    if (/design|image|render|computer_use/i.test(name)) return oi('Sparkle16', 14)
     if (/task|agent|orchestrate|connector/i.test(name)) return oi('AgentPresetOutline16', 14)
     if (/todo|task_list/i.test(name)) return oi('ChecklistOutline14', 14)
     return oi('ThinkOutline14', 14)
@@ -3542,6 +3614,7 @@
   function buildDynamicFlow(text) {
     var lower = String(text).toLowerCase()
     if (/@scout|邮件|工单|退款/.test(text)) return FLOWS.bots
+    if (/海报|设计|生图|配图|图片|视觉|社媒卡|信息图|ui\s*稿|pdf|浏览器|网页自动化|桌面操作|computer_use|design_render|image_generate/i.test(text)) return FLOWS.creator
     if (/ppt|excel|word|汇报|报告|销售|复盘/.test(text)) return FLOWS.office
     if (/安全|权限|审计|巡检|凭据|加密/.test(text)) return FLOWS.security
     if (/审批|沙箱|测试|探针|隔离/.test(text)) return FLOWS.tools
@@ -3931,7 +4004,8 @@
       { label: '计划审批、行批注与 Goal 循环', hint: '/plan', run: function () { selectTab('plan') } },
       { label: 'Bots 工单协作与审批', hint: '/bots', run: function () { selectTab('bots') } },
       { label: '沙箱探针与权限审批', hint: '/sandbox', run: function () { selectTab('tools') } },
-      { label: '生成 PPT 与 Word 办公交付物', hint: '/office', run: function () { selectTab('office') } },
+      { label: '生成 PPT / Word / PDF 办公交付物', hint: '/office', run: function () { selectTab('office') } },
+      { label: '设计创作：生图 / 海报渲染 / PDF / 浏览器校验', hint: '/creator', run: function () { selectTab('creator') } },
       { label: '权限与安全 HMAC 哈希链巡检', hint: '/security', run: function () { selectTab('security') } },
       { label: '上下文一键压缩（/compact）', hint: '/compact', run: function () { runContextCompact() } },
       { label: '过程显示：简洁（默认收起过程组）', hint: '视图', run: function () { setProcessViewMode('concise') } },
@@ -4410,6 +4484,35 @@
         }
         wrap.appendChild(card)
       }
+    } else if (file.previewType === 'image') {
+      var stage = el('div')
+      stage.setAttribute('style', 'position:relative;min-height:260px;border-radius:14px;overflow:hidden;border:1px solid rgba(255,255,255,.12);background:radial-gradient(120% 90% at 20% 10%,#2f6bff55 0%,transparent 55%),linear-gradient(150deg,#0b1020 0%,#141a2e 48%,#070a12 100%);color:#f5f7ff;padding:28px;display:flex;flex-direction:column;justify-content:space-between')
+      var top = el('div')
+      top.setAttribute('style', 'display:flex;align-items:center;justify-content:space-between;font-size:11px;letter-spacing:.12em;color:#b7c8fe')
+      top.appendChild(el('span', '', 'WEXORA · 0.1.3'))
+      top.appendChild(el('span', '', file.desc || 'IMAGE PREVIEW'))
+      stage.appendChild(top)
+      var mid = el('div')
+      mid.setAttribute('style', 'margin:auto 0;text-align:center')
+      var lines = String(file.text || '').split('\n').filter(function (l) { return l.trim() })
+      var title = el('div', '', lines[0] || '视觉交付物')
+      title.setAttribute('style', 'font-size:32px;font-weight:700;line-height:1.25;letter-spacing:-.02em;margin-bottom:10px')
+      mid.appendChild(title)
+      if (lines[1]) {
+        var sub = el('div', '', lines[1])
+        sub.setAttribute('style', 'font-size:15px;color:#d3e2ff;margin-bottom:18px')
+        mid.appendChild(sub)
+      }
+      for (var li = 2; li < Math.min(lines.length, 6); li++) {
+        var detail = el('div', '', lines[li])
+        detail.setAttribute('style', 'font-size:12px;line-height:1.9;color:#9aa6b8')
+        mid.appendChild(detail)
+      }
+      stage.appendChild(mid)
+      var foot = el('div', '', 'design_render · PNG / JPEG / PDF · 溢出检测与预览回传自检')
+      foot.setAttribute('style', 'font-size:11px;color:#8fa3c8;border-top:1px solid rgba(255,255,255,.12);padding-top:10px')
+      stage.appendChild(foot)
+      wrap.appendChild(stage)
     } else if (file.previewType === 'document' && file.sections) {
       for (var s = 0; s < file.sections.length; s++) {
         var sec = file.sections[s]
@@ -5481,6 +5584,7 @@
         if (sl.indexOf('/bots') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('bots'); return }
         if (sl.indexOf('/tools') === 0 || sl.indexOf('/sandbox') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('tools'); return }
         if (sl.indexOf('/office') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('office'); return }
+        if (sl.indexOf('/creator') === 0 || sl.indexOf('/design') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('creator'); return }
         if (sl.indexOf('/security') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('security'); return }
         if (sl.indexOf('/new') === 0 || sl.indexOf('/clear') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); newSession(); return }
       }
@@ -5827,7 +5931,7 @@
       var url = safeUrl(installer.browser_download_url)
       if (typeof window.__wexoraSetDownloadRelease === 'function') {
         window.__wexoraSetDownloadRelease({
-          tag: tag || 'v0.1.2',
+          tag: tag || 'v0.1.3',
           file: installer.name,
           url: url,
           releaseUrl: data.html_url || RELEASES,

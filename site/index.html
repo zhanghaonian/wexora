@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="Wexora（问境）· 抵达未至之境。本地优先的智能体工作台：7 种模型协议、12 家提供方、87 个内置工具（81 常规 + 6 Bot 专属）、MCP 与技能市场、Plan/Goal 与非阻塞提问、有身份的 Bots，数据留在本机。MIT 开源。" />
+    <meta name="description" content="Wexora（问境）· 抵达未至之境。本地优先的智能体工作台：7 种模型协议、12 家提供方、89 个内置工具（83 常规 + 6 Bot 专属）、视觉设计 / 生图 / 办公文件 / 浏览器自动化 / 电脑操作、MCP 与技能市场、Plan/Goal 与非阻塞提问、有身份的 Bots，数据留在本机。MIT 开源。" />
     <meta name="theme-color" content="#000000" />
     <meta property="og:title" content="Wexora — 抵达未至之境 · 本地优先的智能体工作台" />
     <meta property="og:description" content="把一整支智能体团队，装进你自己的电脑。本地优先 · 127.0.0.1 only · MIT 开源" />
@@ -24,8 +24,8 @@
         }
       })()
     </script>
-    <link rel="stylesheet" href="./real-client.css?v=cap3" />
-    <link rel="stylesheet" href="./styles.css?v=cap3" />
+    <link rel="stylesheet" href="./real-client.css?v=cap5" />
+    <link rel="stylesheet" href="./styles.css?v=cap5" />
   </head>
   <body>
     <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
@@ -108,11 +108,11 @@
           <h1 class="hero-title">抵达未至之境</h1>
           <p class="hero-kicker">SHIP WITH AGENTS, ON YOUR OWN MACHINE.</p>
           <p class="hero-sub">
-            不是又一个聊天网页，而是装进你电脑里的<strong>智能体操作系统</strong>：多智能体编排、87 个内置工具、
-            Plan 逐行批注审批与 Goal 自动循环、有身份的 Bots 与 7 种模型协议，全部原生运行——<strong>数据不出本机，能力不设天花板</strong>。
+            不是又一个聊天网页，而是装进你电脑里的<strong>智能体操作系统</strong>：多智能体编排、89 个内置工具、
+            视觉设计 / 生图 / 办公文件 / 浏览器 / 电脑操作、Plan 逐行批注审批与 Goal 自动循环、有身份的 Bots 与 7 种模型协议，全部原生运行——<strong>数据不出本机，能力不设天花板</strong>。
           </p>
           <div class="hero-actions">
-            <a id="hero-download" class="btn btn-white" href="https://github.com/zhanghaonian/wexora/releases/download/v0.1.2/Wexora-Setup-0.1.2.exe">
+            <a id="hero-download" class="btn btn-white" href="https://github.com/zhanghaonian/wexora/releases/download/v0.1.3/Wexora-Setup-0.1.3.exe">
               <svg class="ic"><use href="#i-download"/></svg> 下载 Windows 安装包
             </a>
             <a class="btn btn-border" href="#demo">
@@ -125,7 +125,7 @@
           <p class="hero-subnote">Windows 10/11 x64 · 免装 Node / Python · 默认当前用户安装（无需管理员权限） · NSIS 定制安装器 · 后端生产依赖精简收集</p>
           <div class="hero-metrics" aria-label="核心指标">
             <div><strong>127.0.0.1</strong><span>仅监听本机，零云端托管</span></div>
-            <div><strong>87</strong><span>内置工具 · MCP / 技能生态</span></div>
+            <div><strong>89</strong><span>内置工具 · MCP / 技能生态</span></div>
             <div><strong>7 / 12</strong><span>模型协议 / 内置提供方</span></div>
             <div><strong>MIT</strong><span>完整开源，可审计可贡献</span></div>
           </div>
@@ -140,7 +140,7 @@
               <p class="eyebrow">LIVE WORKSPACE · 与真实客户端同源设计</p>
               <h2 class="demo-title">不是截图，是能用的智能体。</h2>
             </div>
-            <div class="demo-badge"><span class="live-dot"></span> 可交互演示 · 支持计划逐行批注 / 非阻塞提问 / 插话排队 / 一键压缩</div>
+            <div class="demo-badge"><span class="live-dot"></span> 可交互演示 · 支持五大能力 / 计划逐行批注 / 非阻塞提问 / 插话排队 / 一键压缩</div>
           </div>
           <div class="tabbar" role="tablist" aria-label="演示场景">
             <button class="tab on" data-tab="orchestrate" role="tab" aria-selected="true">多智能体编排</button>
@@ -148,6 +148,7 @@
             <button class="tab" data-tab="bots" role="tab" aria-selected="false">Bots 协作</button>
             <button class="tab" data-tab="tools" role="tab" aria-selected="false">工具与审批</button>
             <button class="tab" data-tab="office" role="tab" aria-selected="false">办公交付物</button>
+            <button class="tab" data-tab="creator" role="tab" aria-selected="false">设计创作</button>
             <button class="tab" data-tab="security" role="tab" aria-selected="false">权限与审计</button>
           </div>
 
@@ -172,6 +173,7 @@
                   <button type="button" class="app-side-item" data-scene="tools"><svg width="15" height="15" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M11.4818 5.57813C11.4818 4.45301 11.4807 3.66237 11.4075 3.05908C11.3359 2.46953 11.2024 2.13852 10.9939 1.89441C10.9247 1.81341 10.8493 1.73801 10.7683 1.66882C10.5242 1.46033 10.1932 1.32686 9.60364 1.25525C9.00034 1.18198 8.20974 1.18091 7.0846 1.18091L5.57813 1.18091C4.45301 1.18091 3.66238 1.18198 3.05908 1.25525C2.46953 1.32686 2.13852 1.46033 1.89441 1.66882C1.81341 1.73801 1.73801 1.81341 1.66882 1.89441C1.46033 2.13852 1.32686 2.46953 1.25525 3.05908C1.18198 3.66238 1.18091 4.45301 1.18091 5.57813L1.18091 6.2771C1.18091 7.40218 1.18197 8.19288 1.25525 8.79614C1.32687 9.38553 1.46036 9.71674 1.66882 9.96082C1.73797 10.0417 1.81347 10.1173 1.89441 10.1864C2.13851 10.3948 2.46965 10.5275 3.05908 10.5991C3.66238 10.6724 4.45298 10.6735 5.57813 10.6735L7.0846 10.6735C8.20977 10.6735 9.00033 10.6724 9.60364 10.5991C10.1931 10.5275 10.5242 10.3948 10.7683 10.1864C10.8493 10.1173 10.9247 10.0417 10.9939 9.96082C11.2024 9.71674 11.3358 9.38553 11.4075 8.79614C11.4808 8.19288 11.4818 7.40218 11.4818 6.2771L11.4818 5.57813ZM12.6627 6.2771C12.6627 7.37222 12.6637 8.247 12.5798 8.93799C12.4942 9.64284 12.3133 10.2359 11.8928 10.7282C11.7834 10.8562 11.6637 10.9751 11.5356 11.0845C11.0434 11.5049 10.4511 11.6867 9.74634 11.7723C9.05525 11.8563 8.17999 11.8552 7.0846 11.8552L5.57813 11.8552C4.48273 11.8552 3.60747 11.8563 2.91638 11.7723C2.21157 11.6867 1.61933 11.5049 1.12708 11.0845C0.99901 10.9751 0.879281 10.8562 0.769898 10.7282C0.349454 10.2359 0.168506 9.64284 0.0828864 8.93799C-0.00101964 8.247 4.88512e-07 7.37222 6.47206e-07 6.2771L6.47206e-07 5.57813C6.47206e-07 4.48273 -0.00106163 3.60747 0.0828864 2.91638C0.168502 2.21168 0.349594 1.61928 0.769898 1.12708C0.879302 0.998981 0.998981 0.879302 1.12708 0.769898C1.61928 0.349594 2.21168 0.168502 2.91638 0.0828864C3.60747 -0.00106163 4.48273 6.47206e-07 5.57813 6.47206e-07L7.0846 6.47206e-07C8.17999 6.47206e-07 9.05525 -0.00106163 9.74634 0.0828864C10.451 0.168505 11.0434 0.349587 11.5356 0.769898C11.6637 0.879302 11.7834 0.998981 11.8928 1.12708C12.3131 1.61928 12.4942 2.21169 12.5798 2.91638C12.6638 3.60747 12.6627 4.48273 12.6627 5.57813L12.6627 6.2771Z" fill="currentColor"/><path d="M6.02607 5.50955L6.44306 5.9274L3.84284 8.52762L3.425 8.11063L3.00715 7.69278L4.77253 5.9274L3.00715 4.16202L3.84284 3.32633L6.02607 5.50955Z" fill="currentColor"/><path d="M9.23789 7.35397L9.23789 8.53488L6.96238 8.53488L6.96238 7.35397L9.23789 7.35397Z" fill="currentColor"/></svg><span>MCP 与技能</span></button>
                   <div class="app-side-label">工作区与会话</div>
                   <button type="button" class="app-side-item" data-scene="office"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M9.94076 1.34942C10.7047 0.90231 11.6503 0.902415 12.4143 1.34942C12.7061 1.52015 12.9688 1.79118 13.3104 2.13284C13.6521 2.47448 13.9231 2.73721 14.0939 3.02894C14.5408 3.79294 14.5409 4.73856 14.0939 5.50251C13.9231 5.79415 13.652 6.05704 13.3104 6.39861L6.65932 13.0497C6.28068 13.4284 6.00695 13.7108 5.66543 13.9097C5.32391 14.1085 4.94315 14.2074 4.42705 14.3498L3.24394 14.6761C2.77527 14.8054 2.34538 14.9262 2.00131 14.9684C1.65196 15.0112 1.17964 15.0013 0.810764 14.6325C0.441921 14.2637 0.432107 13.7913 0.47486 13.442C0.517035 13.0979 0.6379 12.668 0.767181 12.1993L1.09352 11.0162C1.23588 10.5001 1.33481 10.1193 1.5336 9.77784C1.7325 9.43632 2.0149 9.1626 2.39355 8.78395L9.04466 2.13284C9.38625 1.79126 9.64911 1.52016 9.94076 1.34942ZM15.5427 14.8398H7.55223L8.96707 13.425H15.5427V14.8398ZM3.39382 9.78422C2.965 10.213 2.84244 10.3436 2.75709 10.49C2.67183 10.6366 2.61862 10.8079 2.45733 11.3925L2.13099 12.5756C2.00183 13.0439 1.92194 13.3419 1.88863 13.5536C2.10041 13.5204 2.39872 13.4416 2.86764 13.3123L4.05075 12.9859C4.63544 12.8246 4.80669 12.7715 4.95323 12.6862C5.09968 12.6008 5.23022 12.4783 5.65905 12.0494L10.721 6.98644L8.45577 4.72121L3.39382 9.78422ZM11.7 2.57079C11.3774 2.38198 10.9777 2.38198 10.6551 2.57079C10.5602 2.62647 10.4487 2.72931 10.0449 3.13311L9.45604 3.72094L11.7213 5.98617L12.3102 5.39833C12.7139 4.99457 12.8168 4.88307 12.8725 4.78818C13.0613 4.46561 13.0612 4.06585 12.8725 3.74326C12.8169 3.64827 12.7146 3.53752 12.3102 3.13311C11.9057 2.72863 11.795 2.6264 11.7 2.57079Z" fill="currentColor"/></svg><span>季度分析报告</span></button>
+                  <button type="button" class="app-side-item" data-scene="creator"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m8 1.6 1.3 4.1 4.1 1.3-4.1 1.3L8 12.4 6.7 8.3 2.6 7l4.1-1.3L8 1.6Z" fill="currentColor"/><path d="m12.6 10.4.6 1.9 1.9.6-1.9.6-.6 1.9-.6-1.9-1.9-.6 1.9-.6.6-1.9Z" fill="currentColor"/></svg><span>发布海报设计</span></button>
                   <button type="button" class="app-side-item" data-scene="tools"><svg width="15" height="15" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M11.4818 5.57813C11.4818 4.45301 11.4807 3.66237 11.4075 3.05908C11.3359 2.46953 11.2024 2.13852 10.9939 1.89441C10.9247 1.81341 10.8493 1.73801 10.7683 1.66882C10.5242 1.46033 10.1932 1.32686 9.60364 1.25525C9.00034 1.18198 8.20974 1.18091 7.0846 1.18091L5.57813 1.18091C4.45301 1.18091 3.66238 1.18198 3.05908 1.25525C2.46953 1.32686 2.13852 1.46033 1.89441 1.66882C1.81341 1.73801 1.73801 1.81341 1.66882 1.89441C1.46033 2.13852 1.32686 2.46953 1.25525 3.05908C1.18198 3.66238 1.18091 4.45301 1.18091 5.57813L1.18091 6.2771C1.18091 7.40218 1.18197 8.19288 1.25525 8.79614C1.32687 9.38553 1.46036 9.71674 1.66882 9.96082C1.73797 10.0417 1.81347 10.1173 1.89441 10.1864C2.13851 10.3948 2.46965 10.5275 3.05908 10.5991C3.66238 10.6724 4.45298 10.6735 5.57813 10.6735L7.0846 10.6735C8.20977 10.6735 9.00033 10.6724 9.60364 10.5991C10.1931 10.5275 10.5242 10.3948 10.7683 10.1864C10.8493 10.1173 10.9247 10.0417 10.9939 9.96082C11.2024 9.71674 11.3358 9.38553 11.4075 8.79614C11.4808 8.19288 11.4818 7.40218 11.4818 6.2771L11.4818 5.57813ZM12.6627 6.2771C12.6627 7.37222 12.6637 8.247 12.5798 8.93799C12.4942 9.64284 12.3133 10.2359 11.8928 10.7282C11.7834 10.8562 11.6637 10.9751 11.5356 11.0845C11.0434 11.5049 10.4511 11.6867 9.74634 11.7723C9.05525 11.8563 8.17999 11.8552 7.0846 11.8552L5.57813 11.8552C4.48273 11.8552 3.60747 11.8563 2.91638 11.7723C2.21157 11.6867 1.61933 11.5049 1.12708 11.0845C0.99901 10.9751 0.879281 10.8562 0.769898 10.7282C0.349454 10.2359 0.168506 9.64284 0.0828864 8.93799C-0.00101964 8.247 4.88512e-07 7.37222 6.47206e-07 6.2771L6.47206e-07 5.57813C6.47206e-07 4.48273 -0.00106163 3.60747 0.0828864 2.91638C0.168502 2.21168 0.349594 1.61928 0.769898 1.12708C0.879302 0.998981 0.998981 0.879302 1.12708 0.769898C1.61928 0.349594 2.21168 0.168502 2.91638 0.0828864C3.60747 -0.00106163 4.48273 6.47206e-07 5.57813 6.47206e-07L7.0846 6.47206e-07C8.17999 6.47206e-07 9.05525 -0.00106163 9.74634 0.0828864C10.451 0.168505 11.0434 0.349587 11.5356 0.769898C11.6637 0.879302 11.7834 0.998981 11.8928 1.12708C12.3131 1.61928 12.4942 2.21169 12.5798 2.91638C12.6638 3.60747 12.6627 4.48273 12.6627 5.57813L12.6627 6.2771Z" fill="currentColor"/><path d="M6.02607 5.50955L6.44306 5.9274L3.84284 8.52762L3.425 8.11063L3.00715 7.69278L4.77253 5.9274L3.00715 4.16202L3.84284 3.32633L6.02607 5.50955Z" fill="currentColor"/><path d="M9.23789 7.35397L9.23789 8.53488L6.96238 8.53488L6.96238 7.35397L9.23789 7.35397Z" fill="currentColor"/></svg><span>数据管道重构</span></button>
                   <button type="button" class="app-side-item" data-scene="security"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path
         d="M8.20554 0.899994L14.7901 3.36857V7.01026C14.7901 12 11.0466 14.2103 8.20554 15.3C5.36446 14.2103 1.62012 12 1.62012 7.01026V3.36857L8.20554 0.899994Z"
@@ -313,7 +315,7 @@
               <div id="demo-overlays"></div>
             </div>
           </div>
-          <p class="stage-foot">演示窗口直接复用真实客户端的 <code>--dsw-*</code> 设计变量、组件 DOM 类名与官方 SVG 图标：三档过程视图（简洁 / 含思考 / 完整过程）、计划预览/编辑/逐行批注三模式审批、非阻塞提问（跳过全部 / 后台作答）、运行中 <code>Enter</code> 排队与 <code>Ctrl+Enter</code> 插话、本轮变更与对话大纲右侧页、<code>.wx-ctx</code> 一键 /compact 和带回退预览的三选回滚均与桌面端一致。</p>
+          <p class="stage-foot">演示窗口直接复用真实客户端的 <code>--dsw-*</code> / <code>--wx-*</code> 设计变量、组件 DOM 类名与官方 SVG 图标：三档过程视图（简洁 / 含思考 / 完整过程）、设计创作五大能力流程、计划预览/编辑/逐行批注三模式审批、非阻塞提问（跳过全部 / 后台作答）、运行中 <code>Enter</code> 排队与 <code>Ctrl+Enter</code> 插话、本轮变更与对话大纲右侧页、<code>.wx-ctx</code> 一键 /compact 和带回退预览的三选回滚均与桌面端一致。</p>
         </div>
       </section>
 
@@ -370,13 +372,13 @@
           </p>
           <div class="cap-grid">
             <article class="cap-card"><span class="cap-idx">01</span><h3>Plan、Goal 与运行中插话</h3><p>计划提案支持预览 / 编辑 Markdown / 逐行批注，可选逐步审阅、自动执行或 Goal 循环（最大 256 轮、Token 预算）；运行中 <code>Enter</code> 排队、<code>Ctrl+Enter</code> 在安全边界插话而不硬打断。</p></article>
-            <article class="cap-card"><span class="cap-idx">02</span><h3>87 个内置工具</h3><p>81 个常规工具 + 6 个 Bot 专属工具：<code>run_command</code> 与持久 PTY、<code>apply_patch</code> 原子补丁、<code>semantic_search</code> 语义索引、Git 快照回退、浏览器 CDP 与 Windows 桌面操作。</p></article>
-            <article class="cap-card"><span class="cap-idx">03</span><h3>MCP、技能与自定义工具</h3><p>MCP <code>stdio</code> / <code>http</code> / <code>sse</code> 三传输与 5 种鉴权（OAuth2 PKCE、设备码等），市场聚合 ModelScope 与 Hugging Face；三层 <code>SKILL.md</code> 与技能市场模板；<code>{{args}}</code> 模板 + <code>$ref:</code> 凭据引用的 HTTP 自定义工具。</p></article>
+            <article class="cap-card"><span class="cap-idx">02</span><h3>89 个内置工具</h3><p>83 个常规工具 + 6 个 Bot 专属工具：<code>run_command</code> 与持久 PTY、<code>apply_patch</code> 原子补丁、<code>semantic_search</code> 语义索引、Git 快照回退、<code>browser_cdp</code> 浏览器自动化与 <code>computer_use</code> Windows 桌面闭环。</p></article>
+            <article class="cap-card"><span class="cap-idx">03</span><h3>MCP、技能与自定义工具</h3><p>MCP <code>stdio</code> / <code>http</code> / <code>sse</code> 三传输与 5 种鉴权（OAuth2 PKCE、设备码等），市场聚合 ModelScope 与 Hugging Face；三层 <code>SKILL.md</code> 与 9 套技能模板（含视觉设计 / 生图 / 办公交付 / 浏览器 / 桌面自动化）；<code>{{args}}</code> 模板 + <code>$ref:</code> 凭据引用的 HTTP 自定义工具。</p></article>
             <article class="cap-card"><span class="cap-idx">04</span><h3>记忆与上下文治理</h3><p>global / workspace / session 三作用域记忆，中文二元词 + 256 维哈希向量混合检索；<code>.wx-ctx</code> 分项用量与一键压缩（<code>/compact</code>），达窗口约 80% 自动压缩并先存检查点。</p></article>
             <article class="cap-card"><span class="cap-idx">05</span><h3>工作流与自动化</h3><p>12 种工作流节点（branch / parallel / foreach / subworkflow…）与 4 套模板，5 位 cron、文件 / 消息 / Webhook 触发；Bots 自动化 24 小时补跑、HMAC-SHA256 Webhook 与 worktree 隔离 Worker。</p></article>
-            <article class="cap-card"><span class="cap-idx">06</span><h3>办公与富预览</h3><p><code>office_write</code> 生成 DOCX / XLSX / CSV / PPTX（10 主题 × 9 版式 × 4 预设），<code>document_ingest</code> 解析 PDF / Office 入知识库、<code>sheet_calc</code> 表格公式、Notebook 与 SVG 图表；右侧 10 类面板含变更审阅与对话大纲。</p></article>
-            <article class="cap-card"><span class="cap-idx">07</span><h3>原生桌面体验</h3><p>Electron 41 原生窗口、系统托盘与单实例唤醒、命令面板 <code>Ctrl+K</code>、工作区文件跳转 <code>Ctrl+P</code>、多窗口与专注模式、全局唤醒 <code>Super+Shift+W</code> 与 <code>electron-updater</code> 一键升级。</p></article>
-            <article class="cap-card"><span class="cap-idx">08</span><h3>治理与可解释性</h3><p>三档访问模式与 <code>local/server/auto</code> 信任层级、参数级 allow/ask/deny 与会话授权回合末清空、PowerShell 编码命令解码扫描、HMAC-SHA256 审计链、三选回滚预览（最近 10 个检查点）与恢复前自动快照备份。</p></article>
+            <article class="cap-card"><span class="cap-idx">06</span><h3>设计、生图与办公交付</h3><p><code>design_render</code> 6 模板 × 6 主题渲染海报 / 社媒卡 / 信息图 / UI 稿（PNG / JPEG / PDF，带溢出自检）；<code>image_generate</code> 复用已配置 LLM 凭据生成配图与参考图编辑；<code>office_write</code> 生成 DOCX / XLSX / CSV / PPTX（10 主题 × 12 版式 × 4 预设，含原生图表与演讲者备注）与 PDF；右侧 10 类面板含交付物、变更审阅与对话大纲。</p></article>
+            <article class="cap-card"><span class="cap-idx">07</span><h3>原生桌面体验</h3><p>Electron 41 原生窗口、系统托盘与单实例唤醒、分类系统通知与免打扰、命令面板 <code>Ctrl+K</code>、工作区文件跳转 <code>Ctrl+P</code>、多窗口与专注模式、全局唤醒 <code>Super+Shift+W</code>，以及带下载进度 / 速度与一键安装的 <code>electron-updater</code> 版本更新。</p></article>
+            <article class="cap-card"><span class="cap-idx">08</span><h3>治理与可解释性</h3><p>三档访问模式与 <code>local/server/auto</code> 信任层级、参数级 allow/ask/deny 与会话授权回合末清空、Rules / Hooks 规则与自定义命令、PowerShell 编码命令解码扫描、HMAC-SHA256 审计链、三选回滚预览（最近 10 个检查点）与恢复前自动快照备份。智能体页 18 个页签，Bots 页 10 个页签。</p></article>
           </div>
         </div>
       </section>
@@ -432,7 +434,7 @@
             <div class="ct-row"><span>数据留在本地，仅监听 <code>127.0.0.1</code></span><span class="yes">✓</span><span class="no">—</span></div>
             <div class="ct-row"><span>单安装包，零外部运行时依赖（无需 Node / Python）</span><span class="yes">✓</span><span class="no">—</span></div>
             <div class="ct-row"><span>7 种模型协议 / 12 家提供方，本机加密凭据</span><span class="yes">✓</span><span>Limited</span></div>
-            <div class="ct-row"><span>87 个内置工具 + MCP / 技能市场 / HTTP 自定义工具</span><span class="yes">✓</span><span>Partial</span></div>
+            <div class="ct-row"><span>89 个内置工具（含设计 / 生图 / 浏览器 / 电脑操作）+ MCP / 技能 / HTTP 自定义工具</span><span class="yes">✓</span><span>Partial</span></div>
             <div class="ct-row"><span>计划逐行批注三模式审批 + Goal 循环 + 运行中插话/排队</span><span class="yes">✓</span><span class="no">—</span></div>
             <div class="ct-row"><span>有身份的 Bots + 工作项看板 + 定时 / 连接器</span><span class="yes">✓</span><span class="no">—</span></div>
             <div class="ct-row"><span>三档权限 + 参数级审批 + 沙箱 + 哈希链审计</span><span class="yes">✓</span><span>Limited</span></div>
@@ -455,9 +457,9 @@
             <details class="faq"><summary>需要预先安装 Node 或 Python 吗？<span class="faq-ic"></span></summary><p>不需要。安装包内置自研后端、Rust 启动器与沙箱辅助进程，双击安装、启动即用，升级就是覆盖安装或应用内一键更新。</p></details>
             <details class="faq"><summary>安装包大、装得慢吗？<span class="faq-ic"></span></summary><p>打包前通过 <code>collect:server</code> 脚本按后端真实生产运行时依赖裁剪 node_modules，并配合 NSIS 压缩与解压策略显著缩小体积；定制安装器默认「仅当前用户」，跳过安装范围选择页、避免 UAC 管理员授权弹窗，并在安装前自动关闭正在运行的 Wexora。</p></details>
             <details class="faq"><summary>卸载会删掉我的会话和密钥吗？<span class="faq-ic"></span></summary><p>不会。卸载只移除程序文件与快捷方式，会话历史、记忆、凭据与工作区文件都保留在你的用户目录，重装后可继续使用。</p></details>
-            <details class="faq"><summary>支持哪些模型与协议？<span class="faq-ic"></span></summary><p>OpenAI Completions / Responses、Anthropic Messages、Ollama、Gemini、Azure OpenAI、AWS Bedrock 共 7 种协议，内置 12 家提供方目录，也支持任意 OpenAI 兼容端点与本地模型。</p></details>
+            <details class="faq"><summary>支持哪些模型与协议？<span class="faq-ic"></span></summary><p>OpenAI Completions / Responses、Anthropic Messages、Ollama、Gemini、Azure OpenAI、AWS Bedrock 共 7 种协议，内置 12 家提供方、32 个目录模型，支持 4 类协议在线发现模型清单，也支持任意 OpenAI 兼容端点与本地模型。</p></details>
             <details class="faq"><summary>工具调用怎么保证安全？<span class="faq-ic"></span></summary><p>默认「工作区内修改」，写 / 执行 / 联网走参数级审批；配合参数级 allow/ask/deny 规则、PowerShell 编码命令扫描、Windows Rust Job Object + CreateRestrictedToken 受限写沙箱，以及 HMAC-SHA256 链式防篡改审计日志。</p></details>
-            <details class="faq"><summary>Bots 和普通 Agent 预设有什么不同？<span class="faq-ic"></span></summary><p>内置 Agent 预设（默认助手 / 规划顾问 / 研究助手 / 工程搭档）是一组提示 / 模型 / 技能 / 权限配置；Bot 有独立身份与 home 目录（<code>SOUL.md</code> / <code>MEMORY.md</code>）、跨会话工作项看板、12 套内置模板、Webhook / Telegram / 飞书（Lark）/ GitHub 连接器、worktree 隔离 Worker，以及定时自动化 24h 补跑，并支持从 OpenClaw / Hermes / OpenBot 导入。</p></details>
+            <details class="faq"><summary>Bots 和普通 Agent 预设有什么不同？<span class="faq-ic"></span></summary><p>内置 5 套 Agent 预设（默认助手 / 规划顾问 / 研究助手 / 工程搭档 / 设计创作）是一组提示 / 模型 / 技能 / 权限配置，做视觉与交付物任务可直接切到「设计创作」；Bot 有独立身份与 home 目录（<code>SOUL.md</code> / <code>MEMORY.md</code>）、跨会话工作项看板、12 套内置模板、Webhook / Telegram / 飞书（Lark）/ GitHub 连接器、worktree 隔离 Worker，以及定时自动化 24h 补跑，并支持从 OpenClaw / Hermes / OpenBot 导入。</p></details>
             <details class="faq"><summary>支持哪些扩展方式？<span class="faq-ic"></span></summary><p>三条开放扩展通道：MCP 服务器（<code>stdio</code> / <code>http</code> / <code>sse</code>，5 种鉴权模式，工具与域名白名单，ModelScope / Hugging Face 市场一键安装）、三层合并的 <code>SKILL.md</code> 技能（用户 / 工作区 / 全局，技能市场模板与版本回滚），以及声明式 HTTP 自定义工具（URL / Header / Body 模板插值与 <code>$ref:</code> 凭据引用）。</p></details>
             <details class="faq"><summary>是免费的吗？<span class="faq-ic"></span></summary><p>是。Wexora 采用 MIT 许可，完全免费且开源；你只需自备所用模型的 API 凭据或本地模型。</p></details>
           </div>
@@ -469,10 +471,10 @@
         <div class="wrap cta-inner">
           <p class="eyebrow">GET WEXORA · FREE &amp; MIT</p>
           <h2 class="cta-title">智能体该在你的机器上，<br />不是别人的服务器上。</h2>
-          <p class="cta-sub" id="dl-version">最新正式版 v0.1.2 · Windows 10 22H2+ x64</p>
+          <p class="cta-sub" id="dl-version">最新正式版 v0.1.3 · Windows 10 22H2+ x64</p>
           <div class="hero-actions">
-            <a id="dl-primary" class="btn btn-white" href="https://github.com/zhanghaonian/wexora/releases/download/v0.1.2/Wexora-Setup-0.1.2.exe">
-              <svg class="ic"><use href="#i-download"/></svg> 下载 Wexora-Setup-0.1.2.exe
+            <a id="dl-primary" class="btn btn-white" href="https://github.com/zhanghaonian/wexora/releases/download/v0.1.3/Wexora-Setup-0.1.3.exe">
+              <svg class="ic"><use href="#i-download"/></svg> 下载 Wexora-Setup-0.1.3.exe
             </a>
             <a class="btn btn-border" href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">
               <svg class="ic"><use href="#i-github"/></svg> Star on GitHub
@@ -504,8 +506,8 @@
     <script>
       /* 下载链接独立引导：不依赖 app.js 是否加载完整；网络异常时也始终保留可用的安装包直链与加速镜像 */
       (function () {
-        var DEFAULT_TAG = 'v0.1.2'
-        var DEFAULT_FILE = 'Wexora-Setup-0.1.2.exe'
+        var DEFAULT_TAG = 'v0.1.3'
+        var DEFAULT_FILE = 'Wexora-Setup-0.1.3.exe'
         var RELEASES = 'https://github.com/zhanghaonian/wexora/releases'
         var API = 'https://api.github.com/repos/zhanghaonian/wexora/releases/latest'
         var current = { tag: DEFAULT_TAG, file: DEFAULT_FILE, url: '', releaseUrl: '', mirrorUrl: '', sizeText: '' }
@@ -607,6 +609,6 @@
         loadFromApi()
       })()
     </script>
-    <script src="./app.js?v=cap4" defer></script>
+    <script src="./app.js?v=cap5" defer></script>
   </body>
 </html>
