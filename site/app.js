@@ -1038,6 +1038,26 @@
         answer: '## Wexora 0.1.5 发布物料已就绪\n\n- **底图**：`image_generate` 自动复用已配置的 LLM 提供方凭据，生成无字玻璃质感底图（1024 × 1536），支持参考图 / 蒙版编辑与透明背景。\n- **社媒卡**：`design_render` 采用 `social-card` × `dark-tech` 模板叠加精确中文标题，输出 PNG + 可编辑 HTML，自带文字截断 / 溢出检测与 1x 预览自检（本次 `warnings: []`）。\n- **发布说明**：`office_write` 以 Chromium 打印生成 4 页 PDF（含页眉与页码），自动进入右侧「交付物」面板；PPTX 现支持 **10 主题 × 12 版式 × 4 预设**，含原生矢量图表与演讲者备注。\n- **闭环校验**：`browser_cdp` 以 `snapshot → ref 操作 → screenshot` 验证页面渲染；`computer_use` 通过 `observe / ui_tree` 校验桌面预览，中文长文本走剪贴板粘贴并自动恢复原剪贴板。\n\n点击对话下方的文件卡片即可在右侧预览，或切到「设计创作」预设直接复用这套工作流。',
         partialAnswer: '底图生成与 `browser_cdp` / `computer_use` 只读校验已完成，但海报或 PDF 写入未获授权，因此**没有生成最终交付文件**。\n\n切回「工作区内修改」并批准 `design_render` / `office_write` 后，即可补齐 PNG + 可编辑 HTML 与 PDF 发布说明。'
       },
+      mcp: {
+        tab: 'mcp',
+        title: 'MCP 与技能 AI 智能搜索',
+        user: '帮我在已配置的 MCP 和技能里找一下能抓取网页内容、并把结果整理成 PDF 的组合，说明命中原因。',
+        snapDuration: 11200,
+        items: [
+          { kind: 'reason', text: '先用 mcpSkills.search 做本地语义排序：中文 bigram + 同义词联想 + 英文拼写容错，按名称 / 标签 / 工具 / 工具说明加权；已配置模型时再做语义再排序并给一句推荐结论，模型不可用自动回退本地联想。' },
+          {
+            kind: 'tool', tool: {
+              name: 'mcpSkills.search', summary: 'query="抓取网页 整理 PDF" · scope=all · mode=ai', bodyKind: 'io', mutating: false,
+              input: '{"query":"抓取网页 整理 PDF","scope":"all","limit":10,"useAI":true}',
+              output: 'mode: ai · tookMs: 284 · model: DeepSeek V3 · 命中 3 项\n1. [mcp] web-fetch-mcp  匹配度 96% · 命中原因：标签命中 / 工具命中 / 同义联想\n   tools: fetch_url, markdown_extract\n2. [skill] office-deliverables  匹配度 91% · 命中原因：说明命中 / 标签命中\n   allowed_tools: office_write (PDF)\n3. [mcp] browser-cdp-mcp  匹配度 83% · 命中原因：工具说明命中 / 模糊匹配\nsummary: 先用 web-fetch-mcp 抓取正文，再用 office-deliverables 技能导出 PDF。',
+              ms: 480
+            }
+          },
+          { kind: 'note', text: '结果面板同时展示匹配度药丸、命中原因与「继续搜索」相关词；无结果时可一键「去市场搜索」联动 ModelScope / Hugging Face 市场。' }
+        ],
+        answer: '## 推荐组合：抓取网页 → 导出 PDF\n\n- **网页抓取**：`web-fetch-mcp`（匹配度 96%，标签/工具命中 + 同义联想），提供 `fetch_url` / `markdown_extract`。\n- **PDF 交付**：`office-deliverables` 技能（匹配度 91%，说明/标签命中），复用 `office_write` 生成 PDF。\n- **兜底方案**：`browser-cdp-mcp`（匹配度 83%）可在需要登录或 JS 渲染时接管页面。\n\n搜索始终先跑本地排序，模型只对候选下标做再排序；URL 查询参数与本机技能路径不会进入模型提示词，未配置模型或超时会自动回退本地联想。',
+        partialAnswer: '本地语义排序已返回候选，但模型语义再排序未启用（未配置模型或超时），已自动回退本地联想结果。\n\n命中原因与匹配度仍然完整展示，可直接选用推荐组合。'
+      },
       security: {
         tab: 'security',
         title: '权限与安全巡检',
@@ -1106,9 +1126,10 @@
   var FLOWS = makeFlows()
 
   var SCENE_CAPTIONS = {
-    orchestrate: '多智能体编排：task_parallel 子智能体钻取子会话、semantic_search 语义检索、write_file 与 office_write 交付，过程组右上角可切三档视图。',
+    orchestrate: '多智能体编排：task_parallel 子智能体钻取子会话、semantic_search 语义检索、write_file 与 office_write 交付，过程组运行中展开、回合结束自动折叠。',
     plan: '计划与目标：非阻塞提问（后台作答/跳过全部）→ 计划预览/编辑/逐行批注 + 逐步/自动/Goal 三模式审批 → 授权范围内落地执行。',
     bots: 'Bots 协作：bot_items 工作项看板、Bot home 制度核对、审批拦截与拒绝降级、im_send 飞书 Webhook 通知。',
+    mcp: 'MCP 与技能 AI 智能搜索：本地语义排序（中文 bigram / 同义词 / 拼写容错）→ 可选模型语义再排序与自动回退，展示匹配度、命中原因与市场联动。',
     tools: '工具与审批：write_file / apply_patch 原子补丁、run_command 终端流、受限令牌写沙箱拦截与三档访问模式。',
     office: '办公交付物：document_ingest 解析入库、sheet_calc 公式、office_write 生成 PPTX / DOCX / PDF 并在右侧预览。',
     creator: '设计创作：image_generate 无字底图 → design_render 叠加中文排版与自检 → office_write PDF → browser_cdp / computer_use 闭环校验。',
@@ -1423,7 +1444,7 @@
   function classifyTool(name) {
     if (name === 'run_command' || name === 'run_interactive' || name === 'job_start') return 'bash'
     if (name === 'read_file' || name === 'stat' || name === 'list_dir' || name === 'view_image' || name === 'web_fetch') return 'read'
-    if (name === 'web_search' || name === 'search_text' || name === 'glob' || name === 'semantic_search' || name === 'memory_search') return 'search'
+    if (name === 'web_search' || name === 'search_text' || name === 'glob' || name === 'semantic_search' || name === 'memory_search' || name === 'mcpSkills.search') return 'search'
     if (name === 'write_file' || name === 'office_write' || name === 'design_render') return 'write'
     if (name === 'edit_file' || name === 'apply_patch' || name === 'notebook_edit') return 'edit'
     if (name === 'notebook_exec' || name === 'notebook_run' || name === 'notebook_open') return 'code'
@@ -3615,6 +3636,7 @@
   function buildDynamicFlow(text) {
     var lower = String(text).toLowerCase()
     if (/@scout|邮件|工单|退款/.test(text)) return FLOWS.bots
+    if (/mcp|技能|智能搜索|找.*工具|搜.*mcp|mcpSkills/i.test(text)) return FLOWS.mcp
     if (/海报|设计|生图|配图|图片|视觉|社媒卡|信息图|ui\s*稿|pdf|浏览器|网页自动化|桌面操作|computer_use|design_render|image_generate/i.test(text)) return FLOWS.creator
     if (/ppt|excel|word|汇报|报告|销售|复盘/.test(text)) return FLOWS.office
     if (/安全|权限|审计|巡检|凭据|加密/.test(text)) return FLOWS.security
@@ -4004,6 +4026,7 @@
       { label: '多智能体并行调研与决策简报', hint: '/agents', run: function () { selectTab('orchestrate') } },
       { label: '计划审批、行批注与 Goal 循环', hint: '/plan', run: function () { selectTab('plan') } },
       { label: 'Bots 工单协作与审批', hint: '/bots', run: function () { selectTab('bots') } },
+      { label: 'MCP 与技能 AI 智能搜索', hint: '/search', run: function () { selectTab('mcp') } },
       { label: '沙箱探针与权限审批', hint: '/sandbox', run: function () { selectTab('tools') } },
       { label: '生成 PPT / Word / PDF 办公交付物', hint: '/office', run: function () { selectTab('office') } },
       { label: '设计创作：生图 / 海报渲染 / PDF / 浏览器校验', hint: '/creator', run: function () { selectTab('creator') } },
@@ -5583,6 +5606,7 @@
         if (sl.indexOf('/plan') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('plan'); return }
         if (sl.indexOf('/agents') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('orchestrate'); return }
         if (sl.indexOf('/bots') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('bots'); return }
+        if (sl.indexOf('/search') === 0 || sl.indexOf('/mcp') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('mcp'); return }
         if (sl.indexOf('/tools') === 0 || sl.indexOf('/sandbox') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('tools'); return }
         if (sl.indexOf('/office') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('office'); return }
         if (sl.indexOf('/creator') === 0 || sl.indexOf('/design') === 0) { input.value = ''; input.style.height = 'auto'; updateSendButton(); selectTab('creator'); return }

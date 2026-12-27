@@ -9,6 +9,8 @@ Run agents on your own machine. 在对话、工作区与 Bots 之间并行调度
 [![Download](https://img.shields.io/badge/下载-Windows%20安装包-ffffff?style=for-the-badge&logo=windows&logoColor=000000)](https://github.com/zhanghaonian/wexora/releases/latest)
 [![Website](https://img.shields.io/badge/官网-宣传页-0a0a0a?style=for-the-badge)](https://zhanghaonian.github.io/wexora/)
 
+官网宣传页（可交互体验智能体）：https://zhanghaonian.github.io/wexora/
+
 ![CI](https://img.shields.io/github/actions/workflow/status/zhanghaonian/wexora/ci.yml?label=CI&logo=github)
 [![Release](https://img.shields.io/github/v/release/zhanghaonian/wexora?label=release)](https://github.com/zhanghaonian/wexora/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/zhanghaonian/wexora/total?label=downloads)](https://github.com/zhanghaonian/wexora/releases)
@@ -31,7 +33,7 @@ Wexora 把对话、工具调用、工作区、MCP、技能与模型管理收进�
 - **一个安装包**：NSIS 定制安装器（默认当前用户安装、无需管理员提权），内置自研后端、Rust 启动器与 `wexora-sandbox` 沙箱进程，无需预装 Node / Python
 - **模型自由**：7 种协议、12 家内置提供方、32 个目录模型，另支持自动发现、本地 Ollama 与任意兼容端点
 - **真实工具链**：89 个静态注册内置工具（普通会话 83 个 + Bots 专属 6 个），外加 MCP 动态工具与声明式 HTTP 自定义工具
-- **可控可回退**：Plan 逐行批注审批、Goal 预算循环、Enter 排队 / Ctrl+Enter 安全边界插话、三档过程视图、按文件审阅变更与范围化回滚
+- **可控可回退**：Plan 逐行批注审批、Goal 预算循环、Enter 排队 / Ctrl+Enter 安全边界插话、运行中展开 / 回合结束自动折叠的过程组、按文件审阅变更与范围化回滚
 - **开源可审计**：MIT 许可，参数级权限审批、Windows 受限令牌沙箱、SSRF 防护与 HMAC-SHA256 哈希链审计随仓库提供
 
 ## Orchestrate agents
@@ -68,8 +70,8 @@ Wexora 把对话、工具调用、工作区、MCP、技能与模型管理收进�
 <details>
 <summary><b>对话交互与桌面工作区</b> — 与宣传页演示完全同源</summary>
 
-- **右侧 10 类面板**：开始（guide）、工作区文件、交付物、终端、浏览器、工具、大纲（Todo 进度 + 提问时间线跳转 + 交付物汇总）、变更（单轮 / 累计净变更范围与接受/撤销）、预览、侧边支线聊天（群聊在 Bots 页面房间中，不在右栏）
-- **侧边栏 3 大页面入口**：「智能体」（16 个页签）、「机器人」（10 个页签）、「MCP 与技能」（3 个页签 + AI 智能搜索）
+- **右侧 12 类面板**：开始（guide）、工作区文件、交付物、终端、浏览器、工具、大纲（Todo 进度 + 提问时间线跳转 + 交付物汇总）、变更（单轮 / 累计净变更范围与接受/撤销）、预览、侧边支线聊天、Bot Home 与群聊房间
+- **侧边栏 3 大页面入口**：「智能体」（18 个页签）、「机器人」（10 个页签）、「MCP 与技能」（3 个页签 + AI 智能搜索）
 - **消息引用与追溯**：`@` 引用最多 12 个会话或 8 个文件；执行轨迹 `trace` / 火焰图 `traceTree`；`needsMe.list` 汇总跨会话待你处理事项
 - **快捷键**：`Ctrl+K` 命令面板、`Ctrl+P` 工作区文件跳转、`Ctrl+Alt+B` 右侧面板、`Ctrl+T` 浏览器、`Ctrl+\`` 终端、`Ctrl+,` 设置、`Super+Shift+W` 全局唤醒；审批卡支持 `1` / `2` 快捷决策
 - **原生桌面能力**：Electron 原生窗口、系统托盘、系统通知、开机自启、`electron-updater` 检查 GitHub Releases 更新；全局 5 套内置 Agent 预设（默认助手 / 规划顾问 / 研究助手 / 工程搭档 / 设计创作）
@@ -175,7 +177,7 @@ npm run dist       # 完整构建 NSIS 安装包（scripts/build-exe.ps1），�
 
 **Bots 能接哪些聊天渠道？** 运行期连接器为 `webhook`、`feishu`、`lark`、`telegram`、`github` 五种，出站 IM 通知工具 `im_send` 额外支持钉钉和企业微信 Webhook。不支持 Gmail 收发或 Slack / Discord 运行期连接器；`email_draft` 只生成本地邮件草稿。
 
-**支持哪些模型？** 7 种协议、12 家内置提供方共 32 个目录模型，并支持 4 类协议在线发现模型清单与本地 Ollama。
+**支持哪些模型？** 7 种协议、12 家内置提供方共 32 个目录模型，全部 7 类协议均支持在线发现模型清单与本地 Ollama。
 
 **是免费的吗？** 是。MIT 许可，完全免费开源；只需自备所用模型的 API 凭据或本地模型。
 
