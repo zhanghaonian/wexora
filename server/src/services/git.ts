@@ -40,6 +40,20 @@ export interface GitRunResult {
 const DEFAULT_TIMEOUT_MS = 30_000
 const DEFAULT_MAX_BUFFER = 8 * 1024 * 1024
 
+/**
+ * Windows 上 `git rev-parse --show-toplevel` 可能返回 8.3 短路径
+ * （`C:/Users/RUNNER~1/...`），而 `os.tmpdir()` 给的是长路径；两者直接
+ * `path.relative` 会得到一串 `..`，git 会报「outside repository」。
+ * 统一先解析成真实长路径再比较。
+ */
+function canonicalPath(value: string): string {
+  try {
+    return fs.realpathSync.native(value)
+  } catch {
+    return path.resolve(value)
+  }
+}
+
 /** 执行一条 git 命令（参数数组，不经 shell）。 */
 export function runGit(args: string[], options: GitRunOptions): Promise<GitRunResult> {
   return new Promise((resolve, reject) => {
@@ -423,8 +437,8 @@ export async function diffTrees(cwd: string, baseTree: string, headTree: string)
 
 /** 读取某棵树里的文件文本（按会话 cwd 相对路径解析；二进制或不存在返回 null）。 */
 export async function readTreeFile(cwd: string, treeOrCommit: string, relPath: string): Promise<string | null> {
-  const root = (await repoRoot(cwd)) ?? cwd
-  const abs = path.resolve(cwd, relPath)
+  const root = canonicalPath((await repoRoot(cwd)) ?? cwd)
+  const abs = path.resolve(canonicalPath(cwd), relPath)
   const relRepo = path.relative(root, abs)
   if (relRepo.length === 0 || relRepo.startsWith('..') || path.isAbsolute(relRepo)) return null
   try {
@@ -476,10 +490,10 @@ export async function restoreWorktreeSnapshot(
   snapshotCommit: string,
   snapshotTree: string,
 ): Promise<RestoreSnapshotResult> {
-  const root = (await repoRoot(cwd)) ?? cwd
+  const root = canonicalPath((await repoRoot(cwd)) ?? cwd)
   const curTree = await writeWorktreeTree(cwd)
   const changes = await diffTrees(cwd, snapshotTree, curTree)
-  const cwdAbs = path.resolve(cwd)
+  const cwdAbs = canonicalPath(cwd)
 
   const assertInsideCwd = (rel: string): string => {
     const abs = path.resolve(cwdAbs, rel)

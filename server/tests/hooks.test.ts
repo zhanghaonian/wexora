@@ -172,7 +172,11 @@ describe('hooks 集成：真实 ToolRegistry 执行链与 RPC', () => {
     setHooksGlobalEnabledProvider(undefined)
     delete process.env.WEXORA_USER_HOOKS_FILE
     clearHookAudit()
-    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    } catch {
+      // Windows 上子进程句柄释放有延迟，清理失败不应把测试判红。
+    }
   })
 
   it('默认全局关闭时钩子不执行；开启后 Pre 退出码 2 拦截工具并返回 HOOK_BLOCKED', async () => {
