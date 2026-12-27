@@ -2,6 +2,19 @@
 
 本文件遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定，版本号与根 `package.json`、`HOST_VERSION` 保持一致。
 
+## [0.1.4] - 2026-12-27
+
+### Changed
+
+- 宣传页内容与内嵌交互智能体全面对齐真实客户端能力（89 个内置工具、83 常规 + 6 Bot 专属、5 大核心能力、`design_render` 6 模板 × 6 主题、`image_generate`、`office_write` PDF 与 PPTX 10 主题 × 12 版式 × 4 预设、`browser_cdp`、`computer_use`、5 套 Agent 预设、18 个智能体页签与 10 个 Bots 页签），并复用真实客户端同源 CSS 变量与组件样式。
+- 内嵌演示新增「设计创作」场景与发布物料全链路流程：底图生成 → 社媒卡设计渲染 → 发布说明 PDF → 浏览器与桌面闭环校验；同步更新能力卡、对比表与 FAQ。
+- 更新安装包版本至 0.1.4，同步宣传页下载直链、版本文案与静态资源缓存参数。
+
+### Fixed
+
+- 修复宣传页调用 `releases/latest` 时旧版本回退覆盖当前版本号与下载直链的问题（新增 `SITE_VERSION` 语义化版本下限保护）。
+- 发布包排除 `server/data` 本机运行期数据（`credentials.json` / `audit.jsonl` / `sessions.json` / `task_center.json`），确保发布包白名单与密钥扫描自检通过。
+
 ## [0.1.3] - 2026-12-26
 
 ### Added
