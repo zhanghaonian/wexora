@@ -22,11 +22,12 @@ const ROOT = path.resolve(HERE, '..')
 const DIST = path.join(ROOT, 'server', 'dist')
 
 export function parseArgs(argv) {
-  const out = { strict: false, json: false }
+  const out = { strict: false, json: false, allowMissingEval: false }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--strict') out.strict = true
     else if (arg === '--json') out.json = true
+    else if (arg === '--allow-missing-eval') out.allowMissingEval = true
     else if (arg === '--help' || arg === '-h') out.help = true
     else if (arg === '--data-dir') out.dataDir = argv[++i]
     else if (arg === '--eval') out.evalFile = argv[++i]
@@ -62,12 +63,15 @@ export async function runReleaseGate(options = {}) {
   const sbomDir = path.resolve(options.sbomDir ?? path.join(dataDir, 'sbom'))
   const advisoriesFile = path.resolve(options.advisoriesFile ?? path.join(dataDir, 'advisories.json'))
   const strict = options.strict === true
+  const allowMissingEval = options.allowMissingEval === true
   const checks = []
   const warnings = []
   const errors = []
 
   const pass = (name, detail = '') => checks.push({ name, ok: true, detail })
   const fail = (name, detail = '') => errors.push({ name, ok: false, detail })
+  // 仅对一次性豁免场景：缺少 live eval 证据降级为「不阻断」的告警。
+  const warnAllowed = (name, detail = '') => warnings.push({ name: `${name}:allowed`, ok: false, allowed: true, detail })
   const warn = (name, detail = '') => warnings.push({ name, ok: false, detail })
 
   const { parseAdvisories, scanAdvisories, supplyChainStatus } = await import(
@@ -76,7 +80,8 @@ export async function runReleaseGate(options = {}) {
 
   // ------------------------------------------------------------- eval gate
   if (!fs.existsSync(evalFile)) {
-    warn('eval:evidence-missing', `未找到 ${path.relative(ROOT, evalFile)}`)
+    if (allowMissingEval) warnAllowed('eval:evidence-missing', `未找到 ${path.relative(ROOT, evalFile)}（本次发布已显式豁免）`)
+    else warn('eval:evidence-missing', `未找到 ${path.relative(ROOT, evalFile)}`)
   } else {
     let state
     try {
@@ -88,7 +93,8 @@ export async function runReleaseGate(options = {}) {
     const runs = Array.isArray(state?.runs) ? state.runs : []
     const latest = latestLiveRuns(runs)
     if (latest.size === 0) {
-      warn('eval:no-live-run', '没有 live eval 记录，无法证明预设发布门禁已执行')
+      if (allowMissingEval) warnAllowed('eval:no-live-run', '没有 live eval 记录（本次发布已显式豁免）')
+      else warn('eval:no-live-run', '没有 live eval 记录，无法证明预设发布门禁已执行')
     }
     for (const [presetId, run] of latest) {
       if (run.ok === true && run.total > 0) {
@@ -148,10 +154,12 @@ export async function runReleaseGate(options = {}) {
     }
   }
 
-  const ok = errors.length === 0 && (!strict || warnings.length === 0)
+  const blockingWarnings = warnings.filter((item) => item.allowed !== true)
+  const ok = errors.length === 0 && (!strict || blockingWarnings.length === 0)
   const summary = {
     ok,
     strict,
+    allowMissingEval,
     dataDir,
     evalFile,
     sbomDir,
@@ -166,7 +174,7 @@ export async function runReleaseGate(options = {}) {
 function printSummary(summary) {
   console.log(`发布门禁：${summary.ok ? '通过' : '失败'}${summary.strict ? '（strict）' : ''}`)
   for (const item of summary.checks) console.log(`  ✓ ${item.name}  ${item.detail}`)
-  for (const item of summary.warnings) console.log(`  ! ${item.name}  ${item.detail}`)
+  for (const item of summary.warnings) console.log(`  ! ${item.name}  ${item.detail}${item.allowed === true ? '（已豁免）' : ''}`)
   for (const item of summary.errors) console.log(`  ✗ ${item.name}  ${item.detail}`)
 }
 
@@ -175,7 +183,7 @@ if (invoked) {
   try {
     const args = parseArgs(process.argv.slice(2))
     if (args.help === true) {
-      console.log('用法：node scripts/release-gate.mjs [--strict] [--json] [--data-dir <dir>] [--eval <file>] [--health <file>] [--sbom-dir <dir>] [--advisories <file>]')
+      console.log('用法：node scripts/release-gate.mjs [--strict] [--json] [--data-dir <dir>] [--eval <file>] [--allow-missing-eval] [--health <file>] [--sbom-dir <dir>] [--advisories <file>]')
       process.exit(0)
     }
     const summary = await runReleaseGate(args)

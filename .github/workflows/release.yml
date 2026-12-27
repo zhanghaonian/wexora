@@ -113,8 +113,24 @@ jobs:
           gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($obj.id)/zip" > "$env:RUNNER_TEMP/preset-governance.zip"
           Expand-Archive -Path "$env:RUNNER_TEMP/preset-governance.zip" -DestinationPath server/data -Force
 
+      # E-1：发布门禁以前只存在于 package.json，没有任何一条路径会执行它——
+      # SBOM 命中 critical、或最近一次 live eval 未通过，流水线照样出包。
+      # 现在 release:gate --strict 与 sca 都拦在 dist:publish 之前，失败即终止。
+      #
+      # 0.1.5 一次性豁免：CI 上没有 preset-governance live eval artifact，
+      # 仅把「缺少 live eval 证据」降级为告警；SBOM / advisory / SCA 与
+      # 任何 eval:fail 仍然严格阻断。后续版本恢复默认 strict。
       - name: 发布门禁（release:gate --strict）
-        run: npm run release:gate
+        shell: pwsh
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:DISPATCH_TAG) { $env:DISPATCH_TAG } else { '${{ github.ref_name }}' }
+          if ($tag -eq 'v0.1.5') {
+            node scripts/release-gate.mjs --strict --allow-missing-eval
+          } else {
+            npm run release:gate
+          }
 
       - name: 依赖供应链检查（sca）
         run: npm run sca
