@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     确保存在代码签名证书 build\wexora-signing.pfx；不存在则生成自签名证书。
 
@@ -26,18 +26,18 @@ Write-Host "[wexora] 生成自签名代码签名证书：$CertPath"
 $rsa = $null
 try {
     $rsa = [System.Security.Cryptography.RSA]::Create(2048)
-    $subject = New-Object System.Security.Cryptography.X509Certificates.X500DistinguishedName("CN=Wexora")
+    $subject = [System.Security.Cryptography.X509Certificates.X500DistinguishedName]::new("CN=Wexora")
     $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
         $subject,
         $rsa,
         [System.Security.Cryptography.HashAlgorithmName]::SHA256,
         [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
     # 代码签名 EKU：1.3.6.1.5.5.7.3.3
-    $oids = New-Object System.Security.Cryptography.OidCollection
-    [void]$oids.Add((New-Object System.Security.Cryptography.Oid("1.3.6.1.5.5.7.3.3")))
-    $eku = New-Object System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension($oids, $false)
+    $oids = [System.Security.Cryptography.OidCollection]::new()
+    [void]$oids.Add([System.Security.Cryptography.Oid]::new("1.3.6.1.5.5.7.3.3"))
+    $eku = [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new($oids, $false)
     [void]$request.CertificateExtensions.Add($eku)
-    $basic = New-Object System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension($false, $false, 0, $true)
+    $basic = [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($false, $false, 0, $true)
     [void]$request.CertificateExtensions.Add($basic)
     $cert = $request.CreateSelfSigned(
         [DateTimeOffset]::Now.AddDays(-1),
