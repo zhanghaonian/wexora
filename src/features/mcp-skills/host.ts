@@ -82,6 +82,57 @@ export interface McpPromptInfo {
   arguments?: Array<{ name: string; required?: boolean }>
 }
 
+// ---------------------------------------------------------------- 智能搜索
+export type McpSkillsSearchScope = 'all' | 'mcp' | 'skill'
+
+export interface McpSkillsSearchInput {
+  query: string
+  scope?: McpSkillsSearchScope
+  locale?: 'zh' | 'en'
+  limit?: number
+  /** 默认 true：配置了模型时做语义再排序，否则自动回退本地。 */
+  useAI?: boolean
+}
+
+export interface McpSkillsSearchHit {
+  kind: 'mcp' | 'skill'
+  id: string
+  name: string
+  description: string
+  note: string
+  category: string
+  tags: string[]
+  target: string
+  enabled: boolean
+  status: string
+  toolCount: number
+  source?: 'directory' | 'file'
+  path?: string
+  /** 0–1，展示为「匹配 92%」。 */
+  score: number
+  reasons: string[]
+  matchedTerms: string[]
+  rankSource?: 'ai' | 'local'
+}
+
+export interface McpSkillsSearchResult {
+  query: string
+  scope: McpSkillsSearchScope
+  mode: 'ai' | 'local'
+  counts: { mcp: number; skill: number }
+  total: number
+  tookMs: number
+  summary: string
+  intent: string
+  related: string[]
+  concepts: string[]
+  results: McpSkillsSearchHit[]
+  model?: string
+  /** ai-unavailable = 没有已登记模型；ai-error = 模型调用 / 解析失败。 */
+  notice?: 'ai-unavailable' | 'ai-error'
+  cached?: boolean
+}
+
 // ------------------------------------------------------------------ 市场目录
 export interface MarketSourceInfo {
   id: string
@@ -260,6 +311,8 @@ export interface McpSkillsHost {
   listMcpResources(id: string): Promise<{ resources: McpResourceInfo[] }>
   /** 详情弹层：`prompts/list`。 */
   listMcpPrompts(id: string): Promise<{ prompts: McpPromptInfo[] }>
+  /** 智能搜索：本地语义排序 + 可选模型增强。 */
+  searchMcpSkills(input: McpSkillsSearchInput): Promise<McpSkillsSearchResult>
   // 市场目录（魔搭社区 / Hugging Face / 内置）。
   listMcpMarket(input?: MarketListInput): Promise<MarketPage<MarketMcpEntry>>
   /** 只读后端缓存（不触发网络）；没有缓存时返回 undefined。 */
@@ -361,6 +414,25 @@ export function buildMcpSkillsHost(call: McpSkillsCall | null): McpSkillsHost {
         | { prompts?: McpPromptInfo[] }
         | undefined
       return { prompts: Array.isArray(value?.prompts) ? value.prompts : [] }
+    },
+    async searchMcpSkills(input) {
+      const value = (await guard()('mcpSkills.search', input)) as McpSkillsSearchResult | undefined
+      if (value === undefined) {
+        return {
+          query: input.query,
+          scope: input.scope ?? 'all',
+          mode: 'local',
+          counts: { mcp: 0, skill: 0 },
+          total: 0,
+          tookMs: 0,
+          summary: '',
+          intent: '',
+          related: [],
+          concepts: [],
+          results: [],
+        }
+      }
+      return value
     },
     async listMcpMarket(input = {}) {
       const value = (await guard()('mcpMarket.list', input)) as MarketPage<MarketMcpEntry> | undefined

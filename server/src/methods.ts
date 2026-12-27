@@ -235,6 +235,13 @@ const DOMAIN_METHOD_MODULES: ReadonlyArray<{
   },
   // tool / toolPermission：工具清单、启用停用与权限档位（读面 + 写面）。
   { key: 'tools', file: './methods/tools.js', exportName: 'registerToolMethods', requires: ['tools'] },
+  // MCP 与技能页的智能搜索：本地语义排序 + 可选模型增强。
+  {
+    key: 'mcpSkillsSearch',
+    file: './methods/mcpSkillsSearch.js',
+    exportName: 'registerMcpSkillsSearchMethods',
+    requires: ['mcp', 'skills', 'llm'],
+  },
   // bot 域（P0）：身份 / home 文件 / Home Chat / SOUL / MEMORY。
   { key: 'bots', file: './methods/bots.js', exportName: 'registerBotMethods', requires: ['bots'] },
   // bot 工作项（P1）：状态机 / 事件 / 评论 / 链接 / Needs you。
@@ -2134,6 +2141,7 @@ export async function registerAllMethods(deps: {
     credentials,
     llm,
     skills,
+    mcp,
     goals,
     memory,
     plans,

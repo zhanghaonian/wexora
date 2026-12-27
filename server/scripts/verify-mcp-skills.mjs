@@ -144,6 +144,69 @@ try {
   check('技能管理增强', false, String(error))
 }
 
+// ---------------------------------------------------------------- 智能搜索
+try {
+  const { localSearch, mergeAiResults, parseAiSearchReply, buildSearchCatalog } = await load(
+    'services/mcpSkillsSearch.js',
+  )
+  const items = [
+    {
+      kind: 'mcp', id: 'mcp-github', name: 'github',
+      description: '操作 GitHub 仓库、Issue 与 Pull Request', note: '', category: '开发',
+      tags: ['transport:stdio', 'git'], tools: ['search_code', 'create_issue'],
+      toolText: 'search_code 在仓库中搜索代码', target: 'npx github-mcp',
+      enabled: true, status: 'ready', toolCount: 2,
+    },
+    {
+      kind: 'skill', id: '/skills/pdf-tools/SKILL.md', name: 'pdf-tools',
+      description: '拆分、合并、提取 PDF 文本并生成摘要', note: '', category: 'SKILL.md',
+      tags: [], tools: [], toolText: '', target: '/skills/pdf-tools/SKILL.md',
+      enabled: true, status: 'ready', toolCount: 0, source: 'directory', path: '/skills/pdf-tools/SKILL.md',
+    },
+  ]
+  const github = localSearch(items, '帮我找能搜索 GitHub 代码的工具', { locale: 'zh' })
+  check('AI 搜索 · 中文同义联想', github.hits[0]?.id === 'mcp-github', JSON.stringify(github.hits.map((hit) => hit.id)))
+  check('AI 搜索 · 命中原因', (github.hits[0]?.reasons.length ?? 0) > 0, JSON.stringify(github.hits[0]?.reasons))
+  const pdf = localSearch(items, '提取 PDF 文本', { locale: 'zh' })
+  check('AI 搜索 · 技能命中', pdf.hits[0]?.id === '/skills/pdf-tools/SKILL.md', JSON.stringify(pdf.hits.map((hit) => hit.id)))
+  const typo = localSearch(items, 'githbu', { locale: 'en' })
+  check('AI 搜索 · 拼写容错', typo.hits[0]?.id === 'mcp-github', JSON.stringify(typo.hits.map((hit) => hit.id)))
+  check('AI 搜索 · 候选清单', buildSearchCatalog(github.catalog, 'zh').includes('search_code'))
+  const parsed = parseAiSearchReply('{"summary":"推荐 github","results":[{"id":"0","score":0.9,"reason":"代码"}]}')
+  check('AI 搜索 · 回复解析', parsed?.hits[0]?.index === 0 && parsed?.summary === '推荐 github', JSON.stringify(parsed))
+  const merged = mergeAiResults(github, parsed, { locale: 'zh', catalog: github.catalog })
+  check('AI 搜索 · 模型合并', merged.results[0]?.id === 'mcp-github' && merged.results[0]?.reasons[0]?.includes('AI 推荐'))
+} catch (error) {
+  check('AI 搜索', false, String(error))
+}
+
+// ---------------------------------------------------------------- 智能搜索 RPC
+try {
+  const { registerMcpSkillsSearchMethods } = await load('methods/mcpSkillsSearch.js')
+  const { dispatch } = await load('rpc/router.js')
+  const register = registerMcpSkillsSearchMethods({
+    mcp: {
+      list: () => [{
+        id: 'mcp-github', name: 'github', transport: 'stdio', command: 'npx', args: ['github-mcp'],
+        url: '', note: '', category: '', enabled: true, status: 'ready', builtin: false,
+        tool_count: 1, tools: [{ name: 'search_code', description: 'search GitHub code' }],
+      }],
+    },
+    skills: { listDirectorySkills: () => [] },
+    llm: { defaultSelection: () => undefined, resolveRoute: () => ({ api: '', baseURL: '', apiKey: undefined }) },
+  })
+  check('AI 搜索 RPC · 注册', register.includes('mcpSkills.search'), JSON.stringify(register))
+  const response = await dispatch('mcpSkills.search', { query: '搜索 GitHub 代码', locale: 'zh' })
+  const value = response?.value
+  check(
+    'AI 搜索 RPC · 本地回退',
+    response?.ok === true && value?.mode === 'local' && value?.results?.[0]?.name === 'github' && value?.notice === 'ai-unavailable',
+    JSON.stringify(response).slice(0, 400),
+  )
+} catch (error) {
+  check('AI 搜索 RPC', false, String(error))
+}
+
 let failed = 0
 for (const item of results) {
   if (!item.ok) failed += 1

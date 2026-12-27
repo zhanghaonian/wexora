@@ -69,7 +69,7 @@ Wexora 把对话、工具调用、工作区、MCP、技能与模型管理收进�
 <summary><b>对话交互与桌面工作区</b> — 与宣传页演示完全同源</summary>
 
 - **右侧 10 类面板**：开始（guide）、工作区文件、交付物、终端、浏览器、工具、大纲（Todo 进度 + 提问时间线跳转 + 交付物汇总）、变更（单轮 / 累计净变更范围与接受/撤销）、预览、侧边支线聊天（群聊在 Bots 页面房间中，不在右栏）
-- **侧边栏 3 大页面入口**：「智能体」（16 个页签）、「机器人」（10 个页签）、「MCP 与技能」（3 个页签）
+- **侧边栏 3 大页面入口**：「智能体」（16 个页签）、「机器人」（10 个页签）、「MCP 与技能」（3 个页签 + AI 智能搜索）
 - **消息引用与追溯**：`@` 引用最多 12 个会话或 8 个文件；执行轨迹 `trace` / 火焰图 `traceTree`；`needsMe.list` 汇总跨会话待你处理事项
 - **快捷键**：`Ctrl+K` 命令面板、`Ctrl+P` 工作区文件跳转、`Ctrl+Alt+B` 右侧面板、`Ctrl+T` 浏览器、`Ctrl+\`` 终端、`Ctrl+,` 设置、`Super+Shift+W` 全局唤醒；审批卡支持 `1` / `2` 快捷决策
 - **原生桌面能力**：Electron 原生窗口、系统托盘、系统通知、开机自启、`electron-updater` 检查 GitHub Releases 更新；全局 5 套内置 Agent 预设（默认助手 / 规划顾问 / 研究助手 / 工程搭档 / 设计创作）
@@ -80,6 +80,7 @@ Wexora 把对话、工具调用、工作区、MCP、技能与模型管理收进�
 <summary><b>MCP、技能与自定义工具</b> — 三层扩展生态（非插件市场）</summary>
 
 - **MCP**：`stdio` / `http`（Streamable HTTP）/ `sse` 三种传输；`none` / `bearer` / `oauth2` / `authorizationCode` / `device` 五种认证（OAuth2 PKCE + 自动刷新）；工具 allowlist、域名 allowlist、roots / sampling / elicitation 支持；市场源接入 ModelScope 与 Hugging Face；工具以 `mcp__<server>__<tool>` 注入会话
+- **AI 智能搜索**：用自然语言搜索本地 MCP 与技能，内置中文 bigram / 同义词 / 拼写容错与「名称 / 标签 / 工具 / 说明」字段加权；检测到已配置模型时再做语义再排序与推荐理由，未配置时自动回退本地联想，不阻断使用
 - **技能（Skills）**：用户层 `data/skills.json`、工作区层 `.alpha/skills/<slug>/SKILL.md`、全局层 `<dataDir>/skills/SKILL.md` 三层优先级合并，最多 8 个常驻且合计不超过 20,000 字符；内置 9 个模板（code-review / daily-report / data-analysis / doc-writing，以及新增的 visual-design / image-creation / office-deliverables / browser-automation / desktop-automation）与 ModelScope / Hugging Face 导入、版本回滚，支持 `skill` 调用与 `skill_capture` 沉淀
 - **自定义 HTTP 工具**：声明式定义接口、参数 schema 与鉴权，URL/Header/Body 支持 `{{args.key}}` 占位与 `$ref:` 凭据库引用（凭据不落明文配置）
 - **预设治理**：`wexora-v2` 配置（14 个配置块），优先级 `workspace > user > builtin`；支持评测集发布门禁与灰度金丝雀回滚。仓库另提供本地 SPDX-2.3 SBOM 生成与校验（`agent-p2:verify` 中的本地供应链核验脚本），与第三方插件安装无关

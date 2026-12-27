@@ -41,6 +41,10 @@ export interface MarketPanelProps {
   onOpenMcpConfig: (entry: MarketMcpEntry) => void
   /** 安装 / 连接成功后通知父组件刷新本地列表。 */
   onChanged: () => void
+  /** 从 AI 搜索结果跳转过来时携带的查询词（市场面板首次挂载时生效）。 */
+  initialQuery?: string
+  /** 跳转过来时优先展示哪个市场（技能搜索跳「技能市场」）。 */
+  initialKind?: 'mcp' | 'skill'
 }
 
 interface MarketState<T> {
@@ -135,20 +139,22 @@ function targetLabel(entry: MarketMcpEntry): string {
 
 const CSS = `
 .wx-market{display:flex;flex-direction:column;gap:12px;min-width:0;height:100%;min-height:0;flex:1}
-.wx-market-tabs{display:flex;align-items:center;gap:2px;border-bottom:1px solid var(--wx-border-l2);flex:none}
-.wx-market-tab{display:inline-flex;align-items:center;gap:6px;height:34px;margin-bottom:-1px;padding:0 12px;border:0;
-  border-bottom:2px solid transparent;background:0 0;color:var(--wx-label-secondary);font:inherit;font-size:13px;
-  line-height:20px;cursor:pointer;transition:color var(--wx-duration-fast) var(--wx-ease-in-out)}
+.wx-market-tabs{display:flex;align-items:center;gap:20px;flex:none}
+.wx-market-tab{display:inline-flex;align-items:center;gap:8px;height:38px;margin-bottom:-1px;padding:0 2px;
+  border:0;border-bottom:2px solid transparent;background:0 0;color:var(--wx-label-tertiary);font:inherit;
+  font-size:15px;font-weight:500;line-height:20px;cursor:pointer;white-space:nowrap}
 .wx-market-tab:hover{color:var(--wx-label-primary)}
-.wx-market-tab[data-active="true"]{color:var(--wx-label-primary);border-bottom-color:var(--wx-label-primary);font-weight:500}
-.wx-market-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0;flex:none}
-.wx-market-sources{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap}
-.wx-market-chip{height:28px;padding:0 10px;border:1px solid var(--wx-border-l2);border-radius:999px;
-  background:var(--wx-bg-layer-3);color:var(--wx-label-secondary);font:inherit;font-size:12px;line-height:26px;
-  cursor:pointer;transition:border-color var(--wx-duration-fast) var(--wx-ease-in-out),color var(--wx-duration-fast) var(--wx-ease-in-out)}
-.wx-market-chip:hover{color:var(--wx-label-primary);border-color:var(--wx-border-l3)}
-.wx-market-chip[data-active="true"]{color:var(--wx-label-primary);border-color:var(--wx-label-primary);
-  background:var(--wx-interactive-bg-hover);font-weight:500}
+.wx-market-tab[data-active="true"]{color:var(--wx-label-primary);border-bottom-color:var(--wx-label-primary)}
+.wx-market-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0;flex:none;margin-top:12px}
+.wx-market-sources{display:inline-flex;align-items:center;gap:1px;padding:2px;border-radius:7px;
+  background:var(--wx-interactive-hover-solid);flex-wrap:wrap}
+.wx-market-chip{height:22px;padding:0 8px;border:0;border-radius:5px;
+  background:0 0;color:var(--wx-label-secondary);font:inherit;font-size:11.5px;line-height:20px;
+  cursor:pointer;white-space:nowrap;transition:background var(--wx-duration-fast) var(--wx-ease-in-out),
+  color var(--wx-duration-fast) var(--wx-ease-in-out)}
+.wx-market-chip:hover{color:var(--wx-label-primary)}
+.wx-market-chip[data-active="true"]{color:var(--wx-label-primary);background:var(--wx-bg-layer-1);
+  font-weight:500;box-shadow:0 1px 2px rgba(0,0,0,.07)}
 .wx-market-toolbar-end{margin-left:auto;display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
 .wx-market-total{font-size:11px;line-height:16px;color:var(--wx-label-caption);font-variant-numeric:tabular-nums}
 .wx-market-refreshing{display:inline-flex;align-items:center;gap:4px;font-size:11px;line-height:16px;
@@ -164,7 +170,7 @@ const CSS = `
   line-height:20px;cursor:pointer}
 .wx-market-note-act:hover{color:var(--wx-label-primary);border-color:var(--wx-border-l3)}
 .wx-market-scroll{flex:1;min-height:0;overflow:auto;padding-bottom:40px;scrollbar-gutter:stable}
-.wx-market-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,360px),1fr));gap:14px;align-content:start}
+.wx-market-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:12px;align-content:start}
 .wx-market-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;font-size:11px;
   line-height:16px;color:var(--wx-label-caption)}
 .wx-market-meta b{font-weight:500;color:var(--wx-label-secondary)}
@@ -573,9 +579,9 @@ function SkillGlyph(): React.ReactNode {
 
 export function MarketPanel(props: MarketPanelProps): React.ReactNode {
   const { t, host } = props
-  const [kind, setKind] = React.useState<'mcp' | 'skill'>('mcp')
+  const [kind, setKind] = React.useState<'mcp' | 'skill'>(props.initialKind ?? 'mcp')
   const [source, setSource] = React.useState('all')
-  const [query, setQuery] = React.useState('')
+  const [query, setQuery] = React.useState(props.initialQuery?.trim() ?? '')
   // 首屏直接从启动预热的 store 里取，避免打开页面先看到骨架屏。
   const [mcp, setMcp] = React.useState<MarketState<MarketMcpEntry>>(() => {
     const cached = getMcpPage('all')
