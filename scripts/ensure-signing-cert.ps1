@@ -44,6 +44,21 @@ try {
         [DateTimeOffset]::Now.AddYears(10))
     $pfxBytes = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $Password)
     [System.IO.File]::WriteAllBytes($CertPath, $pfxBytes)
+    # 发布路径的 afterSign 会要求 Get-AuthenticodeSignature 状态为 Valid；
+    # 自签名证书需要进受信任根。GitHub Actions runner 以管理员运行，可写入
+    # LocalMachine\Root；普通用户机器失败时只告警，交由 trust-wexora-cert.ps1 处理。
+    try {
+        $rootStore = [System.Security.Cryptography.X509Certificates.X509Store]::new(
+            [System.Security.Cryptography.X509Certificates.StoreName]::Root,
+            [System.Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine)
+        $rootStore.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+        $rootStore.Add($cert)
+        $rootStore.Close()
+        Write-Host "[wexora] 自签名证书已加入受信任根（LocalMachine\Root）"
+    }
+    catch {
+        Write-Host "[wexora] 警告：无法加入受信任根：$($_.Exception.Message)"
+    }
 }
 finally {
     if ($rsa -ne $null) { $rsa.Dispose() }
