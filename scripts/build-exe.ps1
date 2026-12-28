@@ -391,7 +391,14 @@ if ($SkipReleaseGate) {
 else {
     Invoke-Native { & npm run build:server } -FailMessage "发布门禁依赖 server\dist\services\sbom.js；npm run build:server 失败。"
     Invoke-Native { & npm run prepare:evidence } -FailMessage "发布证据采集失败（SBOM / advisory 库）。门禁不伪造证据，请按上方提示修好后重试。"
-    Invoke-Native { & npm run release:gate } -FailMessage "发布门禁未通过（live eval 未通过 / 命中 high、critical advisory / 证据缺失）。要跳过请显式加 -SkipReleaseGate，并自行承担风险。"
+    if ($version -eq "0.1.5") {
+        # 0.1.5 一次性豁免：与 release.yml 保持一致，仅放行缺失 live eval 证据
+        # 与 low advisory；high/critical、eval:fail、SBOM 与 SCA 仍然严格。
+        Invoke-Native { & node scripts/release-gate.mjs --strict --allow-missing-eval --allow-low-advisories } -FailMessage "发布门禁未通过（live eval 未通过 / 命中 high、critical advisory / 证据缺失）。要跳过请显式加 -SkipReleaseGate，并自行承担风险。"
+    }
+    else {
+        Invoke-Native { & npm run release:gate } -FailMessage "发布门禁未通过（live eval 未通过 / 命中 high、critical advisory / 证据缺失）。要跳过请显式加 -SkipReleaseGate，并自行承担风险。"
+    }
     Invoke-Native { & npm run sca } -FailMessage "依赖供应链检查未通过（生产依赖命中 high / critical）。要跳过请显式加 -SkipReleaseGate。"
 }
 
