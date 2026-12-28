@@ -219,14 +219,18 @@ function sanitizeSkillName(name: string): string {
  * 立刻出现在「本地技能」页，也会被 `SkillService.scanSkillsDir` 纳入会话。
  * 目标已存在时抛错，避免覆盖用户改过的技能。
  */
-export function writeSkillMarkdown(name: string, markdown: string): SkillDirectoryEntry {
+export function writeSkillMarkdown(
+  name: string,
+  markdown: string,
+  options?: { replace?: boolean },
+): SkillDirectoryEntry {
   const root = ensureRoot()
   const safe = sanitizeSkillName(name)
   if (safe.length === 0 || safe === '.' || safe === '..') throw new Error('技能名称不合法')
   const target = contain(root, safe)
   if (target === null) throw new Error('技能名称不合法')
   const file = path.join(target, 'SKILL.md')
-  if (fs.existsSync(file)) throw new Error(`技能「${name}」已存在`)
+  if (fs.existsSync(file) && options?.replace !== true) throw new Error(`技能「${name}」已存在`)
   fs.mkdirSync(target, { recursive: true })
   fs.writeFileSync(file, markdown, 'utf8')
   const fields = frontmatter(markdown)

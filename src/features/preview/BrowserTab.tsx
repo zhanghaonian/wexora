@@ -350,12 +350,16 @@ export function BrowserTab({ url }: { url?: string }): React.JSX.Element {
     setFailure('')
     const bridge = (
       window as unknown as {
-        wexora?: { serverInfo?: () => Promise<{ browserProxyPort?: number }> }
+        wexora?: {
+          serverInfo?: () => Promise<{ browserProxyPort?: number }>
+          ensureBrowserProxy?: () => Promise<number>
+        }
       }
     ).wexora
     try {
-      const info = await bridge?.serverInfo?.()
-      const port = info?.browserProxyPort ?? 0
+      const port = bridge?.ensureBrowserProxy !== undefined
+        ? await bridge.ensureBrowserProxy()
+        : await bridge?.serverInfo?.().then((info) => info?.browserProxyPort ?? 0) ?? 0
       if (port > 0) {
         setProxy({ url: `http://127.0.0.1:${port}/page?url=${encodeURIComponent(target)}`, html: '' })
         setPhase('loaded')

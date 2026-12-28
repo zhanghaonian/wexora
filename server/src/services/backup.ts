@@ -22,6 +22,12 @@ export function setBackupCredentialRestorer(fn: (() => { failedRefs: string[] })
   credentialRestorer = fn
 }
 
+/** 恢复后通知 MCP 服务热加载 mcp-servers.json，避免内存仍持旧配置。 */
+let mcpReloader: (() => void) | undefined
+export function setBackupMcpReloader(fn: (() => void) | undefined): void {
+  mcpReloader = fn
+}
+
 export interface BackupSummary {
   id: string
   path: string
@@ -248,6 +254,7 @@ export class BackupService {
       }
     }
     restrictSensitive(base)
+    mcpReloader?.()
     // T-9：恢复后清 keyring 缓存并重载凭据；解密失败显式报错（不再静默丢 Key）。
     resetKeyCache()
     if (credentialRestorer !== undefined) {

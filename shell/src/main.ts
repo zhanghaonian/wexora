@@ -444,7 +444,7 @@ async function waitReachable(base: string, timeoutMs: number, intervalMs = 400):
 }
 
 /** 等后端的 /api/health 回 200（自研后端的根路径是 404，不能拿 `/` 探）。 */
-async function waitHealthy(base: string, timeoutMs: number, intervalMs = 300): Promise<boolean> {
+async function waitHealthy(base: string, timeoutMs: number, intervalMs = 60): Promise<boolean> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if ((await probe(`${base}/api/health`, 800)) === 200) return true
@@ -1080,10 +1080,13 @@ function installBranding(webContents: Electron.WebContents, logoUrl: string): vo
  * 作为 data URL 注入脚本可绕开跨源与服务可达性，同时只发一次。
  */
 function brandLogoDataUrl(): string {
-  const logoPath = path.join(ASSET_DIR, 'logo.png')
+  // 预生成的 96x96 PNG（5.6 KB），避免每次启动都解码 2048x2048 原图。
+  const small = path.join(ASSET_DIR, 'logo-96.png')
+  const fallback = path.join(ASSET_DIR, 'logo.png')
   try {
-    if (fs.existsSync(logoPath)) {
-      return nativeImage.createFromPath(logoPath).resize({ width: 96, height: 96 }).toDataURL()
+    if (fs.existsSync(small)) return nativeImage.createFromPath(small).toDataURL()
+    if (fs.existsSync(fallback)) {
+      return nativeImage.createFromPath(fallback).resize({ width: 96, height: 96 }).toDataURL()
     }
   } catch (error) {
     warn(`logo 读取失败：${String(error)}`)
@@ -1375,9 +1378,12 @@ function createWindow(sessionId?: string): void {
     })
   }
 
-  // logo 走 data URL：宿主页面跨源，直接引用本地静态服务的图片加载不出来。
-  const logoRef = brandLogoDataUrl() || `http://127.0.0.1:${localPort}/brand/logo.png`
-  installBranding(createdWindow.webContents, logoRef)
+  // 品牌注入脚本只服务跨源宿主页面（dsh-web）；Wexora 自有前端不需要
+  // 每页注入 MutationObserver 脚本，省掉一次 dom-ready 阻塞与持续开销。
+  if (process.env.WEXORA_USE_DSH_WEB === '1') {
+    const logoRef = brandLogoDataUrl() || `http://127.0.0.1:${localPort}/brand/logo.png`
+    installBranding(createdWindow.webContents, logoRef)
+  }
   watchTitleBarOverlay(createdWindow)
 
   // 外部链接一律交给系统浏览器，不在应用内打开；非 http(s) 协议直接拒绝，
@@ -1410,9 +1416,13 @@ function createWindow(sessionId?: string): void {
 }
 
 function buildTray(): void {
-  const iconPath = path.join(ASSET_DIR, 'logo.png')
+  const small = path.join(ASSET_DIR, 'logo-16.png')
+  const fallback = path.join(ASSET_DIR, 'logo.png')
+  const iconPath = fs.existsSync(small) ? small : fallback
   const image = fs.existsSync(iconPath)
-    ? nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 })
+    ? (fs.existsSync(small)
+        ? nativeImage.createFromPath(small)
+        : nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 }))
     : nativeImage.createEmpty()
   tray = new Tray(image)
   tray.setToolTip('Wexora')
@@ -1598,6 +1608,19 @@ function bindIpc(): void {
     managed: serverProc !== null,
     browserProxyPort: browserProxy?.port ?? 0,
   }))
+  // 内置浏览器反向代理按需启动，不占用冷启动关键路径（仅打开内嵌浏览器时调用）。
+  ipcMain.handle('wexora:ensure-browser-proxy', async () => {
+    if (browserProxy === null) {
+      try {
+        browserProxy = await startBrowserProxy()
+        log(`浏览器代理：http://127.0.0.1:${browserProxy.port}/`)
+      } catch (error) {
+        warn(`浏览器代理启动失败：${String(error)}`)
+        return 0
+      }
+    }
+    return browserProxy.port
+  })
   // 内嵌浏览器局部批注：跨源 iframe 选取脚本执行与区域像素截图。
   registerBrowserControlIpc({ ipcMain, getWindow: () => mainWindow })
   // 启动失败时用户点「重试」：重跑一次后端解析并再次广播。
@@ -1792,19 +1815,15 @@ app.whenReady().then(async () => {
     `execPath=${process.execPath}`,
   )
   bindIpc()
+  // 后端解析与本地静态服务 / 建窗并行：让 ~700ms 的后端冷启动完全重叠在
+  // 窗口创建时间里，用户看到启动页到主界面可用的总耗时显著缩短。
+  void resolveBackendWithNotify()
   // Windows 的「应用 / 编辑」是页面上的按钮 + 主进程 popup，不用系统菜单栏。
   if (process.platform === 'win32') Menu.setApplicationMenu(null)
   // 先起本地服务并建窗：点击 exe 后立刻看到启动页，后端解析放后台并行。
   await startLocalServer()
   log(`本地界面：http://127.0.0.1:${localPort}/`)
-  // 内置浏览器反向代理：独立端口，绕开 XFO / frame-ancestors，同时与
-  // 应用源隔离（代理页不能读写应用的 DOM / /api）。
-  try {
-    browserProxy = await startBrowserProxy()
-    log(`浏览器代理：http://127.0.0.1:${browserProxy.port}/`)
-  } catch (error) {
-    warn(`浏览器代理启动失败：${String(error)}`)
-  }
+  // 内置浏览器反向代理改为按需启动（wexora:ensure-browser-proxy）。
   // 开发态等 Vite 就绪再建窗：concurrently 是并行启动，Electron 往往比 Vite 快，
   // 直接 loadURL 会拿到 ERR_CONNECTION_REFUSED，窗口停在空白页。
   if (devUrl && !(await waitReachable(devUrl, 20_000))) {
@@ -1828,7 +1847,6 @@ app.whenReady().then(async () => {
   initUpdater(() => allOpenWindows(), { log, warn })
   buildTray()
   registerGlobalShortcuts()
-  void resolveBackendWithNotify()
   // 自动检查（启动 60s / 每 4h / 唤醒补查）统一由 initUpdater 内部调度，避免重复定时器并发检查。
 })
 

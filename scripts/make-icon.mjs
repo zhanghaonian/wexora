@@ -28,18 +28,36 @@ const SIZES = [16, 24, 32, 48, 64, 128, 256]
 const PYTHON_CANDIDATES = [
   path.join(ROOT, '.venv', 'Scripts', 'python.exe'),
   path.join(ROOT, '..', 'alpha', '.venv', 'Scripts', 'python.exe'),
+  ...(() => {
+    const base = process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Python') : ''
+    if (base === '' || !fs.existsSync(base)) return []
+    return fs.readdirSync(base)
+      .filter((name) => /^Python\d+$/i.test(name))
+      .map((name) => path.join(base, name, 'python.exe'))
+      .filter((candidate) => fs.existsSync(candidate))
+      .reverse()
+  })(),
+  'python',
+  'python3',
 ]
 
 const PY_SNIPPET = `
+import os
 import sys
 from PIL import Image
 
 src, dst = sys.argv[1], sys.argv[2]
 sizes = [int(s) for s in sys.argv[3].split(",") if s]
+out_dir = os.path.dirname(dst)
 
 with Image.open(src) as image:
     rgba = image.convert("RGBA")
     rgba.save(dst, format="ICO", sizes=[(s, s) for s in sizes])
+    # 预生成小尺寸 PNG：主进程 data URL 与托盘图标不再每次解码 2048x2048 原图。
+    for size in (16, 96):
+        rgba.resize((size, size), Image.Resampling.LANCZOS).save(
+            os.path.join(out_dir, "logo-%d.png" % size), format="PNG", optimize=True
+        )
 
 # 顺带报一下品牌主色（取不透明像素的平均色），供设计 token 对齐检查。
 with Image.open(src) as image:

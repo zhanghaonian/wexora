@@ -25,7 +25,8 @@ import { presetRuntimeIssues, resolvePresetRuntime } from './services/presetRunt
 import type { GoalService } from './services/goals.js'
 import type { SkillService } from './services/skills.js'
 import { deleteSkill, importSkillDirectory, importSkillZip, readSkill, skillsDirectory, writeSkillMarkdown } from './services/skillDir.js'
-import type { McpService } from './services/mcp.js'
+import type { McpAuth, McpService } from './services/mcp.js'
+import { createHash } from 'node:crypto'
 import type { JobService } from './services/jobs.js'
 import type { WorkflowService } from './services/workflows.js'
 import { registerMethods } from './rpc/router.js'
@@ -1430,7 +1431,10 @@ export async function registerAllMethods(deps: {
           tags: entry.tags,
           version: entry.version,
         })
-        const written = writeSkillMarkdown(entry.name, markdown)
+        const name = String(payload?.name ?? entry.name).trim() || entry.name
+        const written = writeSkillMarkdown(name, name === entry.name ? markdown : renameSkillMarkdown(markdown, name), {
+          replace: payload?.replace === true,
+        })
         return {
           skill: {
             id: written.path,
@@ -1450,9 +1454,14 @@ export async function registerAllMethods(deps: {
       // 以前这里直接报「技能正文为空」，用户装上了一个永远用不了的技能；
       // 现在回退到条目自带的说明，至少让技能可见、可被模型按需加载。
       const downloaded = markdown?.trim() ?? ''
+      const fallbackInstruction = [
+        entry.instruction ?? '',
+        entry.description,
+        entry.detailUrl.length > 0 ? `来源：${entry.detailUrl}` : '',
+      ].filter((part) => part.length > 0).join('\n\n')
       const body = downloaded.length > 0
         ? markdown as string
-        : buildSkillMarkdown(entry.name, entry.description, entry.instruction ?? entry.description, {
+        : buildSkillMarkdown(entry.name, entry.description, fallbackInstruction, {
             allowedTools: entry.allowed_tools,
             category: entry.category,
             tags: entry.tags,
@@ -1471,7 +1480,7 @@ export async function registerAllMethods(deps: {
       // 市场正文原样落盘；用户改了安装名时同步改 frontmatter，避免
       // 「本地技能」页显示的名字和目录名对不上。
       const content = name === parsed.name ? body : renameSkillMarkdown(body, name)
-      const written = writeSkillMarkdown(name, content)
+      const written = writeSkillMarkdown(name, content, { replace: payload?.replace === true })
       return {
         skill: {
           id: written.path,
@@ -1595,23 +1604,46 @@ export async function registerAllMethods(deps: {
           issues: ['missing mcp config'],
         })
       }
-      // 需要鉴权 / 必填参数的条目不能直接连：先引导用户去「配置」填好。
-      const required = entry.requiredParams.filter((param) => param.required)
-      if (required.length > 0) {
+      // 保留 SSE：后端 `McpSession.forSse` 已完整实现，降级成 http 会导致握手必然失败。
+      const transport = entry.transport === 'stdio' ? 'stdio' : entry.transport === 'sse' ? 'sse' : 'http'
+      const location = transport === 'stdio' ? 'env' : 'header'
+      const headers: Record<string, string> = { ...entry.headers }
+      const env: Record<string, string> = { ...entry.env }
+      // schema 默认值先落进配置；否则「有默认值的可选参数」也会被当成未填写。
+      for (const param of entry.requiredParams) {
+        if (param.default === undefined || param.default.length === 0) continue
+        const target = param.location === 'env' ? env : param.location === 'header' ? headers : undefined
+        if (target !== undefined && target[param.name] === undefined) target[param.name] = param.default
+      }
+      Object.assign(headers, stringRecord(payload?.headers))
+      Object.assign(env, stringRecord(payload?.env))
+      // 只校验当前传输真正用到的必填参数（之前把 HTTP header 与 stdio env 混在一起误拦截）。
+      const required = entry.requiredParams.filter((param) => param.required && param.location === location)
+      const provided = location === 'env' ? env : headers
+      const providedKeys = new Set(Object.keys(provided).map((key) => key.toLowerCase()))
+      const missing = required.filter((param) => !providedKeys.has(param.name.toLowerCase()))
+      if (missing.length > 0) {
+        const names = missing.map((param) => `${param.name}（${param.location === 'env' ? '环境变量' : '请求头'}）`)
         throw new RpcFailure(
           'bad-request',
-          `该服务需要填写 ${required.map((param) => param.name).join('、')}，请点「配置」填写后再连接`,
-          { issues: ['missing required params'], params: required.map((param) => param.name) },
+          `该服务需要填写 ${names.join('、')}，请点「配置」填写后再连接`,
+          { issues: ['missing required params'], params: missing.map((param) => param.name) },
         )
       }
-      const transport = entry.transport === 'sse' ? 'http' : entry.transport
+      if (transport === 'stdio') assertStdioCommandAvailable(entry.command)
       const name = uniqueMcpName(entry.name, payload?.name, mcp.list().map((item) => item.name))
+      // Bearer token 写入凭据库，mcp-servers.json 只保留引用。
+      const auth = materializeAuthInput(payload?.auth, `${entry.id}:${name}`, credentials)
+      if (auth?.type === 'bearer' && auth.tokenRef !== undefined && credentials.resolve(auth.tokenRef) === undefined) {
+        throw new RpcFailure('bad-request', `凭据引用不存在：${auth.tokenRef}`, {})
+      }
       const server = mcp.create({
         name,
         transport,
         ...(transport === 'stdio'
-          ? { command: entry.command, args: entry.args, env: entry.env }
-          : { url: entry.url, headers: entry.headers }),
+          ? { command: entry.command, args: entry.args, env }
+          : { url: entry.url, headers }),
+        ...(auth === undefined ? {} : { auth }),
         note: `来自${entry.source === 'modelscope' ? '魔搭社区' : 'Hugging Face'} · ${entry.id}`,
         category: entry.category,
       })
@@ -1623,8 +1655,17 @@ export async function registerAllMethods(deps: {
     },
     'mcp.list': async () => ({ servers: mcp.list() }),
     'mcp.get': async (payload) => mcp.get(String(payload?.id ?? '')),
-    'mcp.create': async (payload) => mcp.create(payload ?? {}),
-    'mcp.update': async (payload) => mcp.update(String(payload?.id ?? ''), payload?.patch ?? {}),
+    'mcp.create': async (payload) => {
+      const input = payload ?? {}
+      const auth = materializeAuthInput(input.auth, `${input.name ?? ''}:${Date.now()}:${Math.random()}`, credentials)
+      return mcp.create({ ...input, ...(auth === undefined ? {} : { auth }) })
+    },
+    'mcp.update': async (payload) => {
+      const id = String(payload?.id ?? '')
+      const patch = payload?.patch ?? {}
+      const auth = materializeAuthInput(patch.auth, `${id}:${Date.now()}`, credentials)
+      return mcp.update(id, { ...patch, ...(auth === undefined ? {} : { auth }) })
+    },
     'mcp.remove': async (payload) => mcp.remove(String(payload?.id ?? '')),
     'mcp.test': async (payload) => mcp.test(String(payload?.id ?? '')),
     'mcp.refresh': async (payload) => mcp.refresh(String(payload?.id ?? '')),
@@ -2201,6 +2242,65 @@ function uniqueMcpName(base: string, requested: unknown, existing: string[]): st
     if (!used.has(candidate.toLowerCase())) return candidate
   }
   return `${fallback}-${Date.now().toString(36)}`
+}
+
+function stringRecord(value: unknown): Record<string, string> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+  const out: Record<string, string> = {}
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof item === 'string' && item.trim().length > 0) out[key] = item.trim()
+  }
+  return out
+}
+
+/** Bearer 明文令牌只写凭据库，MCP 配置里只留 tokenRef。 */
+function materializeAuthInput(raw: unknown, refSeed: string, creds: CredentialsService): McpAuth | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const auth = raw as { type?: unknown; token?: unknown; tokenRef?: unknown }
+  if (auth.type !== 'bearer') return undefined
+  const token = typeof auth.token === 'string' ? auth.token.trim() : ''
+  if (token.length > 0) {
+    const ref = `WEXORA_MCP_${createHash('sha1').update(refSeed).digest('hex').slice(0, 12).toUpperCase()}`
+    creds.set(ref, token)
+    return { type: 'bearer', tokenRef: ref }
+  }
+  return typeof auth.tokenRef === 'string' && auth.tokenRef.length > 0
+    ? { type: 'bearer', tokenRef: auth.tokenRef }
+    : undefined
+}
+
+/** stdio 市场条目依赖本机运行时（uvx / npx / python 等）；连接前给出可操作提示。 */
+function assertStdioCommandAvailable(command: string): void {
+  const trimmed = command.trim()
+  if (trimmed.length === 0) {
+    throw new RpcFailure('bad-request', '该市场条目缺少启动命令，请点「配置」手动填写', { issues: ['missing command'] })
+  }
+  if (path.isAbsolute(trimmed)) {
+    if (fs.existsSync(trimmed)) return
+    throw new RpcFailure('bad-request', `启动命令不存在：${trimmed}，请点「配置」修改`, { issues: ['command not found'] })
+  }
+  const exts = process.platform === 'win32'
+    ? (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').map((item) => item.toLowerCase())
+    : ['']
+  const candidates = process.platform === 'win32' && path.extname(trimmed).length === 0
+    ? exts.map((ext) => `${trimmed}${ext}`)
+    : [trimmed]
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    if (dir.length === 0) continue
+    for (const candidate of candidates) {
+      try {
+        fs.accessSync(path.join(dir, candidate), fs.constants.X_OK)
+        return
+      } catch {
+        /* 继续找下一个路径 */
+      }
+    }
+  }
+  throw new RpcFailure(
+    'bad-request',
+    `本机 PATH 中未找到「${trimmed}」。请安装对应运行时（如 uv / Node.js / Python）后重启 Wexora，或点「配置」改用可用的启动命令 / HTTP 地址。`,
+    { issues: ['command not found'], command: trimmed },
+  )
 }
 
 /** 内置技能 → 可落盘的 SKILL.md（frontmatter + 正文）。 */

@@ -11,7 +11,7 @@
  * 退回 `fetch(location.origin + '/api/<method>')`（浏览器 dev 模式）。
  */
 
-export type McpTransport = 'stdio' | 'http'
+export type McpTransport = 'stdio' | 'http' | 'sse'
 
 /** 与 `server/src/services/mcp.ts` 的 `McpServerView` 同形。 */
 export interface McpServerView {
@@ -36,6 +36,9 @@ export interface McpServerView {
   created_at: number
   updated_at: number
   tool_count: number
+  /** 仅前端表单预填用：市场条目所需参数与位置。 */
+  requiredParams?: MarketParam[]
+  auth?: McpAuthInput
 }
 
 export interface McpToolInfo {
@@ -88,9 +91,11 @@ export type McpSkillsSearchScope = 'all' | 'mcp' | 'skill'
 export interface McpSkillsSearchInput {
   query: string
   scope?: McpSkillsSearchScope
+  /** 市场来源过滤；默认 all（魔搭 + Hugging Face + 内置技能）。 */
+  source?: 'all' | 'modelscope' | 'huggingface' | 'builtin'
   locale?: 'zh' | 'en'
   limit?: number
-  /** 默认 true：配置了模型时做语义再排序，否则自动回退本地。 */
+  /** 默认 true：配置了模型时做语义再排序，否则自动回退市场词面排序。 */
   useAI?: boolean
 }
 
@@ -108,6 +113,13 @@ export interface McpSkillsSearchHit {
   toolCount: number
   source?: 'directory' | 'file'
   path?: string
+  /** 市场来源与操作元数据：AI 搜索的结果始终来自市场。 */
+  marketSource?: string
+  detailUrl?: string
+  connectable?: boolean
+  installable?: boolean
+  stars?: number
+  marketEntry?: MarketMcpEntry | MarketSkillEntry
   /** 0–1，展示为「匹配 92%」。 */
   score: number
   reasons: string[]
@@ -118,6 +130,7 @@ export interface McpSkillsSearchHit {
 export interface McpSkillsSearchResult {
   query: string
   scope: McpSkillsSearchScope
+  source?: string
   mode: 'ai' | 'local'
   counts: { mcp: number; skill: number }
   total: number
@@ -128,8 +141,8 @@ export interface McpSkillsSearchResult {
   concepts: string[]
   results: McpSkillsSearchHit[]
   model?: string
-  /** ai-unavailable = 没有已登记模型；ai-error = 模型调用 / 解析失败。 */
-  notice?: 'ai-unavailable' | 'ai-error'
+  /** ai-unavailable = 无模型；ai-error = 模型失败；market-partial / market-error = 市场源部分或整体失败。 */
+  notice?: 'ai-unavailable' | 'ai-error' | 'market-partial' | 'market-error'
   cached?: boolean
 }
 
@@ -153,6 +166,7 @@ export interface MarketParam {
   description: string
   required: boolean
   location: string
+  default?: string
 }
 
 export interface MarketMcpEntry {
@@ -233,16 +247,32 @@ export interface MarketListInput {
   pageSize?: number
 }
 
+export interface McpAuthInput {
+  type: 'none' | 'bearer' | 'oauth2' | 'authorizationCode' | 'device'
+  token?: string
+  tokenRef?: string
+  tokenUrl?: string
+  clientId?: string
+  clientSecret?: string
+  authorizationUrl?: string
+  deviceAuthorizationUrl?: string
+  scopes?: string[]
+}
+
 export interface MarketConnectInput {
   source: string
   id: string
   name?: string
+  headers?: Record<string, string>
+  env?: Record<string, string>
+  auth?: McpAuthInput
 }
 
 export interface MarketInstallInput {
   source?: string
   id: string
   name?: string
+  replace?: boolean
 }
 
 /** 一次 RPC 调用：`method` 是 `mcp.*` / `skillDir.*` 的 wire 名。 */
@@ -311,7 +341,7 @@ export interface McpSkillsHost {
   listMcpResources(id: string): Promise<{ resources: McpResourceInfo[] }>
   /** 详情弹层：`prompts/list`。 */
   listMcpPrompts(id: string): Promise<{ prompts: McpPromptInfo[] }>
-  /** 智能搜索：本地语义排序 + 可选模型增强。 */
+  /** 智能搜索：只搜市场（魔搭 / Hugging Face / 内置技能）+ 可选模型语义重排。 */
   searchMcpSkills(input: McpSkillsSearchInput): Promise<McpSkillsSearchResult>
   // 市场目录（魔搭社区 / Hugging Face / 内置）。
   listMcpMarket(input?: MarketListInput): Promise<MarketPage<MarketMcpEntry>>
@@ -344,6 +374,7 @@ export interface McpCreateInput {
   url?: string
   env?: Record<string, string>
   headers?: Record<string, string>
+  auth?: McpAuthInput
   enabled?: boolean
   note?: string
   /** 工具级 allowlist：空数组 = 允许全部；非空 = 只注册列表内的工具。 */
@@ -358,6 +389,7 @@ export interface McpUpdatePatch {
   url?: string
   env?: Record<string, string>
   headers?: Record<string, string>
+  auth?: McpAuthInput
   enabled?: boolean
   note?: string
   allowedTools?: string[]

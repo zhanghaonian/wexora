@@ -27,10 +27,9 @@ import type { AgentPresetConfig } from './services/agentPresetSchema.js'
 import { GoalService, setGoalSessionEventSink } from './services/goals.js'
 import { SkillService } from './services/skills.js'
 import { McpService } from './services/mcp.js'
-import { warmMarketCache } from './services/marketCatalog.js'
 import { SubagentService } from './services/subagents.js'
 import { customToolDefinitions, setCustomToolCredentials, setCustomToolRegistrySync } from './services/customTools.js'
-import { setBackupCredentialRestorer } from './services/backup.js'
+import { setBackupCredentialRestorer, setBackupMcpReloader } from './services/backup.js'
 import { runOrchestration } from './services/orchestrator.js'
 import { SchedulerService } from './services/scheduler.js'
 import { TriggerService } from './services/triggers.js'
@@ -487,8 +486,11 @@ async function main(): Promise<void> {
   // registryRef 提前声明：MCP 工具面变化时要重新注册到 agent 工具表。
   let registryRef!: ToolRegistry
   const mcp = new McpService(() => {
-    void registryRef?.registerMcpTools()
+    void registryRef?.registerMcpTools().catch((error) => {
+      console.warn('[wexora-server] MCP 工具面注册失败：', error)
+    })
   }, credentials)
+  setBackupMcpReloader(() => mcp.reload())
   startupProfiler.mark('mcp:loaded')
   // P2-10：MCP sampling —— 服务器借用当前会话的模型补全。
   // 用会话选中的模型；没选模型时明确报错，不静默降级到默认模型。
@@ -800,7 +802,9 @@ async function main(): Promise<void> {
   })
   triggers.start()
   startupProfiler.mark('triggers:started')
-  void registry.registerMcpTools().catch(() => undefined)
+  void registry.registerMcpTools().catch((error) => {
+    console.warn('[wexora-server] 初始 MCP 工具注册失败：', error)
+  })
   // 任务板与问答：todo_write / ask_user_question。
   // register 内部会 allowTool（两者都无需审批）。
   registry.register(TODO_TOOL)
@@ -4919,15 +4923,16 @@ async function main(): Promise<void> {
     )
     console.log(`[wexora-server] 监听 http://${host}:${port}`)
     console.log(`[wexora-server] 工具：${registry.list().length} 个（含 MCP）`)
-    // 市场预热：启动后后台拉魔搭首屏，用户打开「MCP 与技能」时直接命中缓存。
-    if (process.env.WEXORA_SKIP_MARKET_WARMUP !== '1') setTimeout(() => warmMarketCache(), 800).unref()
+    // 市场改为按需加载（打开「MCP 与技能」页才请求），避免冷启动抢占带宽与 CPU。
+    // 后台探测上次握手失败 / 工具清单为空的 MCP 服务器，让市场连接重启后自动生效。
+    setTimeout(() => mcp.probeUninitialized(), 1200).unref()
   })
 
   const shutdown = (signal: string): void => {
     console.log(`[wexora-server] 收到 ${signal}，关闭中…`)
     closeBrowser()
-    void mcp.closeAll()
-    void jobs.shutdown()
+    void mcp.closeAll().catch(() => undefined)
+    void jobs.shutdown().catch(() => undefined)
     scheduler.stop()
     triggers.stop()
     advisorySync.stop()

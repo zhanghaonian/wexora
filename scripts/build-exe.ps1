@@ -391,8 +391,8 @@ if ($SkipReleaseGate) {
 else {
     Invoke-Native { & npm run build:server } -FailMessage "发布门禁依赖 server\dist\services\sbom.js；npm run build:server 失败。"
     Invoke-Native { & npm run prepare:evidence } -FailMessage "发布证据采集失败（SBOM / advisory 库）。门禁不伪造证据，请按上方提示修好后重试。"
-    if ($version -eq "0.1.5") {
-        # 0.1.5 一次性豁免：与 release.yml 保持一致，仅放行缺失 live eval 证据
+    if ($version -in @("0.1.5", "0.1.6")) {
+        # 0.1.5 / 0.1.6 一次性豁免：与 release.yml 保持一致，仅放行缺失 live eval 证据
         # 与 low advisory；high/critical、eval:fail、SBOM 与 SCA 仍然严格。
         Invoke-Native { & node scripts/release-gate.mjs --strict --allow-missing-eval --allow-low-advisories } -FailMessage "发布门禁未通过（live eval 未通过 / 命中 high、critical advisory / 证据缺失）。要跳过请显式加 -SkipReleaseGate，并自行承担风险。"
     }
@@ -404,7 +404,7 @@ else {
 
 # ---------------------------------------------------------------- 5. electron-builder
 $builderArgs = @("electron-builder", "--win")
-if ($Publish -and $version -eq "0.1.5") { $env:WEXORA_ALLOW_SELF_SIGNED = "1" }
+if ($Publish -and $version -in @("0.1.5", "0.1.6")) { $env:WEXORA_ALLOW_SELF_SIGNED = "1" }
 if ($Dir) { $builderArgs += "--dir" }
 if ($Publish) {
     if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN) -and [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {

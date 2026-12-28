@@ -17,7 +17,7 @@ BrandingText "Wexora · 抵达未至之境"
 !ifndef BUILD_UNINSTALLER
   ; ---- 欢迎页（不用 _3LINES，正文保留完整 130u 高度，避免换行截断） ----
   !define MUI_WELCOMEPAGE_TITLE "欢迎使用 Wexora"
-  !define MUI_WELCOMEPAGE_TEXT "抵达未至之境 · 本地优先的智能体工作台。$\r$\n$\r$\n• 数据留在本机，服务仅监听 127.0.0.1$\r$\n• 内置后端与 Rust 沙箱，免装 Node / Python$\r$\n• 80+ 工具、7 种协议、有身份的 Bots$\r$\n$\r$\n点击「下一步」开始安装。"
+  !define MUI_WELCOMEPAGE_TEXT "抵达未至之境 · 本地优先的智能体工作台。$\r$\n$\r$\n• 本地优先 · 数据在本机，服务仅监听 127.0.0.1$\r$\n• 7 种协议 · 12 家提供方，内置后端免装 Node / Python$\r$\n• 80+ 工具 · 智能体 Bots 与三档权限沙箱$\r$\n$\r$\n点击「下一步」开始安装。"
 
   ; ---- 目录页 ----
   !define MUI_DIRECTORYPAGE_TEXT_TOP "选择 Wexora 的安装位置。会话、凭据、技能与记忆仍保存在你的用户目录，升级与卸载都不会被覆盖。"
@@ -26,22 +26,15 @@ BrandingText "Wexora · 抵达未至之境"
   ; ---- 安装进度页 ----
   !define MUI_INSTFILESPAGE_FINISHHEADER_TEXT "安装完成"
   !define MUI_INSTFILESPAGE_ABORTHEADER_TEXT "安装已中止"
+  !define MUI_INSTFILESPAGE_PROGRESSBAR "colored"
 
-  ; ---- 完成页（MUI_FINISHPAGE_TEXT_LARGE 把正文高度扩到 60u，容纳说明 + 两个勾选项 + 链接） ----
+  ; ---- 完成页：只保留「立即启动」+ 一个官网入口，去掉重复的指南勾选项 ----
   !define MUI_FINISHPAGE_TITLE "Wexora 已就绪"
-  !define MUI_FINISHPAGE_TEXT_LARGE
   !define MUI_FINISHPAGE_TEXT "本地优先的智能体工作台已安装完成。$\r$\nMIT 开源 · 免费使用 · 无需注册账号"
   !define MUI_FINISHPAGE_RUN_TEXT "立即启动 Wexora"
-  !define MUI_FINISHPAGE_SHOWREADME "查看在线使用指南"
-  !define MUI_FINISHPAGE_SHOWREADME_FUNCTION OpenWexoraGuide
-  !define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
   !define MUI_FINISHPAGE_LINK "访问官网与更新动态"
   !define MUI_FINISHPAGE_LINK_LOCATION "https://zhanghaonian.github.io/wexora/"
   !define MUI_FINISHPAGE_LINK_COLOR "4176e6"
-
-  Function OpenWexoraGuide
-    ExecShell open "https://zhanghaonian.github.io/wexora/#demo"
-  FunctionEnd
 !else
   ; ---- 卸载向导 ----
   !define MUI_UNWELCOMEPAGE_TITLE "卸载 Wexora"
@@ -73,12 +66,12 @@ BrandingText "Wexora · 抵达未至之境"
   ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $R8
   ${If} $R8 == 0
     !ifdef BUILD_UNINSTALLER
-      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "检测到 Wexora 正在运行。$\r$\n$\r$\n点击「确定」自动关闭它并继续卸载；点击「取消」退出卸载程序。" /SD IDOK IDOK close_wexora
+      MessageBox MB_OKCANCEL|MB_ICONINFORMATION "检测到 Wexora 正在运行。$\r$\n$\r$\n点击「确定」自动关闭它并继续卸载；点击「取消」退出卸载程序。" /SD IDOK IDOK close_wexora
       Pop $R9
       Pop $R8
       Quit
     !else
-      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "检测到 Wexora 正在运行。$\r$\n$\r$\n点击「确定」自动关闭它并继续安装；点击「取消」退出安装程序。" /SD IDOK IDOK close_wexora
+      MessageBox MB_OKCANCEL|MB_ICONINFORMATION "检测到 Wexora 正在运行。$\r$\n$\r$\n点击「确定」自动关闭它并继续安装；点击「取消」退出安装程序。" /SD IDOK IDOK close_wexora
       Pop $R9
       Pop $R8
       Quit
@@ -99,7 +92,7 @@ BrandingText "Wexora · 抵达未至之境"
       ${EndIf}
       Sleep 400
       ${If} $R9 > 12
-        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Wexora 进程仍未完全退出，请手动关闭后点击「重试」。" /SD IDRETRY IDRETRY close_retry
+        MessageBox MB_RETRYCANCEL|MB_ICONINFORMATION "Wexora 进程仍未完全退出，请手动关闭后点击「重试」。" /SD IDRETRY IDRETRY close_retry
         Pop $R9
         Pop $R8
         Quit

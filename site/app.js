@@ -13,11 +13,11 @@
 (function () {
   'use strict'
 
-  var API = 'https://api.github.com/repos/zhanghaonian/wexora/releases/latest'
-  var SITE_VERSION = '0.1.5'
-  var REPO = 'https://github.com/zhanghaonian/wexora'
+  var API = 'https://api.gitcode.com/api/v5/repos/usctgf/wexora/releases'
+  var SITE_VERSION = '0.1.6'
+  var REPO = 'https://gitcode.com/usctgf/wexora'
   var RELEASES = REPO + '/releases'
-  var ACTIONS = REPO + '/actions'
+  var ACTIONS = REPO + '/pipelines'
   var THEME_KEY = 'wexora-site-theme'
   var APP_THEME_KEY = 'wexora-site-app-theme'
 
@@ -972,8 +972,8 @@
       },
       creator: {
         tab: 'creator',
-        title: 'Wexora 0.1.5 发布海报与配套物料',
-        user: '用「设计创作」预设做一套 Wexora 0.1.5 发布物料：先生成一张无字玻璃质感底图，再用 design_render 叠加中文标题输出社媒卡 PNG 与可编辑 HTML，把发布说明导出成 PDF，最后用 browser_cdp 与 computer_use 校验预览效果。',
+        title: 'Wexora 0.1.6 发布海报与配套物料',
+        user: '用「设计创作」预设做一套 Wexora 0.1.6 发布物料：先生成一张无字玻璃质感底图，再用 design_render 叠加中文标题输出社媒卡 PNG 与可编辑 HTML，把发布说明导出成 PDF，最后用 browser_cdp 与 computer_use 校验预览效果。',
         snapDuration: 21200,
         items: [
           { kind: 'reason', text: '按「设计创作」专项能力工作流分工：带中文排版的海报与 UI 稿交给 design_render（6 模板 × 6 主题，HTML/Chromium 精确排版并自检文字截断）；无字质感底图交给 image_generate（自动复用已配置的 LLM 提供方凭据，支持 OpenAI Images / Gemini 与参考图编辑）；PDF 发布说明交给 office_write；本地预览与桌面校验用 browser_cdp 和 computer_use。' },
@@ -985,7 +985,7 @@
               produces: {
                 path: 'output/wexora-launch-bg.png', size: 1843200, previewType: 'image',
                 desc: '1024 × 1536 · 无字玻璃质感底图',
-                text: 'Wexora 0.1.5 · 无字玻璃质感底图（1024 × 1536）\n\n用于 design_render 叠加精确中文标题与信息层级。'
+                text: 'Wexora 0.1.6 · 无字玻璃质感底图（1024 × 1536）\n\n用于 design_render 叠加精确中文标题与信息层级。'
               },
               ms: 760
             }
@@ -993,12 +993,12 @@
           {
             kind: 'tool', tool: {
               name: 'design_render', summary: 'social-card · dark-tech · 输出 PNG + 可编辑 HTML', bodyKind: 'io', mutating: true,
-              input: '{"template":"social-card","theme":"dark-tech","format":"png","scale":2,"items":[{"title":"抵达未至之境","text":"Wexora 0.1.5 · 89 个内置工具，全部跑在本机"}]}',
-              output: '已渲染 output/wexora-0.1.5-social-card.png（2160 × 2880，scale=2）并保留同名可编辑 HTML。\n溢出检测 warnings: [] · 回传 1x 预览自检通过，无文字截断。',
+              input: '{"template":"social-card","theme":"dark-tech","format":"png","scale":2,"items":[{"title":"抵达未至之境","text":"Wexora 0.1.6 · 89 个内置工具，全部跑在本机"}]}',
+              output: '已渲染 output/wexora-0.1.6-social-card.png（2160 × 2880，scale=2）并保留同名可编辑 HTML。\n溢出检测 warnings: [] · 回传 1x 预览自检通过，无文字截断。',
               produces: {
-                path: 'output/wexora-0.1.5-social-card.png', size: 2418680, previewType: 'image',
+                path: 'output/wexora-0.1.6-social-card.png', size: 2418680, previewType: 'image',
                 desc: '社媒卡 · dark-tech · 2160 × 2880 · PNG + HTML',
-                text: 'Wexora 0.1.5\n抵达未至之境\n\n89 内置工具 · 5 大智能体能力\n设计渲染 / 生图 / 办公文件 / 浏览器自动化 / 电脑操作\n127.0.0.1 only · MIT 开源'
+                text: 'Wexora 0.1.6\n抵达未至之境\n\n89 内置工具 · 5 大智能体能力\n设计渲染 / 生图 / 办公文件 / 浏览器自动化 / 电脑操作\n127.0.0.1 only · MIT 开源'
               },
               rejectNote: '视觉渲染写入未获放行，已保留排版参数与自检结果，未生成 PNG / HTML 文件。',
               ms: 980
@@ -1007,12 +1007,12 @@
           {
             kind: 'tool', tool: {
               name: 'office_write', summary: 'format=pdf · 发布说明排版与 Chromium 打印', bodyKind: 'io', mutating: true,
-              input: '{"format":"pdf","title":"Wexora 0.1.5 发布说明","header_text":"Wexora · 本地优先的智能体工作台","page_numbers":true}',
-              output: '已通过 Chromium 打印生成 output/Wexora-0.1.5-release-notes.pdf（4 页，含页眉与页码），自动进入右侧「交付物」面板。',
+              input: '{"format":"pdf","title":"Wexora 0.1.6 发布说明","header_text":"Wexora · 本地优先的智能体工作台","page_numbers":true}',
+              output: '已通过 Chromium 打印生成 output/Wexora-0.1.6-release-notes.pdf（4 页，含页眉与页码），自动进入右侧「交付物」面板。',
               produces: {
-                path: 'output/Wexora-0.1.5-release-notes.pdf', size: 512400, previewType: 'document',
+                path: 'output/Wexora-0.1.6-release-notes.pdf', size: 512400, previewType: 'document',
                 desc: '4 页 · PDF · 页眉与页码',
-                text: '# Wexora 0.1.5 发布说明\n\n## 核心新增\n\n- 五大智能体能力：design_render / image_generate / office_write PDF / browser_cdp 重写 / computer_use\n- 静态内置工具 87 → 89（普通会话 81 → 83，Bots 专属 6）\n- 新增「设计创作」Agent 预设与 5 个可一键安装的技能市场模板\n- 系统通知分类开关、免打扰与 electron-updater 下载进度 / 一键安装'
+                text: '# Wexora 0.1.6 发布说明\n\n## 核心新增\n\n- AI 智能搜索改为从魔搭 / Hugging Face 市场发现新条目，结果可直接连接 / 配置 / 安装\n- 市场连接保留 SSE、补全认证与必填参数校验，连接后自动握手并热加载生效\n- 品牌化 NSIS 安装界面与启动性能优化：对话域插件并行加载、后端与建窗并行、按需启动浏览器代理\n- 修复 MCP stdio 消息循环、市场条目 id 冲突与技能覆盖安装等问题'
               },
               rejectNote: 'PDF 发布说明写入未获放行，已在下方回复中给出完整版本要点。',
               ms: 720
@@ -1021,7 +1021,7 @@
           {
             kind: 'tool', tool: {
               name: 'browser_cdp', summary: 'snapshot → screenshot 校验渲染结果', bodyKind: 'io', mutating: false,
-              input: '{"action":"snapshot","headless":true,"url":"file:///output/wexora-0.1.5-social-card.html"}',
+              input: '{"action":"snapshot","headless":true,"url":"file:///output/wexora-0.1.6-social-card.html"}',
               output: '已自动发现 Edge 并打开受控标签；snapshot 返回 e1/e3 等 ref，截图回传确认中文标题与按钮区无截断，控制台无报错。',
               ms: 620
             }
@@ -1035,16 +1035,16 @@
             }
           }
         ],
-        answer: '## Wexora 0.1.5 发布物料已就绪\n\n- **底图**：`image_generate` 自动复用已配置的 LLM 提供方凭据，生成无字玻璃质感底图（1024 × 1536），支持参考图 / 蒙版编辑与透明背景。\n- **社媒卡**：`design_render` 采用 `social-card` × `dark-tech` 模板叠加精确中文标题，输出 PNG + 可编辑 HTML，自带文字截断 / 溢出检测与 1x 预览自检（本次 `warnings: []`）。\n- **发布说明**：`office_write` 以 Chromium 打印生成 4 页 PDF（含页眉与页码），自动进入右侧「交付物」面板；PPTX 现支持 **10 主题 × 12 版式 × 4 预设**，含原生矢量图表与演讲者备注。\n- **闭环校验**：`browser_cdp` 以 `snapshot → ref 操作 → screenshot` 验证页面渲染；`computer_use` 通过 `observe / ui_tree` 校验桌面预览，中文长文本走剪贴板粘贴并自动恢复原剪贴板。\n\n点击对话下方的文件卡片即可在右侧预览，或切到「设计创作」预设直接复用这套工作流。',
+        answer: '## Wexora 0.1.6 发布物料已就绪\n\n- **底图**：`image_generate` 自动复用已配置的 LLM 提供方凭据，生成无字玻璃质感底图（1024 × 1536），支持参考图 / 蒙版编辑与透明背景。\n- **社媒卡**：`design_render` 采用 `social-card` × `dark-tech` 模板叠加精确中文标题，输出 PNG + 可编辑 HTML，自带文字截断 / 溢出检测与 1x 预览自检（本次 `warnings: []`）。\n- **发布说明**：`office_write` 以 Chromium 打印生成 4 页 PDF（含页眉与页码），自动进入右侧「交付物」面板；PPTX 现支持 **10 主题 × 12 版式 × 4 预设**，含原生矢量图表与演讲者备注。\n- **闭环校验**：`browser_cdp` 以 `snapshot → ref 操作 → screenshot` 验证页面渲染；`computer_use` 通过 `observe / ui_tree` 校验桌面预览，中文长文本走剪贴板粘贴并自动恢复原剪贴板。\n\n点击对话下方的文件卡片即可在右侧预览，或切到「设计创作」预设直接复用这套工作流。',
         partialAnswer: '底图生成与 `browser_cdp` / `computer_use` 只读校验已完成，但海报或 PDF 写入未获授权，因此**没有生成最终交付文件**。\n\n切回「工作区内修改」并批准 `design_render` / `office_write` 后，即可补齐 PNG + 可编辑 HTML 与 PDF 发布说明。'
       },
       mcp: {
         tab: 'mcp',
         title: 'MCP 与技能 AI 智能搜索',
-        user: '帮我在已配置的 MCP 和技能里找一下能抓取网页内容、并把结果整理成 PDF 的组合，说明命中原因。',
+        user: '帮我在 MCP 和技能市场里找一下能抓取网页内容、并把结果整理成 PDF 的组合，说明命中原因。',
         snapDuration: 11200,
         items: [
-          { kind: 'reason', text: '先用 mcpSkills.search 做本地语义排序：中文 bigram + 同义词联想 + 英文拼写容错，按名称 / 标签 / 工具 / 工具说明加权；已配置模型时再做语义再排序并给一句推荐结论，模型不可用自动回退本地联想。' },
+          { kind: 'reason', text: '先用 mcpSkills.search 从魔搭 / Hugging Face 市场检索新候选：中文 bigram + 同义词联想 + 英文拼写容错，按名称 / 标签 / 工具 / 工具说明加权；已配置模型时再做语义再排序并给一句推荐结论，模型不可用自动回退市场匹配。' },
           {
             kind: 'tool', tool: {
               name: 'mcpSkills.search', summary: 'query="抓取网页 整理 PDF" · scope=all · mode=ai', bodyKind: 'io', mutating: false,
@@ -1053,10 +1053,10 @@
               ms: 480
             }
           },
-          { kind: 'note', text: '结果面板同时展示匹配度药丸、命中原因与「继续搜索」相关词；无结果时可一键「去市场搜索」联动 ModelScope / Hugging Face 市场。' }
+          { kind: 'note', text: '结果面板同时展示匹配度药丸、命中原因与「继续搜索」相关词；每张市场卡片可直接「连接 / 配置 / 详情 / 安装」，连接后自动握手拉回工具清单。' }
         ],
-        answer: '## 推荐组合：抓取网页 → 导出 PDF\n\n- **网页抓取**：`web-fetch-mcp`（匹配度 96%，标签/工具命中 + 同义联想），提供 `fetch_url` / `markdown_extract`。\n- **PDF 交付**：`office-deliverables` 技能（匹配度 91%，说明/标签命中），复用 `office_write` 生成 PDF。\n- **兜底方案**：`browser-cdp-mcp`（匹配度 83%）可在需要登录或 JS 渲染时接管页面。\n\n搜索始终先跑本地排序，模型只对候选下标做再排序；URL 查询参数与本机技能路径不会进入模型提示词，未配置模型或超时会自动回退本地联想。',
-        partialAnswer: '本地语义排序已返回候选，但模型语义再排序未启用（未配置模型或超时），已自动回退本地联想结果。\n\n命中原因与匹配度仍然完整展示，可直接选用推荐组合。'
+        answer: '## 推荐组合：抓取网页 → 导出 PDF\n\n- **网页抓取**：`web-fetch-mcp`（匹配度 96%，标签/工具命中 + 同义联想），提供 `fetch_url` / `markdown_extract`。\n- **PDF 交付**：`office-deliverables` 技能（匹配度 91%，说明/标签命中），复用 `office_write` 生成 PDF。\n- **兜底方案**：`browser-cdp-mcp`（匹配度 83%）可在需要登录或 JS 渲染时接管页面。\n\n搜索始终从魔搭 / Hugging Face 市场检索新候选，模型只对候选下标做再排序；URL 查询参数与本机技能路径不会进入模型提示词，未配置模型或超时会自动回退市场匹配。',
+        partialAnswer: '市场语义检索已返回候选，但模型语义再排序未启用（未配置模型或超时），已自动回退市场匹配结果。\n\n命中原因与匹配度仍然完整展示，可直接选用推荐组合。'
       },
       security: {
         tab: 'security',
@@ -1129,7 +1129,7 @@
     orchestrate: '多智能体编排：task_parallel 子智能体钻取子会话、semantic_search 语义检索、write_file 与 office_write 交付，过程组运行中展开、回合结束自动折叠。',
     plan: '计划与目标：非阻塞提问（后台作答/跳过全部）→ 计划预览/编辑/逐行批注 + 逐步/自动/Goal 三模式审批 → 授权范围内落地执行。',
     bots: 'Bots 协作：bot_items 工作项看板、Bot home 制度核对、审批拦截与拒绝降级、im_send 飞书 Webhook 通知。',
-    mcp: 'MCP 与技能 AI 智能搜索：本地语义排序（中文 bigram / 同义词 / 拼写容错）→ 可选模型语义再排序与自动回退，展示匹配度、命中原因与市场联动。',
+    mcp: 'MCP 与技能 AI 智能搜索：魔搭 / Hugging Face 市场语义检索（中文 bigram / 同义词 / 拼写容错）→ 可选模型语义再排序与自动回退，展示匹配度、命中原因与一键连接 / 安装。',
     tools: '工具与审批：write_file / apply_patch 原子补丁、run_command 终端流、受限令牌写沙箱拦截与三档访问模式。',
     office: '办公交付物：document_ingest 解析入库、sheet_calc 公式、office_write 生成 PPTX / DOCX / PDF 并在右侧预览。',
     creator: '设计创作：image_generate 无字底图 → design_render 叠加中文排版与自检 → office_write PDF → browser_cdp / computer_use 闭环校验。',
@@ -4513,7 +4513,7 @@
       stage.setAttribute('style', 'position:relative;min-height:260px;border-radius:14px;overflow:hidden;border:1px solid rgba(255,255,255,.12);background:radial-gradient(120% 90% at 20% 10%,#2f6bff55 0%,transparent 55%),linear-gradient(150deg,#0b1020 0%,#141a2e 48%,#070a12 100%);color:#f5f7ff;padding:28px;display:flex;flex-direction:column;justify-content:space-between')
       var top = el('div')
       top.setAttribute('style', 'display:flex;align-items:center;justify-content:space-between;font-size:11px;letter-spacing:.12em;color:#b7c8fe')
-      top.appendChild(el('span', '', 'WEXORA · 0.1.5'))
+      top.appendChild(el('span', '', 'WEXORA · 0.1.6'))
       top.appendChild(el('span', '', file.desc || 'IMAGE PREVIEW'))
       stage.appendChild(top)
       var mid = el('div')
@@ -5950,7 +5950,7 @@
     if (!atLeastSiteVersion(data.tag_name)) return
     var tag = data.tag_name || ''
     var published = formatDate(data.published_at || data.created_at)
-    var assets = Array.isArray(data.assets) ? data.assets : []
+    var assets = Array.isArray(data.assets) ? data.assets.filter(function (a) { return a && a.type !== 'source' }) : []
     var installer = assets.find(function (a) { return /\.exe$/i.test(a.name || '') && !/blockmap/i.test(a.name || '') && /setup/i.test(a.name || '') })
       || assets.find(function (a) { return /\.exe$/i.test(a.name || '') && !/blockmap/i.test(a.name || '') })
 
@@ -5963,10 +5963,10 @@
       var url = safeUrl(installer.browser_download_url)
       if (typeof window.__wexoraSetDownloadRelease === 'function') {
         window.__wexoraSetDownloadRelease({
-          tag: tag || 'v0.1.5',
+          tag: tag || 'v0.1.6',
           file: installer.name,
           url: url,
-          releaseUrl: data.html_url || RELEASES,
+          releaseUrl: RELEASES + '/tag/' + encodeURIComponent(tag),
           sizeText: formatSize(installer.size)
         })
       } else {
@@ -5982,20 +5982,32 @@
     }
   }
   function applyNoRelease() {
-    /* 内联下载脚本已保底安装包直链与加速镜像；API 失败时不再把按钮改成跳 GitHub 网页，避免网页打不开导致无法下载 */
+    /* 内联下载脚本已保底 GitCode 安装包直链；API 失败时保持现有直链，不跳转到不可用页面 */
+  }
+
+  function pickRelease(list) {
+    if (!Array.isArray(list)) return null
+    var best = null
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i]
+      if (!r || r.prerelease || !r.tag_name || !atLeastSiteVersion(r.tag_name)) continue
+      if (!best || atLeastSiteVersion(r.tag_name) && String(r.tag_name).replace(/^v/, '').localeCompare(String(best.tag_name).replace(/^v/, ''), undefined, { numeric: true }) >= 0) best = r
+    }
+    return best
   }
 
   var controller = typeof AbortController !== 'undefined' ? new AbortController() : null
   var timer = controller ? setTimeout(function () { controller.abort() }, 6000) : null
-  fetch(API, { headers: { 'Accept': 'application/vnd.github+json' }, signal: controller ? controller.signal : undefined })
+  fetch(API, { headers: { 'Accept': 'application/json' }, signal: controller ? controller.signal : undefined })
     .then(function (res) {
       if (res.status === 404) throw new Error('no-release')
       if (!res.ok) throw new Error('HTTP ' + res.status)
       return res.json()
     })
-    .then(function (data) {
+    .then(function (list) {
       if (timer) clearTimeout(timer)
-      if (!data || typeof data !== 'object' || !data.tag_name) throw new Error('invalid release')
+      var data = pickRelease(list)
+      if (!data) throw new Error('invalid release')
       applyRelease(data)
     })
     .catch(function () {

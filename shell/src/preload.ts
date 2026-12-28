@@ -69,6 +69,8 @@ const api = {
   close: () => ipcRenderer.send('wexora:close'),
   isMaximized: () => ipcRenderer.invoke('wexora:is-maximized') as Promise<boolean>,
   serverInfo: () => ipcRenderer.invoke('wexora:server-info') as Promise<WexoraServerInfo>,
+  /** 首次打开内嵌浏览器时再启动反向代理，避免拖慢冷启动。 */
+  ensureBrowserProxy: () => ipcRenderer.invoke('wexora:ensure-browser-proxy') as Promise<number>,
   /**
    * 后端（外部宿主 / alpha）就绪时回调一次。
    *

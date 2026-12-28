@@ -6,10 +6,13 @@
 
 Run agents on your own machine. 在对话、工作区与 Bots 之间并行调度模型与工具，数据留在本机，装好就用。
 
-[![Download](https://img.shields.io/badge/下载-Windows%20安装包-ffffff?style=for-the-badge&logo=windows&logoColor=000000)](https://github.com/zhanghaonian/wexora/releases/latest)
+[![Download](https://img.shields.io/badge/下载-Windows%20安装包-ffffff?style=for-the-badge&logo=windows&logoColor=000000)](https://gitcode.com/usctgf/wexora/releases/latest)
+[![GitCode](https://img.shields.io/badge/GitCode-源码仓库-ff6a00?style=for-the-badge&logo=git&logoColor=ffffff)](https://gitcode.com/usctgf/wexora)
 [![Website](https://img.shields.io/badge/官网-宣传页-0a0a0a?style=for-the-badge)](https://zhanghaonian.github.io/wexora/)
 
 官网宣传页（可交互体验智能体）：https://zhanghaonian.github.io/wexora/
+
+源码主镜像：https://gitcode.com/usctgf/wexora（GitHub：https://github.com/zhanghaonian/wexora）
 
 ![CI](https://img.shields.io/github/actions/workflow/status/zhanghaonian/wexora/ci.yml?label=CI&logo=github)
 [![Release](https://img.shields.io/github/v/release/zhanghaonian/wexora?label=release)](https://github.com/zhanghaonian/wexora/releases/latest)
@@ -25,12 +28,14 @@ Run agents on your own machine. 在对话、工作区与 Bots 之间并行调度
   <img src="docs/assets/preview.png" alt="Wexora 桌面应用界面" width="760" />
 </p>
 
+> **v0.1.6 更新**：AI 智能搜索改为从魔搭 / Hugging Face / 内置技能市场发现新条目（不搜索本机已安装或已配置内容），结果可直接连接 / 配置 / 安装；市场连接保留 SSE 与认证字段、按传输校验必填参数、自动握手并热加载生效；重做品牌化 NSIS 安装界面；对话域插件并行加载、后端与建窗并行、内置浏览器代理按需启动，冷启动与完全加载明显更快。
+
 ## Ship with agents, on your own machine
 
 Wexora 把对话、工具调用、工作区、MCP、技能与模型管理收进同一个 Windows 桌面应用（Electron 41 + React 18）。
 后端只监听 `127.0.0.1` 并要求令牌鉴权，会话、凭据、技能与记忆全部落在本机。
 
-- **一个安装包**：NSIS 定制安装器（默认当前用户安装、无需管理员提权），内置自研后端、Rust 启动器与 `wexora-sandbox` 沙箱进程，无需预装 Node / Python
+- **一个安装包**：品牌化 NSIS 定制安装器（默认当前用户安装、无需管理员提权，微软雅黑 UI 与品牌头图 / 侧栏），内置自研后端、Rust 启动器与 `wexora-sandbox` 沙箱进程，无需预装 Node / Python；对话域插件并行加载与壳并行启动，安装后首次打开更快
 - **模型自由**：7 种协议、12 家内置提供方、32 个目录模型，另支持自动发现、本地 Ollama 与任意兼容端点
 - **真实工具链**：89 个静态注册内置工具（普通会话 83 个 + Bots 专属 6 个），外加 MCP 动态工具与声明式 HTTP 自定义工具
 - **可控可回退**：Plan 逐行批注审批、Goal 预算循环、Enter 排队 / Ctrl+Enter 安全边界插话、运行中展开 / 回合结束自动折叠的过程组、按文件审阅变更与范围化回滚
@@ -74,15 +79,15 @@ Wexora 把对话、工具调用、工作区、MCP、技能与模型管理收进�
 - **侧边栏 3 大页面入口**：「智能体」（18 个页签）、「机器人」（10 个页签）、「MCP 与技能」（3 个页签 + AI 智能搜索）
 - **消息引用与追溯**：`@` 引用最多 12 个会话或 8 个文件；执行轨迹 `trace` / 火焰图 `traceTree`；`needsMe.list` 汇总跨会话待你处理事项
 - **快捷键**：`Ctrl+K` 命令面板、`Ctrl+P` 工作区文件跳转、`Ctrl+Alt+B` 右侧面板、`Ctrl+T` 浏览器、`Ctrl+\`` 终端、`Ctrl+,` 设置、`Super+Shift+W` 全局唤醒；审批卡支持 `1` / `2` 快捷决策
-- **原生桌面能力**：Electron 原生窗口、系统托盘、系统通知、开机自启、`electron-updater` 检查 GitHub Releases 更新；全局 5 套内置 Agent 预设（默认助手 / 规划顾问 / 研究助手 / 工程搭档 / 设计创作）
+- **原生桌面能力**：Electron 原生窗口、系统托盘、系统通知、开机自启、`electron-updater` 检查发布更新；全局 5 套内置 Agent 预设（默认助手 / 规划顾问 / 研究助手 / 工程搭档 / 设计创作）；0.1.6 对话域插件并行加载、后端解析与建窗并行、健康轮询加快、内置浏览器代理按需启动、预生成 16 / 96 尺寸图标
 
 </details>
 
 <details>
 <summary><b>MCP、技能与自定义工具</b> — 三层扩展生态（非插件市场）</summary>
 
-- **MCP**：`stdio` / `http`（Streamable HTTP）/ `sse` 三种传输；`none` / `bearer` / `oauth2` / `authorizationCode` / `device` 五种认证（OAuth2 PKCE + 自动刷新）；工具 allowlist、域名 allowlist、roots / sampling / elicitation 支持；市场源接入 ModelScope 与 Hugging Face；工具以 `mcp__<server>__<tool>` 注入会话
-- **AI 智能搜索**：用自然语言搜索本地 MCP 与技能，内置中文 bigram / 同义词 / 拼写容错与「名称 / 标签 / 工具 / 说明」字段加权；检测到已配置模型时再做语义再排序与推荐理由，未配置时自动回退本地联想，不阻断使用
+- **MCP**：`stdio` / `http`（Streamable HTTP）/ `sse` 三种传输；`none` / `bearer` / `oauth2` / `authorizationCode` / `device` 五种认证（OAuth2 PKCE + 自动刷新）；工具 allowlist、域名 allowlist、roots / sampling / elicitation 支持；市场源接入 ModelScope 与 Hugging Face，一键连接支持填写 headers / env 与 Bearer 认证（令牌入本机凭据库），连接后自动握手拉回工具清单并热加载生效；工具以 `mcp__<server>__<tool>` 注入会话
+- **AI 智能搜索**：用自然语言从魔搭社区 / Hugging Face / 内置技能市场检索新的 MCP 与技能（不搜索已安装或已连接的本机配置），内置中文 bigram / 同义词 / 拼写容错与「名称 / 标签 / 工具 / 说明」字段加权；检测到已配置模型时再做语义再排序与推荐理由，未配置时自动回退市场语义匹配，结果可直接连接 / 配置 / 安装
 - **技能（Skills）**：用户层 `data/skills.json`、工作区层 `.alpha/skills/<slug>/SKILL.md`、全局层 `<dataDir>/skills/SKILL.md` 三层优先级合并，最多 8 个常驻且合计不超过 20,000 字符；内置 9 个模板（code-review / daily-report / data-analysis / doc-writing，以及新增的 visual-design / image-creation / office-deliverables / browser-automation / desktop-automation）与 ModelScope / Hugging Face 导入、版本回滚，支持 `skill` 调用与 `skill_capture` 沉淀
 - **自定义 HTTP 工具**：声明式定义接口、参数 schema 与鉴权，URL/Header/Body 支持 `{{args.key}}` 占位与 `$ref:` 凭据库引用（凭据不落明文配置）
 - **预设治理**：`wexora-v2` 配置（14 个配置块），优先级 `workspace > user > builtin`；支持评测集发布门禁与灰度金丝雀回滚。仓库另提供本地 SPDX-2.3 SBOM 生成与校验（`agent-p2:verify` 中的本地供应链核验脚本），与第三方插件安装无关
@@ -140,7 +145,8 @@ Wexora 把对话、工具调用、工作区、MCP、技能与模型管理收进�
 ## Get Wexora
 
 - **官方网站**：<https://zhanghaonian.github.io/wexora/>（自动展示最新版本、安装包直链与更新日志，内嵌可交互的真实同源演示）
-- **Windows 安装包**：[GitHub Releases](https://github.com/zhanghaonian/wexora/releases/latest) — 下载 `Wexora Setup <version>.exe` 安装（NSIS 非一键模式，可自定义安装目录，默认当前用户安装跳过提权；安装器会通过 `WM_CLOSE` / 必要时 `taskkill` 先关闭正在运行的 Wexora，安装完成默认勾选 README 链接）
+- **源码仓库**：[GitCode](https://gitcode.com/usctgf/wexora)（主镜像） / [GitHub](https://github.com/zhanghaonian/wexora)
+- **Windows 安装包**：[GitCode Releases](https://gitcode.com/usctgf/wexora/releases/latest)（国内直链，推荐） / [GitHub Releases](https://github.com/zhanghaonian/wexora/releases)（海外镜像） — 下载 `Wexora-Setup-0.1.6.exe` 安装（品牌化 NSIS 非一键模式，可自定义安装目录，默认当前用户安装跳过提权；安装器会通过 `WM_CLOSE` / 必要时 `taskkill` 先关闭正在运行的 Wexora，安装完成默认勾选 README 链接）
 - **应用内更新**：设置 → 系统 → 版本更新，启动后自动检查，有新版本可直接下载并一键安装重启
 
 首次安装若出现 SmartScreen「无法识别的应用」，选择「更多信息 → 仍要运行」即可（安装包为自签证书）。

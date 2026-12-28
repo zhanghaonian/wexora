@@ -41,6 +41,8 @@ export interface MarketParam {
   description: string
   required: boolean
   location: 'header' | 'env' | 'query' | 'body' | 'other'
+  /** schema 里的默认值，配置表单可据此预填。 */
+  default?: string
 }
 
 export interface MarketMcpEntry {
@@ -105,6 +107,7 @@ export interface MarketPage<T> {
 const MS_BASE = 'https://modelscope.cn'
 const HF_BASES = ['https://huggingface.co', 'https://hf-mirror.com']
 const CACHE_TTL = 5 * 60 * 1000
+const CACHE_MAX = 200
 const DEFAULT_PAGE_SIZE = 20
 const MAX_PAGE_SIZE = 50
 const FETCH_TIMEOUT = 15_000
@@ -272,6 +275,11 @@ async function cached<T>(key: string, load: () => Promise<T>, ttl = CACHE_TTL): 
   // 空页不落缓存：可能是数据源瞬时失败，下次请求应立即重试。
   if (isMarketPage(value) && value.items.length === 0) return value
   cache.set(key, { at: Date.now(), value })
+  while (cache.size > CACHE_MAX) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
   schedulePersist()
   return value
 }
@@ -309,10 +317,6 @@ async function hfText(path: string): Promise<string> {
   }
   throw last instanceof Error ? last : new Error(String(last))
 }
-
-// 启动时后台探测一次 HF 站点：主站不可达时把 hfBaseIndex 切到镜像，
-// 用户第一次打开市场就不用白等一次主站超时。
-void hfJson('/api/models?limit=1').catch(() => undefined)
 
 // ------------------------------------------------------------------ 魔搭 MCP
 interface MsMcpItem {
@@ -409,11 +413,13 @@ function paramsFromSchema(schema: Json | undefined, location: MarketParam['locat
   const required = new Set(asStringArray(schema.required))
   return Object.entries(properties).map(([name, value]) => {
     const meta = asRecord(value)
+    const defaultValue = meta?.default
     return {
       name,
       description: asString(meta?.description),
       required: required.has(name),
       location,
+      ...(defaultValue === undefined ? {} : { default: asString(defaultValue) }),
     }
   })
 }
@@ -432,8 +438,22 @@ function normalizeMsMcp(item: MsMcpItem): MarketMcpEntry {
     ...(asRecord(tool.inputSchema) !== undefined ? { inputSchema: asRecord(tool.inputSchema) } : {}),
   })).filter((tool) => tool.name.length > 0)
   const tags = [...new Set([...asStringArray(item.Category), ...asTags(item.Tags)])]
+  // id 必须能反解出 `path/name`，否则 `mcpMarket.connect` / `detail` 调用详情接口会失败
+  // （同一 Publisher 下的多个 MCP 也会撞 id）。
+  const canonicalPath = publisher.includes('/') ? publisher : `${path}/${name}`
+  const requiredParams = config.transport === 'stdio'
+    ? paramsFromSchema(item.EnvSchema, 'env')
+    : config.transport === 'sse'
+      ? paramsFromSchema(item.SSEParameterSchema, 'header')
+      : config.transport === 'http'
+        ? paramsFromSchema(item.StreamableHTTPParameterSchema, 'header')
+        : [
+            ...paramsFromSchema(item.StreamableHTTPParameterSchema, 'header'),
+            ...paramsFromSchema(item.SSEParameterSchema, 'header'),
+            ...paramsFromSchema(item.EnvSchema, 'env'),
+          ]
   return {
-    id: `modelscope:${publisher.length > 0 ? publisher : `${path}/${name}`}`,
+    id: `modelscope:${canonicalPath}`,
     source: 'modelscope',
     name,
     displayName: asString(item.ChineseName) || name,
@@ -453,11 +473,7 @@ function normalizeMsMcp(item: MsMcpItem): MarketMcpEntry {
     url: config.url,
     headers: config.headers,
     env: config.env,
-    requiredParams: [
-      ...paramsFromSchema(item.StreamableHTTPParameterSchema, 'header'),
-      ...paramsFromSchema(item.SSEParameterSchema, 'header'),
-      ...paramsFromSchema(item.EnvSchema, 'env'),
-    ],
+    requiredParams,
     // 列表响应要控制体积：readme 截断、工具最多 50 条（详情弹层够用）。
     tools: tools.slice(0, 50),
     readme: (asString(item.ReadmeCN) || asString(item.Readme) || asString(item.OriginalReadme)).slice(0, 4000),
@@ -840,12 +856,15 @@ async function fetchHuggingFaceMcp(input: {
   for (const result of results) {
     if (result.status === 'fulfilled') entries.push(...result.value)
   }
-  // 带 `mcp-server` 标签的仓库（Space / Model）作为补充：它们未必有可直接
-  // 连接的配置，但用户可以在「配置」里填地址，也算市场的一部分。
-  const tagged = await Promise.allSettled([
-    hfTaggedRepos('space', input.pageSize),
-    hfTaggedRepos('model', input.pageSize),
-  ])
+  // 带 `mcp-server` 标签的仓库（Space / Model）只作为补充：有查询词时必须与
+  // 查询相关，否则会把同一批通用仓库混进每一次搜索结果里，并挤掉可连接条目。
+  const queryTerms = input.query.toLowerCase().split(/\s+/u).filter((term) => term.length >= 2)
+  const tagged = queryTerms.length === 0
+    ? await Promise.allSettled([
+        hfTaggedRepos('space', input.pageSize),
+        hfTaggedRepos('model', input.pageSize),
+      ])
+    : []
   const taggedEntries: MarketMcpEntry[] = []
   for (const [index, result] of tagged.entries()) {
     if (result.status !== 'fulfilled') continue
@@ -861,8 +880,8 @@ async function fetchHuggingFaceMcp(input: {
     query: input.query,
     page: input.page,
     pageSize: input.pageSize,
-    total: total + taggedEntries.length,
-    hasMore: start + input.pageSize < hits.length,
+    total: Math.max(total, start + items.length),
+    hasMore: start + input.pageSize < hits.length || merged.length > items.length,
     items,
   }
 }
@@ -1149,7 +1168,7 @@ export async function searchMcpMarket(input: {
 
 function peekPage<T>(key: string): MarketPage<T> | undefined {
   const hit = cache.get(key)
-  if (hit === undefined) return undefined
+  if (hit === undefined || Date.now() - hit.at >= CACHE_TTL) return undefined
   const value = hit.value as MarketPage<T> | undefined
   if (value === undefined || value === null || typeof value !== 'object' || !Array.isArray(value.items)) {
     return undefined

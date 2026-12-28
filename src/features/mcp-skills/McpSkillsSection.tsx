@@ -21,11 +21,19 @@ import {
   MatchScore,
   ReasonChips,
 } from './AiSearch'
-import { MarketPanel } from './MarketPanel'
+import {
+  MARKET_CARD_CSS,
+  MarketPanel,
+  McpMarketCard,
+  SkillMarketCard,
+  useMarketActions,
+} from './MarketPanel'
 import { zh } from './locales'
 import type { McpSkillsKey } from './locales'
 import type {
   MarketMcpEntry,
+  MarketParam,
+  MarketSkillEntry,
   McpCreateInput,
   McpPromptInfo,
   McpResourceInfo,
@@ -369,12 +377,14 @@ function writeAiRecent(values: string[]): void {
 
 interface McpFormValues {
   name: string
-  transport: 'stdio' | 'http'
+  transport: 'stdio' | 'http' | 'sse'
   command: string
   args: string
   url: string
   headers: string
   env: string
+  authType: 'none' | 'bearer'
+  bearerToken: string
   allowedTools: string
   note: string
   enabled: boolean
@@ -383,12 +393,13 @@ interface McpFormValues {
 /** 表单提交给父组件的结构（headers/env 已解析成 map）。 */
 interface McpFormResult {
   name: string
-  transport: 'stdio' | 'http'
+  transport: 'stdio' | 'http' | 'sse'
   command: string
   args: string[]
   url: string
   headers: Record<string, string>
   env: Record<string, string>
+  auth?: { type: 'bearer'; token: string }
   allowedTools: string[]
   note: string
   enabled: boolean
@@ -396,12 +407,21 @@ interface McpFormResult {
 
 /** 市场条目 → MCP 表单的预填值（「配置」按钮用）。 */
 function marketEntryToServer(entry: MarketMcpEntry): McpServerView {
+  // 保留 sse：后端 McpSession.forSse 已实现，降级成 http 会导致握手必失败。
   const transport = entry.transport === 'sse'
-    ? 'http'
+    ? 'sse'
     : entry.transport === 'unknown'
-      ? 'stdio'
+      ? (entry.command.length > 0 ? 'stdio' : 'http')
       : entry.transport
-  const required = entry.requiredParams.filter((param) => param.required).map((param) => param.name)
+  const location = transport === 'stdio' ? 'env' : 'header'
+  const required = entry.requiredParams.filter((param) => param.required && param.location === location)
+  const headers = { ...entry.headers }
+  const env = { ...entry.env }
+  // 把必填项的 key 直接预填进对应输入框，用户才知道填 header 还是 env。
+  for (const param of required) {
+    const target = location === 'env' ? env : headers
+    if (target[param.name] === undefined) target[param.name] = param.default ?? ''
+  }
   return {
     id: `market:${entry.id}`,
     name: entry.name,
@@ -409,24 +429,25 @@ function marketEntryToServer(entry: MarketMcpEntry): McpServerView {
     command: entry.command,
     args: entry.args,
     url: entry.url,
-    headers: entry.headers,
-    env: entry.env,
+    headers,
+    env,
     enabled: true,
     status: 'unknown',
     tools: [],
     allowedTools: [],
     last_error: '',
-    note: `来自${entry.source === 'modelscope' ? '魔搭社区' : 'Hugging Face'} · ${entry.id}`
-      + (required.length > 0 ? ` · 需填写：${required.join('、')}` : ''),
+    note: `来自${entry.source === 'modelscope' ? '魔搭社区' : 'Hugging Face'} · ${entry.id}`,
     category: entry.category,
     builtin: false,
     created_at: 0,
     updated_at: 0,
     tool_count: 0,
+    requiredParams: entry.requiredParams,
   }
 }
 
-function initialValues(server: McpServerView | undefined): McpFormValues {  if (server === undefined) {
+function initialValues(server: McpServerView | undefined): McpFormValues {
+  if (server === undefined) {
     return {
       name: '',
       transport: 'stdio',
@@ -435,6 +456,8 @@ function initialValues(server: McpServerView | undefined): McpFormValues {  if (
       url: '',
       headers: '',
       env: '',
+      authType: 'none',
+      bearerToken: '',
       allowedTools: '',
       note: '',
       enabled: true,
@@ -448,6 +471,8 @@ function initialValues(server: McpServerView | undefined): McpFormValues {  if (
     url: server.url,
     headers: formatPairs(server.headers),
     env: formatPairs(server.env),
+    authType: server.auth?.type === 'bearer' ? 'bearer' : 'none',
+    bearerToken: '',
     allowedTools: server.allowedTools.join(', '),
     note: server.note,
     enabled: server.enabled,
@@ -567,7 +592,7 @@ function McpFormModal(props: {
       setError(t('invalid'))
       return
     }
-    if (values.transport === 'http' && values.url.trim().length === 0) {
+    if ((values.transport === 'http' || values.transport === 'sse') && values.url.trim().length === 0) {
       setError(t('invalid'))
       return
     }
@@ -589,9 +614,12 @@ function McpFormModal(props: {
         transport: values.transport,
         command: values.transport === 'stdio' ? values.command.trim() : '',
         args: values.transport === 'stdio' ? splitList(values.args) : [],
-        url: values.transport === 'http' ? values.url.trim() : '',
+        url: values.transport === 'stdio' ? '' : values.url.trim(),
         headers,
         env,
+        ...(values.authType === 'bearer' && values.bearerToken.trim().length > 0
+          ? { auth: { type: 'bearer' as const, token: values.bearerToken.trim() } }
+          : {}),
         allowedTools: splitList(values.allowedTools),
         note: values.note.trim(),
         enabled: values.enabled,
@@ -635,10 +663,14 @@ function McpFormModal(props: {
           <select
             className="wx-mcp-select"
             value={values.transport}
-            onChange={(event) => update('transport', event.target.value === 'http' ? 'http' : 'stdio')}
+            onChange={(event) => {
+              const next = event.target.value
+              update('transport', next === 'http' || next === 'sse' ? next : 'stdio')
+            }}
           >
             <option value="stdio">stdio</option>
             <option value="http">streamable-http</option>
+            <option value="sse">sse</option>
           </select>
         </label>
         <label className="wx-mcp-field">
@@ -682,7 +714,7 @@ function McpFormModal(props: {
             />
           </label>
         )}
-        {values.transport === 'http' && (
+        {values.transport !== 'stdio' && (
           <label className="wx-mcp-field full">
             <span className="wx-mcp-label">{t('headers')}</span>
             <textarea
@@ -705,6 +737,43 @@ function McpFormModal(props: {
             />
             <span className="wx-mcp-field-hint">{t('envHint')}</span>
           </label>
+        )}
+        {server?.requiredParams !== undefined && server.requiredParams.length > 0 && (
+          <div className="wx-mcp-field full">
+            <span className="wx-mcp-label">{t('marketRequiredParams')}</span>
+            <span className="wx-mcp-field-hint">
+              {server.requiredParams.map((param: MarketParam) =>
+                `${param.name}（${param.location === 'env' ? 'env' : 'header'}${param.required ? ' · required' : ''}${param.default ? ` · 默认 ${param.default}` : ''}）`,
+              ).join('；')}
+            </span>
+          </div>
+        )}
+        {values.transport !== 'stdio' && (
+          <>
+            <label className="wx-mcp-field">
+              <span className="wx-mcp-label">{t('marketAuthType')}</span>
+              <select
+                className="wx-mcp-select"
+                value={values.authType}
+                onChange={(event) => update('authType', event.target.value === 'bearer' ? 'bearer' : 'none')}
+              >
+                <option value="none">none</option>
+                <option value="bearer">bearer</option>
+              </select>
+            </label>
+            {values.authType === 'bearer' && (
+              <label className="wx-mcp-field">
+                <span className="wx-mcp-label">{t('marketBearerToken')}</span>
+                <input
+                  className="wx-mcp-input"
+                  type="password"
+                  value={values.bearerToken}
+                  placeholder="Bearer token（仅存本机凭据库）"
+                  onChange={(event) => update('bearerToken', event.target.value)}
+                />
+              </label>
+            )}
+          </>
         )}
         <label className="wx-mcp-field full">
           <span className="wx-mcp-label">{t('allowedTools')}</span>
@@ -1107,6 +1176,7 @@ export function toCreateInput(result: McpFormResult): McpCreateInput {
   } else {
     input.url = result.url
     if (Object.keys(result.headers).length > 0) input.headers = result.headers
+    if (result.auth !== undefined) input.auth = result.auth
   }
   if (result.allowedTools.length > 0) input.allowedTools = result.allowedTools
   if (result.note.length > 0) input.note = result.note
@@ -1124,6 +1194,7 @@ export function toUpdatePatch(result: McpFormResult): McpUpdatePatch {
     url: result.url,
     headers: result.headers,
     env: result.env,
+    ...(result.auth === undefined ? {} : { auth: result.auth }),
     allowedTools: result.allowedTools,
     note: result.note,
     enabled: result.enabled,
@@ -1340,6 +1411,15 @@ export function McpSkillsSection(props: McpSkillsSectionProps): React.ReactNode 
   React.useEffect(() => () => {
     if (noticeTimer.current !== undefined) window.clearTimeout(noticeTimer.current)
   }, [])
+
+  // AI 智能搜索结果与市场页共用同一套连接 / 配置 / 详情 / 安装动作。
+  // 必须在任何早退分支之前调用，遵守 React Hook 顺序规则。
+  const marketActions = useMarketActions({
+    t,
+    host,
+    onChanged: () => { void Promise.all([loadServers(), loadSkills()]) },
+    onOpenMcpConfig: (entry) => setForm({ mode: 'create', preset: marketEntryToServer(entry) }),
+  })
 
   if (host === undefined) {
     return (
@@ -1578,58 +1658,47 @@ export function McpSkillsSection(props: McpSkillsSectionProps): React.ReactNode 
     .slice()
     .sort((left, right) => skillSort === 'name' ? left.name.localeCompare(right.name) : 0)
 
-  const serverById = new Map(servers.map((server) => [server.id, server]))
-  const skillByPath = new Map(skills.map((skill) => [skill.path, skill]))
-
-  /** AI 命中 → 列表里的真实记录；拿不到就跳过（不展示死卡片）。 */
+  /** AI 命中全部来自市场：直接渲染市场卡片，支持连接 / 配置 / 详情 / 安装。 */
   const aiCards: React.ReactNode[] = []
   for (const hit of aiResult?.results ?? []) {
-    if (hit.kind === 'mcp') {
-      const server = serverById.get(hit.id)
-      if (server === undefined) continue
+    if (hit.kind === 'mcp' && hit.marketEntry !== undefined) {
+      const entry = hit.marketEntry as MarketMcpEntry
       aiCards.push(
-        <ServerCard
-          key={`mcp:${server.id}`}
-          t={t}
-          server={server}
-          busy={busyIds[server.id]}
-          score={hit.score}
-          reasons={hit.reasons}
-          matchedTerms={hit.matchedTerms}
-          onOpen={() => {
-            setView('mcp')
-            setDetailId(server.id)
-          }}
-          onTest={() => void testServer(server)}
-          onRefresh={() => void refreshServer(server)}
-          onEdit={() => setForm({ mode: 'edit', server })}
-          onRemove={() => setConfirm({ kind: 'mcp', server })}
-        />,
+        <div className="wx-ai-market-card" key={`ai-mcp:${hit.id}`}>
+          <McpMarketCard
+            t={t}
+            entry={entry}
+            busy={marketActions.busy}
+            onDetail={() => marketActions.openMcpDetail(entry)}
+            onConfigure={() => marketActions.openMcpConfig(entry)}
+            onConnect={() => marketActions.handleConnectCard(entry)}
+          />
+          <div className="wx-ai-market-meta">
+            <MatchScore score={hit.score} label={t('aiMatch', { value: String(Math.round(hit.score * 100)) })} />
+            <ReasonChips reasons={hit.reasons} />
+          </div>
+        </div>,
       )
       continue
     }
-    const path = hit.path ?? hit.id
-    const skill: SkillDirectoryEntry = skillByPath.get(path) ?? {
-      name: hit.name,
-      description: hit.description,
-      source: hit.source ?? 'file',
-      path,
+    if (hit.kind === 'skill' && hit.marketEntry !== undefined) {
+      const entry = hit.marketEntry as MarketSkillEntry
+      aiCards.push(
+        <div className="wx-ai-market-card" key={`ai-skill:${hit.id}`}>
+          <SkillMarketCard
+            t={t}
+            entry={entry}
+            busy={marketActions.busy}
+            onDetail={() => marketActions.openSkillDetail(entry)}
+            onInstall={() => marketActions.handleInstallCard(entry)}
+          />
+          <div className="wx-ai-market-meta">
+            <MatchScore score={hit.score} label={t('aiMatch', { value: String(Math.round(hit.score * 100)) })} />
+            <ReasonChips reasons={hit.reasons} />
+          </div>
+        </div>,
+      )
     }
-    aiCards.push(
-      <SkillCard
-        key={`skill:${skill.path}`}
-        t={t}
-        skill={skill}
-        score={hit.score}
-        reasons={hit.reasons}
-        matchedTerms={hit.matchedTerms}
-        onOpen={() => {
-          setView('skills')
-          void openSkill(skill)
-        }}
-        onRemove={() => setConfirm({ kind: 'skill', skill })}
-      />,
-    )
   }
 
   const detailServer = detailId === null ? null : servers.find((row) => row.id === detailId) ?? null
@@ -1829,6 +1898,7 @@ export function McpSkillsSection(props: McpSkillsSectionProps): React.ReactNode 
 
       {aiOpen ? (
         <div className="wx-mcp-body">
+          {marketActions.notice.length > 0 && <Banner kind="ok">{marketActions.notice}</Banner>}
           <AiSearchPanel
             t={t}
             query={aiQuery}
@@ -1851,8 +1921,14 @@ export function McpSkillsSection(props: McpSkillsSectionProps): React.ReactNode 
               setView('market')
             }}
           >
-            {aiCards.length > 0 && <div className="wx-mcp-rows">{aiCards}</div>}
+            {aiCards.length > 0 && (
+              <>
+                <style>{MARKET_CARD_CSS}</style>
+                <div className="wx-mcp-rows">{aiCards}</div>
+              </>
+            )}
           </AiSearchPanel>
+          {marketActions.elements}
         </div>
       ) : view === 'market' ? (
         <div className="wx-mcp-body">

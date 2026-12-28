@@ -2,9 +2,9 @@
  * 「MCP 与技能」页的 AI 搜索条与结果面板。
  *
  * 交互：
- *   - 输入自然语言后回车 → 后端 `mcpSkills.search`（本地排序 + 可选模型）；
- *   - 结果面板显示推荐结论、命中原因、相关搜索，下面接紧凑结果行；
- *   - 没有配置模型时自动回退本地语义联想，面板如实标注，不假装是模型输出；
+ *   - 输入自然语言后回车 → 后端 `mcpSkills.search`（从魔搭 / Hugging Face 市场检索 + 可选模型重排）；
+ *   - 结果面板显示推荐结论、命中原因、相关搜索，下面接可直接连接 / 安装的市场卡片；
+ *   - 没有配置模型时自动回退市场语义匹配，面板如实标注，不假装是模型输出；
  *   - `/` 聚焦，Esc 退出搜索，最近搜索落 localStorage。
  *
  * 视觉对齐「智能体」页：34px 输入框、下划线页签、12px 卡片圆角、
@@ -127,6 +127,9 @@ const CSS = `
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wx-ai-reason[data-kind="ai"]{background:color-mix(in srgb,var(--wx-success) 8%,transparent);color:var(--wx-success)}
 .wx-ai-reason[data-kind="disabled"]{background:color-mix(in srgb,var(--wx-label-caption) 14%,transparent);color:var(--wx-label-tertiary)}
+.wx-ai-market-card{display:flex;flex-direction:column;gap:6px;min-width:0}
+.wx-ai-market-card .wx-mcp-card{margin:0}
+.wx-ai-market-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:0 4px}
 @keyframes wx-ai-breathe{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.08);opacity:.75}}
 @keyframes wx-ai-spin{to{transform:rotate(360deg)}}
 @media (max-width:720px){
@@ -455,11 +458,20 @@ export function AiSearchPanel(props: {
       ) : result === null ? null : (
         <>
           {result.notice !== undefined && (
-            <div className="wx-ai-note" data-kind={result.notice === 'ai-error' ? 'error' : 'info'}>
+            <div
+              className="wx-ai-note"
+              data-kind={result.notice === 'ai-error' || result.notice === 'market-error' ? 'error' : 'info'}
+            >
               <InfoIcon />
               <span>
-                {result.notice === 'ai-unavailable' ? t('aiAiUnavailable') : t('aiAiError')}
-                {result.notice === 'ai-error' && (
+                {result.notice === 'ai-unavailable'
+                  ? t('aiAiUnavailable')
+                  : result.notice === 'ai-error'
+                    ? t('aiAiError')
+                    : result.notice === 'market-partial'
+                      ? t('aiMarketPartial')
+                      : t('aiMarketError')}
+                {(result.notice === 'ai-error' || result.notice === 'market-error') && (
                   <>
                     {' '}
                     <button type="button" className="wx-ai-clear-recent" onClick={props.onRetry}>{t('aiRetry')}</button>

@@ -180,28 +180,72 @@ try {
   check('AI 搜索', false, String(error))
 }
 
-// ---------------------------------------------------------------- 智能搜索 RPC
+// ---------------------------------------------------------------- 智能搜索 RPC（市场源）
 try {
   const { registerMcpSkillsSearchMethods } = await load('methods/mcpSkillsSearch.js')
   const { dispatch } = await load('rpc/router.js')
+  const emptyPage = (kind, query) => ({
+    source: 'all', kind, query, page: 1, pageSize: 20, total: 0, hasMore: false, items: [],
+  })
+  const marketEntry = {
+    id: 'modelscope:modelcontextprotocol/github',
+    source: 'modelscope',
+    name: 'github',
+    displayName: 'github',
+    description: '操作 GitHub 仓库、Issue 与 Pull Request',
+    category: '开发',
+    tags: ['git'],
+    homepage: '',
+    detailUrl: 'https://modelscope.cn/mcp/servers/modelcontextprotocol/github',
+    verified: false,
+    official: false,
+    stars: 10,
+    views: 0,
+    downloads: 0,
+    transport: 'stdio',
+    command: 'npx',
+    args: ['-y', '@modelcontextprotocol/server-github'],
+    url: '',
+    headers: {},
+    env: {},
+    requiredParams: [],
+    tools: [{ name: 'search_code', description: 'search GitHub code' }],
+    readme: '',
+    connectable: true,
+  }
   const register = registerMcpSkillsSearchMethods({
-    mcp: {
-      list: () => [{
-        id: 'mcp-github', name: 'github', transport: 'stdio', command: 'npx', args: ['github-mcp'],
-        url: '', note: '', category: '', enabled: true, status: 'ready', builtin: false,
-        tool_count: 1, tools: [{ name: 'search_code', description: 'search GitHub code' }],
-      }],
-    },
-    skills: { listDirectorySkills: () => [] },
     llm: { defaultSelection: () => undefined, resolveRoute: () => ({ api: '', baseURL: '', apiKey: undefined }) },
+    market: {
+      searchMcpMarket: async ({ query }) => ({
+        ...emptyPage('mcp', query),
+        total: 1,
+        items: [marketEntry],
+      }),
+      searchSkillMarket: async ({ query }) => emptyPage('skill', query),
+      peekMcpMarket: () => undefined,
+      peekSkillMarket: () => undefined,
+    },
   })
   check('AI 搜索 RPC · 注册', register.includes('mcpSkills.search'), JSON.stringify(register))
   const response = await dispatch('mcpSkills.search', { query: '搜索 GitHub 代码', locale: 'zh' })
   const value = response?.value
+  const hit = value?.results?.[0]
   check(
-    'AI 搜索 RPC · 本地回退',
-    response?.ok === true && value?.mode === 'local' && value?.results?.[0]?.name === 'github' && value?.notice === 'ai-unavailable',
+    'AI 搜索 RPC · 市场候选（非本地配置）',
+    response?.ok === true
+      && value?.mode === 'local'
+      && hit?.name === 'github'
+      && hit?.marketSource === 'modelscope'
+      && hit?.marketEntry?.id === marketEntry.id
+      && value?.notice === 'ai-unavailable',
     JSON.stringify(response).slice(0, 400),
+  )
+  // 本机已配置一个同名但不同描述的服务器时，AI 搜索仍必须回到市场候选。
+  const response2 = await dispatch('mcpSkills.search', { query: 'PDF 文档处理', locale: 'zh' })
+  check(
+    'AI 搜索 RPC · 市场空结果不回退本地',
+    response2?.ok === true && response2?.value?.total === 0,
+    JSON.stringify(response2).slice(0, 300),
   )
 } catch (error) {
   check('AI 搜索 RPC', false, String(error))

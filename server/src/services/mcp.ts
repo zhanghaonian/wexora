@@ -174,6 +174,64 @@ export class McpService {
     this.openBrowser = deps?.openBrowser
     this.load()
     this.loadTokens()
+    this.startWatcher()
+  }
+
+  private watcher: fs.FSWatcher | undefined
+  private reloadTimer: ReturnType<typeof setTimeout> | undefined
+
+  /** 监听配置文件：备份恢复 / 手工编辑 / 外部导入后自动热加载，不要求重启。 */
+  private startWatcher(): void {
+    try {
+      this.watcher = fs.watch(this.file, () => {
+        if (this.reloadTimer !== undefined) clearTimeout(this.reloadTimer)
+        this.reloadTimer = setTimeout(() => {
+          this.reloadTimer = undefined
+          this.reload()
+        }, 150)
+        this.reloadTimer.unref?.()
+      })
+      this.watcher.unref?.()
+    } catch {
+      /* 文件不存在或平台不支持监听：启动时 load + 手动 reload 仍可用 */
+    }
+  }
+
+  /** 重新读取磁盘配置；内容有变化才通知工具面刷新。 */
+  reload(): McpServerView[] {
+    const signature = (): string => this.records
+      .map((record) => `${record.id}:${record.updated_at}:${record.tools.length}:${record.status}`)
+      .join('|')
+    const before = signature()
+    this.load()
+    if (before !== signature()) {
+      for (const [id, session] of this.sessions) {
+        if (!this.records.some((record) => record.id === id)) {
+          this.sessions.delete(id)
+          void session.close().catch(() => undefined)
+        }
+      }
+      this.notifyToolsChanged()
+    }
+    return this.list()
+  }
+
+  /** 启动后后台探测：把上次握手失败 / 工具清单为空的已启用服务器自动连上。 */
+  probeUninitialized(): void {
+    const queue = this.records.filter((record) => record.enabled && record.tools.length === 0 && record.status !== 'ready')
+    if (queue.length === 0) return
+    const worker = async (): Promise<void> => {
+      while (queue.length > 0) {
+        const record = queue.shift()
+        if (record === undefined) break
+        try {
+          await this.test(record.id)
+        } catch {
+          /* test 已把错误写回 last_error，继续探测下一台 */
+        }
+      }
+    }
+    void Promise.all([worker(), worker()])
   }
 
   /** 工具面变化后通知（重新注册 agent 工具）。 */
@@ -268,6 +326,7 @@ export class McpService {
     }
     this.records.push(record)
     this.persist()
+    this.notifyToolsChanged()
     auditLog.record({
       type: 'mcp.create',
       actor: 'user',

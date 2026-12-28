@@ -67,15 +67,18 @@ async function doBoot(): Promise<ChatDomainSession> {
       if (liveFactories.has(plugin.id)) registered.add(plugin.id)
     }
   }
-  for (const plugin of UI_CLIENT_PLUGINS) {
-    if (registered.has(plugin.id)) continue
-    try {
-      await plugin.load()
+  // 各 loader 只向 `__ModuleLoader__` 注册自身 factory，彼此无运行时依赖：
+  // 并行拉取 54 个动态 chunk（串行时每个 chunk 都要等一个 RTT，冷启动尾延迟的主要来源）。
+  const pending = UI_CLIENT_PLUGINS.filter((plugin) => !registered.has(plugin.id))
+  const settled = await Promise.allSettled(pending.map((plugin) => plugin.load()))
+  for (const [index, outcome] of settled.entries()) {
+    const plugin = pending[index]
+    if (outcome.status === 'fulfilled') {
       registered.add(plugin.id)
       loaded.push(plugin.id)
-    } catch (error) {
-      failed.push(toFailure(plugin.id, error))
-      console.error(`[wexora] 对话域 client bundle ${plugin.id} 注册失败:`, error)
+    } else {
+      failed.push(toFailure(plugin.id, outcome.reason))
+      console.error(`[wexora] 对话域 client bundle ${plugin.id} 注册失败:`, outcome.reason)
     }
   }
 
@@ -85,20 +88,34 @@ async function doBoot(): Promise<ChatDomainSession> {
     throw new Error(`wexora: 模块图请求了未预载的 bundle ${url}`)
   })
 
-  // 4. 真实 cordis Context，逐个 apply 名册 entry。
-  //    插件的 inject 由 cordis 自己等待，顺序只影响诊断信息。
+  // 4. 并行物化所有模块，再按名册拓扑顺序 apply 到 cordis Context。
+  //    `modules.import` 只调用已注册 factory 生成 exports，彼此独立；
+  //    `ctx.plugin` 仍按依赖拓扑顺序执行，保持原有服务注入语义。
+  const applicable = UI_CLIENT_PLUGINS.filter((plugin) => registered.has(plugin.id))
+  const imported = await Promise.all(
+    applicable.map(async (plugin) => {
+      try {
+        return { plugin, mod: await modules.import(plugin.id) }
+      } catch (error) {
+        failed.push(toFailure(plugin.id, error))
+        console.error(`[wexora] 对话域插件 ${plugin.id} 导入失败:`, error)
+        return undefined
+      }
+    }),
+  )
   const ctx = new Context()
   for (const plugin of UI_CLIENT_PLUGINS) {
     if (!registered.has(plugin.id)) {
       failed.push({ id: plugin.id, message: 'client bundle 未注册，跳过应用' })
-      continue
     }
+  }
+  for (const entry of imported) {
+    if (entry === undefined) continue
     try {
-      const mod = await modules.import(plugin.id)
-      ctx.plugin(mod as any, {})
+      ctx.plugin(entry.mod as any, {})
     } catch (error) {
-      failed.push(toFailure(plugin.id, error))
-      console.error(`[wexora] 对话域插件 ${plugin.id} 应用失败:`, error)
+      failed.push(toFailure(entry.plugin.id, error))
+      console.error(`[wexora] 对话域插件 ${entry.plugin.id} 应用失败:`, error)
     }
   }
 

@@ -140,7 +140,7 @@ class StdioTransport {
             const params = (message.params ?? {}) as Record<string, unknown>
             if (typeof id !== 'number') {
               this.notificationHandler?.(method, params)
-              return
+              continue
             }
             void (async () => {
               try {
@@ -154,7 +154,7 @@ class StdioTransport {
                 })
               }
             })()
-            return
+            continue
           }
           if (typeof id !== 'number') continue
           const entry = this.pending.get(id)

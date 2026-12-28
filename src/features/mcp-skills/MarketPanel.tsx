@@ -28,8 +28,10 @@ import type {
   MarketMcpEntry,
   MarketPage,
   MarketSkillEntry,
+  McpAuthInput,
   McpServerView,
   McpSkillsHost,
+  McpTestResult,
 } from './host'
 
 type Translate = (key: McpSkillsKey, params?: Record<string, string>) => string
@@ -137,7 +139,8 @@ function targetLabel(entry: MarketMcpEntry): string {
   return entry.url.length > 0 ? entry.url : '—'
 }
 
-const CSS = `
+/** 市场卡片样式：AI 搜索结果直接复用，保证视觉与操作入口一致。 */
+export const MARKET_CARD_CSS = `
 .wx-market{display:flex;flex-direction:column;gap:12px;min-width:0;height:100%;min-height:0;flex:1}
 .wx-market-tabs{display:flex;align-items:center;gap:20px;flex:none}
 .wx-market-tab{display:inline-flex;align-items:center;gap:8px;height:38px;margin-bottom:-1px;padding:0 2px;
@@ -187,13 +190,14 @@ const CSS = `
   background:var(--wx-code-block);color:var(--wx-label-secondary);font-family:var(--wx-font-mono);
   font-size:11.5px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:46vh;overflow:auto}
 .wx-market-install-row{display:flex;flex-direction:column;gap:6px}
-.wx-market-install-label{font-size:12px;line-height:16px;color:var(--wx-label-secondary)}
+.wx-market-install-label{display:flex;flex-direction:column;gap:5px;font-size:12px;line-height:16px;color:var(--wx-label-secondary)}
+.wx-market-params-form{display:flex;flex-direction:column;gap:10px}
 .wx-market-install-input{box-sizing:border-box;width:100%;height:32px;padding:0 10px;border:1px solid var(--wx-border-l2);
   border-radius:8px;background:var(--wx-bg-layer-1);color:var(--wx-label-primary);font:inherit;font-size:13px;outline:none}
 .wx-market-install-input:focus{border-color:var(--wx-label-primary)}
 .wx-market-hint{margin:0;font-size:12px;line-height:18px;color:var(--wx-label-tertiary)}
 `
-function McpMarketCard(props: {
+export function McpMarketCard(props: {
   t: Translate
   entry: MarketMcpEntry
   busy: boolean
@@ -254,7 +258,7 @@ function McpMarketCard(props: {
   )
 }
 
-function SkillMarketCard(props: {
+export function SkillMarketCard(props: {
   t: Translate
   entry: MarketSkillEntry
   busy: boolean
@@ -435,10 +439,11 @@ function InstallSkillModal(props: {
   entry: MarketSkillEntry
   busy: boolean
   onClose: () => void
-  onSubmit: (name: string) => Promise<void>
+  onSubmit: (name: string, replace: boolean) => Promise<void>
 }): React.ReactNode {
   const { t, entry } = props
   const [name, setName] = React.useState(entry.name)
+  const [replace, setReplace] = React.useState(false)
   const [error, setError] = React.useState('')
   const submit = async (): Promise<void> => {
     const trimmed = name.trim()
@@ -448,7 +453,7 @@ function InstallSkillModal(props: {
     }
     setError('')
     try {
-      await props.onSubmit(trimmed)
+      await props.onSubmit(trimmed, replace)
       props.onClose()
     } catch (cause) {
       setError(messageOf(cause))
@@ -479,10 +484,20 @@ function InstallSkillModal(props: {
           onChange={(event) => setName(event.target.value)}
         />
         <p className="wx-market-hint">{entry.description}</p>
+        <label className="wx-market-install-label">
+          <span>{t('marketReplaceSkill')}</span>
+          <input type="checkbox" checked={replace} onChange={(event) => setReplace(event.target.checked)} />
+        </label>
         {error.length > 0 && <div className="wx-mcp-banner" data-kind="error">{error}</div>}
       </div>
     </Modal>
   )
+}
+
+export interface MarketConnectExtras {
+  headers?: Record<string, string>
+  env?: Record<string, string>
+  auth?: McpAuthInput
 }
 
 function ConnectMcpModal(props: {
@@ -490,10 +505,18 @@ function ConnectMcpModal(props: {
   entry: MarketMcpEntry
   busy: boolean
   onClose: () => void
-  onSubmit: (name: string) => Promise<void>
+  onSubmit: (name: string, extras: MarketConnectExtras) => Promise<void>
 }): React.ReactNode {
   const { t, entry } = props
   const [name, setName] = React.useState(entry.name)
+  const location = entry.transport === 'stdio' ? 'env' : 'header'
+  const params = entry.requiredParams.filter((param) => param.required && param.location === location)
+  const [values, setValues] = React.useState<Record<string, string>>(() => {
+    const initial: Record<string, string> = {}
+    for (const param of params) initial[param.name] = param.default ?? ''
+    return initial
+  })
+  const [token, setToken] = React.useState('')
   const [error, setError] = React.useState('')
   const submit = async (): Promise<void> => {
     const trimmed = name.trim()
@@ -501,9 +524,18 @@ function ConnectMcpModal(props: {
       setError(t('invalid'))
       return
     }
+    const missing = params.filter((param) => (values[param.name] ?? '').trim().length === 0)
+    if (missing.length > 0) {
+      setError(`${t('marketNeedParams')}：${missing.map((param) => param.name).join('、')}`)
+      return
+    }
     setError('')
+    const extras: MarketConnectExtras = {}
+    if (location === 'env') extras.env = { ...entry.env, ...values }
+    else extras.headers = { ...entry.headers, ...values }
+    if (token.trim().length > 0) extras.auth = { type: 'bearer', token: token.trim() }
     try {
-      await props.onSubmit(trimmed)
+      await props.onSubmit(trimmed, extras)
       props.onClose()
     } catch (cause) {
       setError(messageOf(cause))
@@ -533,6 +565,33 @@ function ConnectMcpModal(props: {
           autoFocus
           onChange={(event) => setName(event.target.value)}
         />
+        {params.length > 0 && (
+          <div className="wx-market-params-form">
+            {params.map((param) => (
+              <label className="wx-market-install-label" key={param.name}>
+                <span>{param.name}（{param.location === 'env' ? 'env' : 'header'}）</span>
+                <input
+                  className="wx-market-install-input"
+                  type={/token|key|secret|password/i.test(param.name) ? 'password' : 'text'}
+                  value={values[param.name] ?? ''}
+                  placeholder={param.description || param.name}
+                  onChange={(event) => setValues((current) => ({ ...current, [param.name]: event.target.value }))}
+                />
+                {param.description.length > 0 && <span className="wx-market-hint">{param.description}</span>}
+              </label>
+            ))}
+          </div>
+        )}
+        <label className="wx-market-install-label">
+          <span>{t('marketBearerToken')}</span>
+          <input
+            className="wx-market-install-input"
+            type="password"
+            value={token}
+            placeholder="Bearer token（可选，仅存本机凭据库）"
+            onChange={(event) => setToken(event.target.value)}
+          />
+        </label>
         <p className="wx-market-target">{targetLabel(entry)}</p>
         <p className="wx-market-hint">{entry.description}</p>
         {error.length > 0 && <div className="wx-mcp-banner" data-kind="error">{error}</div>}
@@ -591,29 +650,18 @@ export function MarketPanel(props: MarketPanelProps): React.ReactNode {
     const cached = getSkillPage('all')
     return cached === undefined ? initialMarketState() : stateFromPage(cached)
   })
-  const [notice, setNotice] = React.useState('')
-  const [mcpDetail, setMcpDetail] = React.useState<MarketMcpEntry | null>(null)
-  const [skillDetail, setSkillDetail] = React.useState<null | {
-    entry: MarketSkillEntry
-    markdown: string
-    loading: boolean
-    error: string
-  }>(null)
-  const [installTarget, setInstallTarget] = React.useState<MarketSkillEntry | null>(null)
-  const [installing, setInstalling] = React.useState(false)
-  const [connectTarget, setConnectTarget] = React.useState<MarketMcpEntry | null>(null)
-  const [connecting, setConnecting] = React.useState(false)
-  const noticeTimer = React.useRef<number | undefined>(undefined)
+  const actions = useMarketActions({
+    t,
+    host,
+    onChanged: props.onChanged,
+    onOpenMcpConfig: props.onOpenMcpConfig,
+  })
+  const notice = actions.notice
 
-  const flash = React.useCallback((message: string): void => {
-    setNotice(message)
-    if (noticeTimer.current !== undefined) window.clearTimeout(noticeTimer.current)
-    noticeTimer.current = window.setTimeout(() => setNotice(''), 4200)
-  }, [])
-
-  React.useEffect(() => () => {
-    if (noticeTimer.current !== undefined) window.clearTimeout(noticeTimer.current)
-  }, [])
+  React.useEffect(() => {
+    if (props.initialQuery !== undefined) setQuery(props.initialQuery.trim())
+    if (props.initialKind !== undefined) setKind(props.initialKind)
+  }, [props.initialQuery, props.initialKind])
 
   const loadMcp = React.useCallback(async (nextPage: number, append: boolean): Promise<void> => {
     setMcp((current) => ({
@@ -720,9 +768,8 @@ export function MarketPanel(props: MarketPanelProps): React.ReactNode {
   const switchKind = (next: 'mcp' | 'skill'): void => {
     setKind(next)
     setSource('all')
-    setQuery('')
-    setNotice('')
-    const cached = next === 'mcp' ? getMcpPage('all') : getSkillPage('all')
+    // 切换子页保留当前搜索词，避免从 AI 搜索带过来的查询被清空。
+    const cached = next === 'mcp' ? getMcpPage('all', query) : getSkillPage('all', query)
     if (cached !== undefined) {
       if (next === 'mcp') setMcp(stateFromPage(cached as MarketPage<MarketMcpEntry>))
       else setSkills(stateFromPage(cached as MarketPage<MarketSkillEntry>))
@@ -731,7 +778,6 @@ export function MarketPanel(props: MarketPanelProps): React.ReactNode {
 
   const selectSource = (next: string): void => {
     setSource(next)
-    setNotice('')
     const cached = kind === 'mcp' ? getMcpPage(next, query) : getSkillPage(next, query)
     if (cached !== undefined) {
       if (kind === 'mcp') setMcp(stateFromPage(cached as MarketPage<MarketMcpEntry>))
@@ -755,59 +801,6 @@ export function MarketPanel(props: MarketPanelProps): React.ReactNode {
       return
     }
     if (skills.hasMore && !skills.loadingMore) void loadSkill(skills.page + 1, true)
-  }
-
-  const openSkillDetail = async (entry: MarketSkillEntry): Promise<void> => {
-    setSkillDetail({ entry, markdown: entry.instruction ?? '', loading: entry.instruction === undefined, error: '' })
-    try {
-      const result = await host.getSkillMarketDetail(entry.source, entry.id)
-      setSkillDetail({ entry: result.entry, markdown: result.markdown ?? '', loading: false, error: '' })
-    } catch (cause) {
-      setSkillDetail({ entry, markdown: '', loading: false, error: messageOf(cause) })
-    }
-  }
-
-  const install = async (name: string): Promise<void> => {
-    if (installTarget === null) return
-    setInstalling(true)
-    try {
-      const skill: InstalledSkill = await host.installSkillMarket({
-        source: installTarget.source,
-        id: installTarget.id,
-        name,
-      })
-      flash(formatText(t('marketInstalled'), { name: skill.name }))
-      props.onChanged()
-    } finally {
-      setInstalling(false)
-    }
-  }
-
-  const connect = async (name: string): Promise<void> => {
-    if (connectTarget === null) return
-    setConnecting(true)
-    try {
-      const server: McpServerView = await host.connectMcpMarket({
-        source: connectTarget.source,
-        id: connectTarget.id,
-        name,
-      })
-      // 先刷新列表，再后台握手：stdio 市场条目可能要现场下载包，
-      // 等测试完成再刷新会让「连接」看起来卡住。
-      props.onChanged()
-      flash(formatText(t('marketConnected'), { name: server.name }))
-      void host.testMcp(server.id).then(
-        (result) => {
-          // 握手完成后工具面才写回（mcp.test 现在会 listTools），
-          // 这里再刷一次列表，用户立刻能看到「工具 N 个」而不是 0。
-          props.onChanged()
-          if (!result.ok) flash(formatText(t('testFailed'), { message: result.error ?? t('statusError') }))
-        },
-        () => undefined,
-      )
-    } finally {
-      setConnecting(false)
-    }
   }
 
   const sources = kind === 'mcp'
@@ -834,7 +827,7 @@ export function MarketPanel(props: MarketPanelProps): React.ReactNode {
 
   return (
     <div className="wx-market">
-      <style>{CSS}</style>
+      <style>{MARKET_CARD_CSS}</style>
 
       <div className="wx-market-tabs" role="tablist" aria-label={t('marketTitle')}>
         <button
@@ -917,18 +910,10 @@ export function MarketPanel(props: MarketPanelProps): React.ReactNode {
                 key={entry.id}
                 t={t}
                 entry={entry}
-                busy={connecting && connectTarget?.id === entry.id}
-                onDetail={() => setMcpDetail(entry)}
-                onConfigure={() => props.onOpenMcpConfig(entry)}
-                onConnect={() => {
-                  // 需要鉴权 / 必填参数的条目：直接进配置表单，别让用户先看到一次 401。
-                  if (entry.requiredParams.some((param) => param.required)) {
-                    flash(t('marketNeedParams'))
-                    props.onOpenMcpConfig(entry)
-                    return
-                  }
-                  setConnectTarget(entry)
-                }}
+                busy={actions.busy}
+                onDetail={() => actions.openMcpDetail(entry)}
+                onConfigure={() => actions.openMcpConfig(entry)}
+                onConnect={() => actions.handleConnectCard(entry)}
               />
             ))
           ) : (
@@ -937,9 +922,9 @@ export function MarketPanel(props: MarketPanelProps): React.ReactNode {
                 key={entry.id}
                 t={t}
                 entry={entry}
-                busy={installing && installTarget?.id === entry.id}
-                onDetail={() => void openSkillDetail(entry)}
-                onInstall={() => setInstallTarget(entry)}
+                busy={actions.busy}
+                onDetail={() => actions.openSkillDetail(entry)}
+                onInstall={() => actions.handleInstallCard(entry)}
               />
             ))
           )}
@@ -954,6 +939,154 @@ export function MarketPanel(props: MarketPanelProps): React.ReactNode {
         )}
       </div>
 
+      {actions.elements}
+    </div>
+  )
+}
+
+export interface MarketActionsOptions {
+  t: Translate
+  host?: McpSkillsHost
+  onChanged: () => void
+  onOpenMcpConfig: (entry: MarketMcpEntry) => void
+  flash?: (message: string) => void
+}
+
+/**
+ * 市场条目的「连接 / 配置 / 详情 / 安装」统一动作。
+ * 市场页与 AI 智能搜索结果共用这一套，保证两条入口的行为完全一致。
+ */
+export function useMarketActions(options: MarketActionsOptions): {
+  elements: React.ReactNode
+  busy: boolean
+  notice: string
+  openMcpDetail: (entry: MarketMcpEntry) => void
+  openSkillDetail: (entry: MarketSkillEntry) => void
+  openMcpConfig: (entry: MarketMcpEntry) => void
+  handleConnectCard: (entry: MarketMcpEntry) => void
+  handleInstallCard: (entry: MarketSkillEntry) => void
+} {
+  const { t, host, onChanged, onOpenMcpConfig, flash: externalFlash } = options
+  const [notice, setNotice] = React.useState('')
+  const [mcpDetail, setMcpDetail] = React.useState<MarketMcpEntry | null>(null)
+  const [skillDetail, setSkillDetail] = React.useState<null | {
+    entry: MarketSkillEntry
+    markdown: string
+    loading: boolean
+    error: string
+  }>(null)
+  const [installTarget, setInstallTarget] = React.useState<MarketSkillEntry | null>(null)
+  const [installing, setInstalling] = React.useState(false)
+  const [connectTarget, setConnectTarget] = React.useState<MarketMcpEntry | null>(null)
+  const [connecting, setConnecting] = React.useState(false)
+  const noticeTimer = React.useRef<number | undefined>(undefined)
+
+  const flash = React.useCallback((message: string): void => {
+    if (externalFlash !== undefined) {
+      externalFlash(message)
+      return
+    }
+    setNotice(message)
+    if (noticeTimer.current !== undefined) window.clearTimeout(noticeTimer.current)
+    noticeTimer.current = window.setTimeout(() => setNotice(''), 4200)
+  }, [externalFlash])
+
+  React.useEffect(() => () => {
+    if (noticeTimer.current !== undefined) window.clearTimeout(noticeTimer.current)
+  }, [])
+
+  const openMcpDetail = React.useCallback((entry: MarketMcpEntry): void => {
+    // 列表页 readme / 工具列表是截断的（HF 标签条目甚至为空）：按需补全详情。
+    setMcpDetail(entry)
+    if (host === undefined) return
+    void host.getMcpMarketDetail(entry.source, entry.id).then(
+      (full) => setMcpDetail((current) => current?.id === entry.id ? full : current),
+      () => undefined,
+    )
+  }, [host])
+
+  const openSkillDetail = React.useCallback((entry: MarketSkillEntry): void => {
+    setSkillDetail({ entry, markdown: entry.instruction ?? '', loading: entry.instruction === undefined, error: '' })
+    if (host === undefined) return
+    void host.getSkillMarketDetail(entry.source, entry.id).then(
+      (result) => setSkillDetail({ entry: result.entry, markdown: result.markdown ?? '', loading: false, error: '' }),
+      (cause) => setSkillDetail({ entry, markdown: '', loading: false, error: messageOf(cause) }),
+    )
+  }, [host])
+
+  const openMcpConfig = React.useCallback((entry: MarketMcpEntry): void => {
+    onOpenMcpConfig(entry)
+  }, [onOpenMcpConfig])
+
+  const handleConnectCard = React.useCallback((entry: MarketMcpEntry): void => {
+    const location = entry.transport === 'stdio' ? 'env' : 'header'
+    const required = entry.requiredParams.filter((param) => param.required && param.location === location)
+    if (required.length > 0) {
+      flash(t('marketNeedParams'))
+      openMcpConfig(entry)
+      return
+    }
+    setConnectTarget(entry)
+  }, [flash, openMcpConfig, t])
+
+  const handleInstallCard = React.useCallback((entry: MarketSkillEntry): void => {
+    setInstallTarget(entry)
+  }, [])
+
+  const install = async (name: string, replace: boolean): Promise<void> => {
+    if (installTarget === null || host === undefined) return
+    setInstalling(true)
+    try {
+      const skill: InstalledSkill = await host.installSkillMarket({
+        source: installTarget.source,
+        id: installTarget.id,
+        name,
+        ...(replace ? { replace: true } : {}),
+      })
+      flash(formatText(t('marketInstalled'), { name: skill.name }))
+      onChanged()
+    } finally {
+      setInstalling(false)
+    }
+  }
+
+  const connect = async (name: string, extras: MarketConnectExtras): Promise<void> => {
+    if (connectTarget === null || host === undefined) return
+    setConnecting(true)
+    try {
+      const server: McpServerView = await host.connectMcpMarket({
+        source: connectTarget.source,
+        id: connectTarget.id,
+        name,
+        ...(extras.headers === undefined ? {} : { headers: extras.headers }),
+        ...(extras.env === undefined ? {} : { env: extras.env }),
+        ...(extras.auth === undefined ? {} : { auth: extras.auth }),
+      })
+      onChanged()
+      // 市场连接必须真正握手并拉回工具清单才算成功；失败时给出明确错误而不是「已连接」。
+      let test: McpTestResult | undefined
+      try {
+        test = await host.testMcp(server.id)
+      } catch (cause) {
+        flash(formatText(t('testFailed'), { message: messageOf(cause) }))
+        onChanged()
+        return
+      }
+      onChanged()
+      if (test.ok) {
+        flash(formatText(t('marketConnected'), { name: server.name }))
+      } else {
+        flash(formatText(t('testFailed'), { message: test.error ?? t('statusError') }))
+      }
+    } catch (cause) {
+      flash(messageOf(cause))
+    } finally {
+      setConnecting(false)
+    }
+  }
+
+  const elements = (
+    <>
       {mcpDetail !== null && (
         <McpMarketDetailModal
           t={t}
@@ -962,11 +1095,10 @@ export function MarketPanel(props: MarketPanelProps): React.ReactNode {
           onConfigure={() => {
             const entry = mcpDetail
             setMcpDetail(null)
-            props.onOpenMcpConfig(entry)
+            openMcpConfig(entry)
           }}
         />
       )}
-
       {skillDetail !== null && (
         <SkillMarketDetailModal
           t={t}
@@ -982,7 +1114,6 @@ export function MarketPanel(props: MarketPanelProps): React.ReactNode {
           }}
         />
       )}
-
       {installTarget !== null && (
         <InstallSkillModal
           t={t}
@@ -992,7 +1123,6 @@ export function MarketPanel(props: MarketPanelProps): React.ReactNode {
           onSubmit={install}
         />
       )}
-
       {connectTarget !== null && (
         <ConnectMcpModal
           t={t}
@@ -1002,6 +1132,17 @@ export function MarketPanel(props: MarketPanelProps): React.ReactNode {
           onSubmit={connect}
         />
       )}
-    </div>
+    </>
   )
+
+  return {
+    elements,
+    busy: connecting || installing,
+    notice,
+    openMcpDetail,
+    openSkillDetail,
+    openMcpConfig,
+    handleConnectCard,
+    handleInstallCard,
+  }
 }

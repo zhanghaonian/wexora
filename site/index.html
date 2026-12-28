@@ -28,14 +28,14 @@
         "description": "本地优先的智能体工作台：89 个内置工具（83 常规 + 6 Bot 专属）、7 种模型协议 / 12 家提供方、MCP 与技能 AI 智能搜索、视觉设计 / 生图 / 办公文件 / 浏览器自动化 / 电脑操作、Plan/Goal 与有身份的 Bots，后端仅监听 127.0.0.1，MIT 开源。",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Windows 10 22H2+ x64",
-        "softwareVersion": "0.1.5",
+        "softwareVersion": "0.1.6",
         "url": "https://zhanghaonian.github.io/wexora/",
-        "downloadUrl": "https://github.com/zhanghaonian/wexora/releases/download/v0.1.5/Wexora-Setup-0.1.5.exe",
+        "downloadUrl": "https://gitcode.com/usctgf/wexora/releases/download/v0.1.6/Wexora-Setup-0.1.6.exe",
         "license": "https://opensource.org/licenses/MIT",
         "isAccessibleForFree": true,
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
         "author": { "@type": "Person", "name": "zhanghaonian", "url": "https://github.com/zhanghaonian" },
-        "codeRepository": "https://github.com/zhanghaonian/wexora",
+        "codeRepository": "https://gitcode.com/usctgf/wexora",
         "keywords": "AI 智能体, Electron, MCP, 技能市场, 本地优先, 127.0.0.1, MIT 开源, Windows",
         "featureList": [
           "89 个静态内置工具与 MCP / 技能 / HTTP 自定义工具",
@@ -63,8 +63,8 @@
         }
       })()
     </script>
-    <link rel="stylesheet" href="./real-client.css?v=cap8" />
-    <link rel="stylesheet" href="./styles.css?v=cap8" />
+    <link rel="stylesheet" href="./real-client.css?v=016" />
+    <link rel="stylesheet" href="./styles.css?v=016" />
   </head>
   <body>
     <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
@@ -127,9 +127,9 @@
             <button type="button" class="theme-btn" data-theme-set="dark" title="深色主题" aria-label="深色主题" aria-pressed="true"><svg class="ic"><use href="#i-moon"/></svg></button>
             <button type="button" class="theme-btn" data-theme-set="system" title="跟随系统" aria-label="跟随系统" aria-pressed="false"><svg class="ic"><use href="#i-auto"/></svg></button>
           </div>
-          <a class="github-pill" href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">
+          <a class="github-pill" href="https://gitcode.com/usctgf/wexora" target="_blank" rel="noopener noreferrer">
             <svg class="ic"><use href="#i-github"/></svg>
-            <span>GitHub</span>
+            <span>GitCode</span>
           </a>
           <a class="header-download" href="#download">下载</a>
         </div>
@@ -143,7 +143,7 @@
         <div class="wrap hero-inner">
           <div class="eyebrow-pill">
             <span class="live-dot" aria-hidden="true"></span>
-            <span id="hero-pill-text">最新正式版 v0.1.5 · MIT 开源 · 无需账号</span>
+            <span id="hero-pill-text">最新正式版 v0.1.6 · MIT 开源 · 无需账号</span>
           </div>
           <h1 class="hero-title">抵达未至之境</h1>
           <p class="hero-kicker">SHIP WITH AGENTS, ON YOUR OWN MACHINE.</p>
@@ -152,13 +152,13 @@
             视觉设计 / 生图 / 办公文件 / 浏览器 / 电脑操作、MCP 与技能 AI 智能搜索、Plan 逐行批注审批与 Goal 自动循环、有身份的 Bots 与 7 种模型协议，全部原生运行——<strong>数据不出本机，能力不设天花板</strong>。
           </p>
           <div class="hero-actions">
-            <a id="hero-download" class="btn btn-white" href="https://github.com/zhanghaonian/wexora/releases/download/v0.1.5/Wexora-Setup-0.1.5.exe">
+            <a id="hero-download" class="btn btn-white" href="https://gitcode.com/usctgf/wexora/releases/download/v0.1.6/Wexora-Setup-0.1.6.exe">
               <svg class="ic"><use href="#i-download"/></svg> 下载 Windows 安装包
             </a>
             <a class="btn btn-border" href="#demo">
               <svg class="ic"><use href="#wx-i-spark"/></svg> 现场试用智能体
             </a>
-            <a class="btn btn-ghost" href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">
+            <a class="btn btn-ghost" href="https://gitcode.com/usctgf/wexora" target="_blank" rel="noopener noreferrer">
               <svg class="ic"><use href="#i-github"/></svg> 查看源码
             </a>
           </div>
@@ -415,11 +415,11 @@
           <div class="cap-grid">
             <article class="cap-card"><span class="cap-idx">01</span><h3>Plan、Goal 与运行中插话</h3><p>计划提案支持预览 / 编辑 Markdown / 逐行批注，可选逐步审阅、自动执行或 Goal 循环（最大 256 轮、Token 预算）；运行中 <code>Enter</code> 排队、<code>Ctrl+Enter</code> 在安全边界插话而不硬打断。</p></article>
             <article class="cap-card"><span class="cap-idx">02</span><h3>89 个内置工具</h3><p>83 个常规工具 + 6 个 Bot 专属工具：<code>run_command</code> 与持久 PTY、<code>apply_patch</code> 原子补丁、<code>semantic_search</code> 语义索引、Git 快照回退、<code>browser_cdp</code> 浏览器自动化与 <code>computer_use</code> Windows 桌面闭环。</p></article>
-            <article class="cap-card"><span class="cap-idx">03</span><h3>MCP、技能与 AI 智能搜索</h3><p>MCP <code>stdio</code> / <code>http</code> / <code>sse</code> 三传输与 5 种鉴权（OAuth2 PKCE、设备码等），市场聚合 ModelScope 与 Hugging Face；三层 <code>SKILL.md</code> 与 9 套技能模板；<code>mcpSkills.search</code> 支持中文 bigram / 同义词 / 拼写容错与字段加权，配置模型后语义再排序并给推荐理由，未配置自动回退本地联想，带范围切换 / 最近搜索 / 命中原因 / 匹配度 / 市场联动；另有 <code>{{args}}</code> 模板 + <code>$ref:</code> 凭据引用的 HTTP 自定义工具。</p></article>
+            <article class="cap-card"><span class="cap-idx">03</span><h3>MCP、技能与 AI 智能搜索</h3><p>MCP <code>stdio</code> / <code>http</code> / <code>sse</code> 三传输与 5 种鉴权（OAuth2 PKCE、设备码等），市场聚合 ModelScope 与 Hugging Face；三层 <code>SKILL.md</code> 与 9 套技能模板；<code>mcpSkills.search</code> 支持中文 bigram / 同义词 / 拼写容错与字段加权，配置模型后语义再排序并给推荐理由，未配置自动回退市场语义匹配，带范围切换 / 最近搜索 / 命中原因 / 匹配度 / 一键连接或安装；另有 <code>{{args}}</code> 模板 + <code>$ref:</code> 凭据引用的 HTTP 自定义工具。</p></article>
             <article class="cap-card"><span class="cap-idx">04</span><h3>记忆与上下文治理</h3><p>global / workspace / session 三作用域记忆，中文二元词 + 256 维哈希向量混合检索；<code>.wx-ctx</code> 分项用量与一键压缩（<code>/compact</code>），达窗口约 80% 自动压缩并先存检查点。</p></article>
             <article class="cap-card"><span class="cap-idx">05</span><h3>工作流与自动化</h3><p>12 种工作流节点（branch / parallel / foreach / subworkflow…）与 4 套模板，5 位 cron、文件 / 消息 / Webhook 触发；Bots 自动化 24 小时补跑、HMAC-SHA256 Webhook 与 worktree 隔离 Worker。</p></article>
             <article class="cap-card"><span class="cap-idx">06</span><h3>设计、生图与办公交付</h3><p><code>design_render</code> 6 模板 × 6 主题渲染海报 / 社媒卡 / 信息图 / UI 稿（PNG / JPEG / PDF，带溢出自检）；<code>image_generate</code> 复用已配置 LLM 凭据生成配图与参考图编辑；<code>office_write</code> 生成 DOCX / XLSX / CSV / PPTX（10 主题 × 12 版式 × 4 预设，含原生图表与演讲者备注）与 PDF；右侧 12 类面板含交付物、变更审阅、对话大纲、Bot Home 与群聊房间。</p></article>
-            <article class="cap-card"><span class="cap-idx">07</span><h3>原生桌面体验</h3><p>Electron 41 原生窗口、系统托盘与单实例唤醒、分类系统通知与免打扰、命令面板 <code>Ctrl+K</code>、工作区文件跳转 <code>Ctrl+P</code>、多窗口与专注模式、全局唤醒 <code>Super+Shift+W</code>，以及带下载进度 / 速度与一键安装的 <code>electron-updater</code> 版本更新。</p></article>
+            <article class="cap-card"><span class="cap-idx">07</span><h3>原生桌面体验</h3><p>Electron 41 原生窗口、系统托盘与单实例唤醒、分类系统通知与免打扰、命令面板 <code>Ctrl+K</code>、工作区文件跳转 <code>Ctrl+P</code>、多窗口与专注模式、全局唤醒 <code>Super+Shift+W</code>，以及带下载进度 / 速度与一键安装的 <code>electron-updater</code> 版本更新；0.1.6 重做品牌化 NSIS 安装界面并并行加载对话域插件、后端与建窗重叠启动，冷启动与完全可用明显更快。</p></article>
             <article class="cap-card"><span class="cap-idx">08</span><h3>治理与可解释性</h3><p>三档访问模式与 <code>local/server/auto</code> 信任层级、参数级 allow/ask/deny 与会话授权回合末清空、Rules / Hooks 规则与自定义命令、PowerShell 编码命令解码扫描、HMAC-SHA256 审计链、三选回滚预览（最近 10 个检查点）与恢复前自动快照备份。智能体页 18 个页签，Bots 页 10 个页签。</p></article>
           </div>
         </div>
@@ -432,12 +432,12 @@
           <h2 class="section-title">不用记名字，一句话找到能用的 MCP 与技能。</h2>
           <p class="section-sub">
             在「MCP 与技能」页直接用自然语言搜索，例如「搜 GitHub 代码」「抓取网页的 MCP」「生图海报技能」「PDF 和 Word」。
-            <code>mcpSkills.search</code> 永远先跑本地语义排序，配置模型时再做语义再排序并给出一句推荐结论，模型不可用自动回退，全程不把本机凭据与路径送进提示词。
+            <code>mcpSkills.search</code> 从魔搭社区 / Hugging Face / 内置技能市场检索新候选（不搜索已安装或已配置内容），配置模型时再做语义再排序并给出一句推荐结论，模型不可用自动回退，全程不把本机凭据与路径送进提示词。
           </p>
           <div class="cap-grid">
-            <article class="cap-card"><span class="cap-idx">01</span><h3>本地语义排序，离线也能搜</h3><p>中文二元词 + 同义词联想、英文词边界与编辑距离拼写容错；按「名称 / 标签 / 工具 / 工具说明 / 描述 / 备注 / 分类 / 地址」加权打分，命中原因与 0–99% 匹配度一目了然。</p></article>
-            <article class="cap-card"><span class="cap-idx">02</span><h3>模型语义再排序 + 安全回退</h3><p>检测到已配置模型时，只让模型返回候选下标做语义再排序与推荐理由（15 秒超时、越界结果丢弃、10 分钟缓存）；未配置或调用失败静默回退本地联想并标注状态，不阻断使用。</p></article>
-            <article class="cap-card"><span class="cap-idx">03</span><h3>紧凑行列表与市场联动</h3><p>范围切换（全部 / MCP / 技能）、最近搜索、建议浮层、三阶段进度胶囊；无结果一键「去市场搜索」，列表、页签与筛选统一为紧凑行列表与下划线页签，减少纵向占用。</p></article>
+            <article class="cap-card"><span class="cap-idx">01</span><h3>市场语义检索，发现新能力</h3><p>中文二元词 + 同义词联想、英文词边界与编辑距离拼写容错；按「名称 / 标签 / 工具 / 工具说明 / 描述 / 来源」加权打分，命中原因与 0–99% 匹配度一目了然，结果可直接连接或安装。</p></article>
+            <article class="cap-card"><span class="cap-idx">02</span><h3>模型语义再排序 + 安全回退</h3><p>检测到已配置模型时，只让模型返回候选下标做语义再排序与推荐理由（15 秒超时、越界结果丢弃、2 分钟缓存）；未配置或调用失败静默回退市场匹配并标注状态，不阻断使用。</p></article>
+            <article class="cap-card"><span class="cap-idx">03</span><h3>市场卡片与一键连接</h3><p>范围切换（全部 / MCP / 技能）、最近搜索、建议浮层、三阶段进度胶囊；结果卡片直接提供「连接 / 配置 / 详情 / 安装」，连接后自动握手拉回工具清单并热加载生效。</p></article>
           </div>
         </div>
       </section>
@@ -494,7 +494,7 @@
             <div class="ct-row"><span>单安装包，零外部运行时依赖（无需 Node / Python）</span><span class="yes">✓</span><span class="no">—</span></div>
             <div class="ct-row"><span>7 种模型协议 / 12 家提供方，本机加密凭据</span><span class="yes">✓</span><span>Limited</span></div>
             <div class="ct-row"><span>89 个内置工具（含设计 / 生图 / 浏览器 / 电脑操作）+ MCP / 技能 / HTTP 自定义工具</span><span class="yes">✓</span><span>Partial</span></div>
-            <div class="ct-row"><span>MCP 与技能 AI 智能搜索（本地语义排序 + 模型语义再排序 + 自动回退）</span><span class="yes">✓</span><span class="no">—</span></div>
+            <div class="ct-row"><span>MCP 与技能 AI 智能搜索（市场语义检索 + 模型语义再排序 + 自动回退）</span><span class="yes">✓</span><span class="no">—</span></div>
             <div class="ct-row"><span>计划逐行批注三模式审批 + Goal 循环 + 运行中插话/排队</span><span class="yes">✓</span><span class="no">—</span></div>
             <div class="ct-row"><span>有身份的 Bots + 工作项看板 + 定时 / 连接器</span><span class="yes">✓</span><span class="no">—</span></div>
             <div class="ct-row"><span>三档权限 + 参数级审批 + 沙箱 + 哈希链审计</span><span class="yes">✓</span><span>Limited</span></div>
@@ -515,7 +515,7 @@
           <div class="faq-list">
             <details class="faq"><summary>数据会上传到云端吗？<span class="faq-ic"></span></summary><p>不会。后端只监听 <code>127.0.0.1</code>，会话、工作区、凭据、技能与记忆全部落在本机；凭据用 AES + DPAPI 加密存储。只有你主动配置的模型 API 会收到对应的推理请求。</p></details>
             <details class="faq"><summary>需要预先安装 Node 或 Python 吗？<span class="faq-ic"></span></summary><p>不需要。安装包内置自研后端、Rust 启动器与沙箱辅助进程，双击安装、启动即用，升级就是覆盖安装或应用内一键更新。</p></details>
-            <details class="faq"><summary>安装包大、装得慢吗？<span class="faq-ic"></span></summary><p>打包前通过 <code>collect:server</code> 脚本按后端真实生产运行时依赖裁剪 node_modules，并配合 NSIS 压缩与解压策略显著缩小体积；定制安装器默认「仅当前用户」，跳过安装范围选择页、避免 UAC 管理员授权弹窗，并在安装前自动关闭正在运行的 Wexora。</p></details>
+            <details class="faq"><summary>安装包大、装得慢吗？<span class="faq-ic"></span></summary><p>打包前通过 <code>collect:server</code> 脚本按后端真实生产运行时依赖裁剪 node_modules，并配合 NSIS 压缩与解压策略显著缩小体积；0.1.6 重做品牌化安装向导（微软雅黑 UI、品牌头图 / 侧栏 / 图标与统一完成页文案），默认「仅当前用户」，跳过安装范围选择页、避免 UAC 管理员授权弹窗，并在安装前自动关闭正在运行的 Wexora。</p></details>
             <details class="faq"><summary>卸载会删掉我的会话和密钥吗？<span class="faq-ic"></span></summary><p>不会。卸载只移除程序文件与快捷方式，会话历史、记忆、凭据与工作区文件都保留在你的用户目录，重装后可继续使用。</p></details>
             <details class="faq"><summary>支持哪些模型与协议？<span class="faq-ic"></span></summary><p>OpenAI Completions / Responses、Anthropic Messages、Ollama、Gemini、Azure OpenAI、AWS Bedrock 共 7 种协议，内置 12 家提供方、32 个目录模型，全部 7 类协议均支持在线发现模型清单，也支持任意 OpenAI 兼容端点与本地模型。</p></details>
             <details class="faq"><summary>工具调用怎么保证安全？<span class="faq-ic"></span></summary><p>默认「工作区内修改」，写 / 执行 / 联网走参数级审批；配合参数级 allow/ask/deny 规则、PowerShell 编码命令扫描、Windows Rust Job Object + CreateRestrictedToken 受限写沙箱，以及 HMAC-SHA256 链式防篡改审计日志。</p></details>
@@ -531,15 +531,15 @@
         <div class="wrap cta-inner">
           <p class="eyebrow">GET WEXORA · FREE &amp; MIT</p>
           <h2 class="cta-title">智能体该在你的机器上，<br />不是别人的服务器上。</h2>
-          <p class="cta-sub" id="dl-version">最新正式版 v0.1.5 · Windows 10 22H2+ x64</p>
+          <p class="cta-sub" id="dl-version">最新正式版 v0.1.6 · Windows 10 22H2+ x64</p>
           <div class="hero-actions">
-            <a id="dl-primary" class="btn btn-white" href="https://github.com/zhanghaonian/wexora/releases/download/v0.1.5/Wexora-Setup-0.1.5.exe">
-              <svg class="ic"><use href="#i-download"/></svg> 下载 Wexora-Setup-0.1.5.exe
+            <a id="dl-primary" class="btn btn-white" href="https://gitcode.com/usctgf/wexora/releases/download/v0.1.6/Wexora-Setup-0.1.6.exe">
+              <svg class="ic"><use href="#i-download"/></svg> 下载 Wexora-Setup-0.1.6.exe
             </a>
-            <a class="btn btn-border" href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">
-              <svg class="ic"><use href="#i-github"/></svg> Star on GitHub
+            <a class="btn btn-border" href="https://gitcode.com/usctgf/wexora" target="_blank" rel="noopener noreferrer">
+              <svg class="ic"><use href="#i-github"/></svg> 打开 GitCode 仓库
             </a>
-            <a class="btn btn-ghost" href="https://github.com/zhanghaonian/wexora/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">
+            <a class="btn btn-ghost" href="https://gitcode.com/usctgf/wexora/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">
               构建与排障说明 <svg class="ic"><use href="#i-external"/></svg>
             </a>
           </div>
@@ -555,25 +555,26 @@
       <div class="wrap footer-inner">
         <div class="footer-brand"><img class="brand-mark" src="./logo-mark.png" alt="" width="22" height="22" /><span>Wexora · 抵达未至之境</span></div>
         <div class="footer-cols">
-          <div><strong>Product</strong><a href="#demo">Live Demo</a><a href="#download">Download</a><a href="https://github.com/zhanghaonian/wexora/releases">Changelog</a><a href="#faq">FAQ</a></div>
-          <div><strong>Community</strong><a href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">GitHub</a><a href="https://github.com/zhanghaonian/wexora/issues" target="_blank" rel="noopener noreferrer">Issues</a><a href="https://github.com/zhanghaonian/wexora/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">Contributing</a></div>
-          <div><strong>Docs</strong><a href="https://github.com/zhanghaonian/wexora/blob/main/README.md" target="_blank" rel="noopener noreferrer">README</a><a href="https://github.com/zhanghaonian/wexora/blob/main/docs/BOTS.md" target="_blank" rel="noopener noreferrer">Bots</a><a href="https://github.com/zhanghaonian/wexora/blob/main/docs/OPS.md" target="_blank" rel="noopener noreferrer">运维与发布</a><a href="https://github.com/zhanghaonian/wexora/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a></div>
+          <div><strong>Product</strong><a href="#demo">Live Demo</a><a href="#download">Download</a><a href="https://gitcode.com/usctgf/wexora/releases" target="_blank" rel="noopener noreferrer">Changelog</a><a href="#faq">FAQ</a></div>
+          <div><strong>Community</strong><a href="https://gitcode.com/usctgf/wexora" target="_blank" rel="noopener noreferrer">GitCode</a><a href="https://github.com/zhanghaonian/wexora" target="_blank" rel="noopener noreferrer">GitHub</a><a href="https://gitcode.com/usctgf/wexora/issues" target="_blank" rel="noopener noreferrer">Issues</a></div>
+          <div><strong>Docs</strong><a href="https://gitcode.com/usctgf/wexora/blob/main/README.md" target="_blank" rel="noopener noreferrer">README</a><a href="https://gitcode.com/usctgf/wexora/blob/main/docs/BOTS.md" target="_blank" rel="noopener noreferrer">Bots</a><a href="https://gitcode.com/usctgf/wexora/blob/main/docs/OPS.md" target="_blank" rel="noopener noreferrer">运维与发布</a><a href="https://gitcode.com/usctgf/wexora/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a></div>
         </div>
       </div>
       <div class="wrap footer-bottom"><span>© 2026 Wexora · MIT License</span><span>本地优先 · 为使用智能体的人而造</span></div>
     </footer>
 
     <script>
-      /* 下载链接独立引导：不依赖 app.js 是否加载完整；网络异常时也始终保留可用的安装包直链与加速镜像 */
+      /* 下载链接独立引导：默认直挂 GitCode Release 国内直链，不依赖 app.js 是否加载完整 */
       (function () {
-        var DEFAULT_TAG = 'v0.1.5'
-        var DEFAULT_FILE = 'Wexora-Setup-0.1.5.exe'
-        var SITE_VERSION = '0.1.5'
-        var RELEASES = 'https://github.com/zhanghaonian/wexora/releases'
-        var API = 'https://api.github.com/repos/zhanghaonian/wexora/releases/latest'
-        var current = { tag: DEFAULT_TAG, file: DEFAULT_FILE, url: '', releaseUrl: '', mirrorUrl: '', sizeText: '' }
+        var DEFAULT_TAG = 'v0.1.6'
+        var DEFAULT_FILE = 'Wexora-Setup-0.1.6.exe'
+        var SITE_VERSION = '0.1.6'
+        var RELEASES = 'https://gitcode.com/usctgf/wexora/releases'
+        var API = 'https://api.gitcode.com/api/v5/repos/usctgf/wexora/releases'
+        var GITHUB_REPO = 'https://github.com/zhanghaonian/wexora'
+        var current = { tag: DEFAULT_TAG, file: DEFAULT_FILE, url: '', releaseUrl: '', sizeText: '' }
 
-        /* 线上 releases/latest 尚未发布到本站版本时，不回退覆盖本地声明的版本与直链 */
+        /* 线上最新版本尚未发布到本站版本时，不回退覆盖本地声明的版本与直链 */
         function partsOf(v) { return String(v || '').replace(/^v/, '').split(/[-+]/)[0].split('.').map(function (x) { return parseInt(x, 10) || 0 }) }
         function atLeast(tag, min) {
           var a = partsOf(tag), b = partsOf(min)
@@ -581,12 +582,10 @@
           return true
         }
 
-        function mirrorFor(u) { return 'https://gh-proxy.com/' + u }
         function computeUrls(tag, file) {
           current.tag = tag
           current.file = file
           current.url = RELEASES + '/download/' + encodeURIComponent(tag) + '/' + encodeURIComponent(file)
-          current.mirrorUrl = mirrorFor(current.url)
           current.releaseUrl = RELEASES + '/tag/' + encodeURIComponent(tag)
         }
         function setLabel(a, text) {
@@ -609,9 +608,9 @@
           if (box) {
             box.textContent = ''
             var items = [
-              { label: '加速镜像下载（官方链慢时点这里）', href: current.mirrorUrl, meta: 'GitHub 代理', blank: true },
               { label: 'Release 发布页', href: current.releaseUrl, meta: current.tag, blank: true },
-              { label: 'SHA-512 校验清单', href: RELEASES + '/download/' + encodeURIComponent(current.tag) + '/latest.yml', meta: 'latest.yml', blank: true }
+              { label: 'SHA-512 校验清单', href: RELEASES + '/download/' + encodeURIComponent(current.tag) + '/latest.yml', meta: 'latest.yml', blank: true },
+              { label: 'GitHub 仓库镜像', href: GITHUB_REPO, meta: 'GitHub', blank: true }
             ]
             items.forEach(function (it) {
               var a = document.createElement('a')
@@ -627,7 +626,7 @@
           var status = document.getElementById('dl-status')
           if (status) {
             status.textContent = (current.sizeText ? '安装包大小约 ' + current.sizeText + '。' : '') +
-              '若官方 GitHub 下载缓慢或中断，请点下方「加速镜像下载」；浏览器卡住未完成的旧下载请先在下载列表里取消。SmartScreen 提示时选「更多信息 → 仍要运行」。'
+              '安装包托管于 GitCode Release，国内直链下载；若浏览器卡住未完成的旧下载请先在下载列表里取消。SmartScreen 提示时选「更多信息 → 仍要运行」。'
           }
         }
         window.__wexoraSetDownloadRelease = function (info) {
@@ -635,7 +634,6 @@
           computeUrls(info.tag, info.file || (current.file || DEFAULT_FILE))
           if (info.url) current.url = info.url
           if (info.releaseUrl) current.releaseUrl = info.releaseUrl
-          current.mirrorUrl = mirrorFor(current.url)
           current.sizeText = info.sizeText || ''
           applyLinks()
         }
@@ -643,27 +641,39 @@
         computeUrls(DEFAULT_TAG, DEFAULT_FILE)
         applyLinks()
 
+        function pickRelease(list) {
+          if (!Array.isArray(list)) return null
+          var best = null
+          for (var i = 0; i < list.length; i++) {
+            var r = list[i]
+            if (!r || r.prerelease || !r.tag_name) continue
+            if (!atLeast(r.tag_name, SITE_VERSION)) continue
+            if (!best || atLeast(r.tag_name, best.tag_name)) best = r
+          }
+          return best
+        }
+
         function loadFromApi() {
           var controller = typeof AbortController !== 'undefined' ? new AbortController() : null
           var timer = controller ? setTimeout(function () { controller.abort() }, 8000) : null
-          fetch(API, { headers: { 'Accept': 'application/vnd.github+json' }, signal: controller ? controller.signal : undefined })
+          fetch(API, { headers: { 'Accept': 'application/json' }, signal: controller ? controller.signal : undefined })
             .then(function (res) {
               if (!res.ok) throw new Error('HTTP ' + res.status)
               return res.json()
             })
-            .then(function (data) {
+            .then(function (list) {
               if (timer) clearTimeout(timer)
-              if (!data || !data.tag_name) throw new Error('invalid release')
-              if (!atLeast(data.tag_name, SITE_VERSION)) return
+              var data = pickRelease(list)
+              if (!data) throw new Error('invalid release')
               var assets = Array.isArray(data.assets) ? data.assets : []
-              var inst = assets.find(function (a) { return /\.exe$/i.test(a.name || '') && !/blockmap/i.test(a.name || '') && /setup/i.test(a.name || '') })
-                || assets.find(function (a) { return /\.exe$/i.test(a.name || '') && !/blockmap/i.test(a.name || '') })
+              var inst = assets.find(function (a) { return a && a.type !== 'source' && /\.exe$/i.test(a.name || '') && !/blockmap/i.test(a.name || '') && /setup/i.test(a.name || '') })
+                || assets.find(function (a) { return a && a.type !== 'source' && /\.exe$/i.test(a.name || '') && !/blockmap/i.test(a.name || '') })
               var sizeText = inst && inst.size ? (inst.size / 1048576).toFixed(1) + ' MB' : ''
               window.__wexoraSetDownloadRelease({
                 tag: data.tag_name,
                 file: inst ? inst.name : ('Wexora-Setup-' + String(data.tag_name).replace(/^v/, '') + '.exe'),
                 url: inst && inst.browser_download_url ? inst.browser_download_url : '',
-                releaseUrl: data.html_url || '',
+                releaseUrl: RELEASES + '/tag/' + encodeURIComponent(data.tag_name),
                 sizeText: sizeText
               })
               var ver = document.getElementById('dl-version')
@@ -673,12 +683,12 @@
             })
             .catch(function () {
               if (timer) clearTimeout(timer)
-              /* API 超时或被限流时保持已生效的直链和镜像，不跳转到打不开的 GitHub 网页 */
+              /* API 超时或不可用时保持已生效的 GitCode 直链，不跳转到不可用的页面 */
             })
         }
         loadFromApi()
       })()
     </script>
-    <script src="./app.js?v=cap8" defer></script>
+    <script src="./app.js?v=016" defer></script>
   </body>
 </html>
