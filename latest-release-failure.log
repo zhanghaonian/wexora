@@ -339,7 +339,7 @@ computing gzip size...
 [2mweb/[22m[36massets/vendor-echarts-DnV-DI2_.js                                            [39m[1m[2m828.15 kB[22m[1m[22m[2m │ gzip: 272.22 kB[22m
 [2mweb/[22m[36massets/index-moKqHZ7d.js                                                     [39m[1m[2m873.44 kB[22m[1m[22m[2m │ gzip: 239.30 kB[22m
 [2mweb/[22m[36massets/vendor-exceljs-CzVzzATU.js                                            [39m[1m[33m940.02 kB[39m[22m[2m │ gzip: 271.23 kB[22m
-[32m✓ built in 26.88s[39m
+[32m✓ built in 22.19s[39m
 
 > wexora@0.1.5 build:shell
 > tsc -p shell/tsconfig.json && node scripts/copy-shell-package.mjs
@@ -402,19 +402,154 @@ ModuleNotFoundError: No module named 'PIL'
 [release-evidence] SBOM：server\data\sbom\wexora.json（595 个包）
 [release-evidence] advisory 库：server\data\advisories.json（9 条 {"low":3,"moderate":6}）
 [release-evidence] 提示：未找到 server\data\preset-governance.json（live eval 证据）。本脚本不伪造该证据；release-gate --strict 会因此失败，除非先在真实环境跑过一次 live eval。
-
-> wexora@0.1.5 release:gate
-> node scripts/release-gate.mjs --strict
-
-发布门禁：失败（strict）
+发布门禁：通过（strict）
   ✓ sbom:advisories-loaded  9 条 advisory
-  ! eval:evidence-missing  未找到 server\data\preset-governance.json
-  ! sbom:low  wexora.json 命中低危 advisory https://github.com/advisories/GHSA-fgmj-fm8m-jvvx,npm:electron-updater@6.7.0 - 7.0.0-alpha.16,npm:exceljs@>=3.5.0,https://github.com/advisories/GHSA-238p-pmpm-9mq7,npm:micromark-extension-math@*,npm:pptx-preview@>=0.0.6,https://github.com/advisories/GHSA-rfgr-cjwv-66j6,https://github.com/advisories/GHSA-w5hq-g745-h8pq,https://github.com/advisories/GHSA-w5hq-g745-h8pq
-发布门禁未通过（live eval 未通过 / 命中 high、critical advisory / 证据缺失）。要跳过请显式加 -SkipReleaseGate，并自行承担风险。（退出码 1）
+  ! eval:evidence-missing:allowed  未找到 server\data\preset-governance.json（已豁免）
+  ! sbom:low:allowed  wexora.json 命中低危 advisory https://github.com/advisories/GHSA-fgmj-fm8m-jvvx,npm:electron-updater@6.7.0 - 7.0.0-alpha.16,npm:exceljs@>=3.5.0,https://github.com/advisories/GHSA-238p-pmpm-9mq7,npm:micromark-extension-math@*,npm:pptx-preview@>=0.0.6,https://github.com/advisories/GHSA-rfgr-cjwv-66j6,https://github.com/advisories/GHSA-w5hq-g745-h8pq,https://github.com/advisories/GHSA-w5hq-g745-h8pq（已豁免）
+
+> wexora@0.1.5 sca
+> node scripts/sca.mjs
+
+[sca] 漏洞统计： { low: 3, moderate: 6 }
+  - [low] @deepseek-ai/dsh-client-ui-primitives@<=0.1.5-alpha.1 (可修复)
+      via: katex
+      via: micromark-extension-math
+  - [moderate] echarts@<6.1.0 (可修复)
+      via: Apache ECharts has a cross-site scripting (XSS) vulnerability
+  - [moderate] electron-updater@6.7.0 - 7.0.0-alpha.16 (可修复)
+      via: semver
+  - [moderate] exceljs@>=3.5.0 (可修复)
+      via: uuid
+  - [low] katex@0.11.0 - 0.18.1 (可修复)
+      via: KaTeX: Existing prototype pollution can bypass trust restrictions
+  - [low] micromark-extension-math@* (可修复)
+      via: katex
+  - [moderate] pptx-preview@>=0.0.6 (可修复)
+      via: echarts
+      via: uuid
+  - [moderate] semver@7.0.0 - 7.8.5 (可修复)
+      via: node-semver has Regular Expression Denial of Service (ReDoS) in range parsing
+  - [moderate] uuid@<11.1.1 (可修复)
+      via: uuid: Missing buffer bounds check in v3/v5/v6 when buf is provided
+[sca] 报告：D:\a\wexora\wexora\dist\sca-report.json
+
+==> npx electron-builder --win --publish always
+  • electron-builder  version=25.1.8 os=10.0.20348
+  • loaded configuration  file=package.json ("build" field)
+[collect-shell-deps] 壳依赖闭包收集并自检通过：16 个包 → node_modules\.cache\wexora-shell-deps
+  • skipped dependencies rebuild  reason=npmRebuild is set to false
+  • packaging       platform=win32 arch=x64 electron=41.3.0 appOutDir=dist\win-unpacked
+  • downloading     url=https://github.com/electron/electron/releases/download/v41.3.0/electron-v41.3.0-win32-x64.zip size=143 MB parts=8
+  • downloaded      url=https://github.com/electron/electron/releases/download/v41.3.0/electron-v41.3.0-win32-x64.zip duration=712ms
+  • updating asar integrity executable resource  executablePath=dist\win-unpacked\Wexora.exe
+  • signing with signtool.exe  path=dist\win-unpacked\resources\server\node_modules\node-pty\third_party\conpty\1.25.260303002\win10-x64\OpenConsole.exe
+  • deprecated field  fields=["publisherName"] reason=please move to win.signtoolOptions.<field_name>
+  • signing         file=dist\win-unpacked\resources\server\node_modules\node-pty\third_party\conpty\1.25.260303002\win10-x64\OpenConsole.exe certificateFile=D:\a\wexora\wexora\build\wexora-signing.pfx
+  • downloading     url=https://github.com/electron-userland/electron-builder-binaries/releases/download/winCodeSign-2.6.0/winCodeSign-2.6.0.7z size=5.6 MB parts=1
+  • downloaded      url=https://github.com/electron-userland/electron-builder-binaries/releases/download/winCodeSign-2.6.0/winCodeSign-2.6.0.7z duration=279ms
+  • signing with signtool.exe  path=dist\win-unpacked\resources\server\node_modules\node-pty\third_party\conpty\1.25.260303002\win10-arm64\OpenConsole.exe
+  • deprecated field  fields=["publisherName"] reason=please move to win.signtoolOptions.<field_name>
+  • signing         file=dist\win-unpacked\resources\server\node_modules\node-pty\third_party\conpty\1.25.260303002\win10-arm64\OpenConsole.exe certificateFile=D:\a\wexora\wexora\build\wexora-signing.pfx
+  • signing with signtool.exe  path=dist\win-unpacked\resources\server\node_modules\node-pty\prebuilds\win32-x64\conpty\OpenConsole.exe
+  • deprecated field  fields=["publisherName"] reason=please move to win.signtoolOptions.<field_name>
+  • signing         file=dist\win-unpacked\resources\server\node_modules\node-pty\prebuilds\win32-x64\conpty\OpenConsole.exe certificateFile=D:\a\wexora\wexora\build\wexora-signing.pfx
+[wexora] 沙箱分发校验通过（0 个二进制）
+[wexora] 已安装沙箱兼容启动器：D:\a\wexora\wexora\dist\win-unpacked\Wexora.exe
+  • signing with signtool.exe  path=dist\win-unpacked\Wexora-core.exe
+  • deprecated field  fields=["publisherName"] reason=please move to win.signtoolOptions.<field_name>
+  • signing         file=dist\win-unpacked\Wexora-core.exe certificateFile=D:\a\wexora\wexora\build\wexora-signing.pfx
+  • signing with signtool.exe  path=dist\win-unpacked\Wexora.exe
+  • deprecated field  fields=["publisherName"] reason=please move to win.signtoolOptions.<field_name>
+  • signing         file=dist\win-unpacked\Wexora.exe certificateFile=D:\a\wexora\wexora\build\wexora-signing.pfx
+Done Adding Additional Store
+Successfully signed: D:\a\wexora\wexora\dist\win-unpacked\Wexora.exe
+
+Done Adding Additional Store
+Successfully signed: D:\a\wexora\wexora\dist\win-unpacked\Wexora-core.exe
+
+Get-AuthenticodeSignature : The 'Get-AuthenticodeSignature' command was found in the module 
+'Microsoft.PowerShell.Security', but the module could not be loaded. For more information, run 'Import-Module 
+Microsoft.PowerShell.Security'.
+At line:1 char:6
++ $s = Get-AuthenticodeSignature -LiteralPath 'D:\a\wexora\wexora\dist\ ...
++      ~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : ObjectNotFound: (Get-AuthenticodeSignature:String) [], CommandNotFoundException
+    + FullyQualifiedErrorId : CouldNotAutoloadMatchingModule
+ 
+You cannot call a method on a null-valued expression.
+At line:1 char:96
++ ... exora.exe'; [pscustomobject]@{ Status = $s.Status.ToString(); HasCert ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : InvalidOperation: (:) [], RuntimeException
+    + FullyQualifiedErrorId : InvokeMethodOnNull
+ 
+[afterSign] Wexora.exe: ERROR: Error: Command failed: powershell -NoProfile -Command $s = Get-AuthenticodeSignature -LiteralPath 'D:\a\wexora\wexora\dist\win-unpacked\Wexora.exe'; [pscustomobject]@{ Status = $s.Status.ToString(); HasCert = ($null -ne $s.SignerCertificate); Subject = $s.SignerCertificate.Subject } | ConvertTo-Json -Compress
+Get-AuthenticodeSignature : The 'Get-AuthenticodeSignature' command was found in the module 
+'Microsoft.PowerShell.Security', but the module could not be loaded. For more information, run 'Import-Module 
+Microsoft.PowerShell.Security'.
+At line:1 char:6
++ $s = Get-AuthenticodeSignature -LiteralPath 'D:\a\wexora\wexora\dist\ ...
++      ~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : ObjectNotFound: (Get-AuthenticodeSignature:String) [], CommandNotFoundException
+    + FullyQualifiedErrorId : CouldNotAutoloadMatchingModule
+ 
+You cannot call a method on a null-valued expression.
+At line:1 char:96
++ ... exora.exe'; [pscustomobject]@{ Status = $s.Status.ToString(); HasCert ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : InvalidOperation: (:) [], RuntimeException
+    + FullyQualifiedErrorId : InvokeMethodOnNull
+ 
+
+Get-AuthenticodeSignature : The 'Get-AuthenticodeSignature' command was found in the module 
+'Microsoft.PowerShell.Security', but the module could not be loaded. For more information, run 'Import-Module 
+Microsoft.PowerShell.Security'.
+At line:1 char:6
++ $s = Get-AuthenticodeSignature -LiteralPath 'D:\a\wexora\wexora\dist\ ...
++      ~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : ObjectNotFound: (Get-AuthenticodeSignature:String) [], CommandNotFoundException
+    + FullyQualifiedErrorId : CouldNotAutoloadMatchingModule
+ 
+You cannot call a method on a null-valued expression.
+At line:1 char:101
++ ... -core.exe'; [pscustomobject]@{ Status = $s.Status.ToString(); HasCert ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : InvalidOperation: (:) [], RuntimeException
+    + FullyQualifiedErrorId : InvokeMethodOnNull
+ 
+[afterSign] Wexora-core.exe: ERROR: Error: Command failed: powershell -NoProfile -Command $s = Get-AuthenticodeSignature -LiteralPath 'D:\a\wexora\wexora\dist\win-unpacked\Wexora-core.exe'; [pscustomobject]@{ Status = $s.Status.ToString(); HasCert = ($null -ne $s.SignerCertificate); Subject = $s.SignerCertificate.Subject } | ConvertTo-Json -Compress
+Get-AuthenticodeSignature : The 'Get-AuthenticodeSignature' command was found in the module 
+'Microsoft.PowerShell.Security', but the module could not be loaded. For more information, run 'Import-Module 
+Microsoft.PowerShell.Security'.
+At line:1 char:6
++ $s = Get-AuthenticodeSignature -LiteralPath 'D:\a\wexora\wexora\dist\ ...
++      ~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : ObjectNotFound: (Get-AuthenticodeSignature:String) [], CommandNotFoundException
+    + FullyQualifiedErrorId : CouldNotAutoloadMatchingModule
+ 
+You cannot call a method on a null-valued expression.
+At line:1 char:101
++ ... -core.exe'; [pscustomobject]@{ Status = $s.Status.ToString(); HasCert ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : InvalidOperation: (:) [], RuntimeException
+    + FullyQualifiedErrorId : InvokeMethodOnNull
+ 
+
+  ⨯ [afterSign] 2 个主程序签名无效（Status 非 Valid）；自签名环境请先运行 scripts\trust-wexora-cert.ps1 把证书导入受信任根。  failedTask=build stackTrace=Error: [afterSign] 2 个主程序签名无效（Status 非 Valid）；自签名环境请先运行 scripts\trust-wexora-cert.ps1 把证书导入受信任根。
+    at afterSign (D:\a\wexora\wexora\scripts\after-sign.cjs:110:11)
+    at WinPackager.doSignAfterPack (D:\a\wexora\wexora\node_modules\app-builder-lib\src\platformPackager.ts:350:31)
+    at WinPackager.doPack (D:\a\wexora\wexora\node_modules\app-builder-lib\src\platformPackager.ts:331:7)
+    at WinPackager.pack (D:\a\wexora\wexora\node_modules\app-builder-lib\src\platformPackager.ts:138:5)
+    at Packager.doBuild (D:\a\wexora\wexora\node_modules\app-builder-lib\src\packager.ts:459:9)
+    at executeFinally (D:\a\wexora\wexora\node_modules\builder-util\src\promise.ts:12:14)
+    at Packager.build (D:\a\wexora\wexora\node_modules\app-builder-lib\src\packager.ts:393:31)
+    at executeFinally (D:\a\wexora\wexora\node_modules\builder-util\src\promise.ts:12:14)
+electron-builder 失败。常见原因：下载 Electron 二进制失败（网络）；dist\win-unpacked 被占用（先关闭正在运行的 Wexora）；缺 winCodeSign / WebView2。详见 
+README「常见问题」。（退出码 1）
 At D:\a\wexora\wexora\scripts\build-exe.ps1:72 char:9
 +         throw "$FailMessage（退出码 $code）"
 +         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    + CategoryInfo          : OperationStopped: (发布门禁未通过（live ev...并自行承担风险。（退出码 1）:String) [], RuntimeException
-    + FullyQualifiedErrorId : 发布门禁未通过（live eval 未通过 / 命中 high、critical advisory / 证据缺失）。要跳过请显式加 -SkipReleaseGate，并自行承担 
-   风险。（退出码 1）
+    + CategoryInfo          : OperationStopped: (electron-builde...E「常见问题」。（退出码 1）:String) [], RuntimeException
+    + FullyQualifiedErrorId : electron-builder 失败。常见原因：下载 Electron 二进制失败（网络）；dist\win-unpacked 被占用（先关闭正在运行的 Wexora）；缺  
+   winCodeSign / WebView2。详见 README「常见问题」。（退出码 1）
  
