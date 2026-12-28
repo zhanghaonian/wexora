@@ -100,17 +100,31 @@ module.exports = async function afterSign(context) {
   // NotTrusted / UnknownError，但文件确实已被 signtool 签名。允许这种
   // 「有签名但不受信任」的状态，仍然拒绝 NotSigned / 无证书。
   const allowSelfSigned = process.env.WEXORA_ALLOW_SELF_SIGNED === '1'
-  const acceptable = (info) => {
+  // PowerShell 的 Get-AuthenticodeSignature 在部分 CI 镜像上会因
+  // Microsoft.PowerShell.Security 加载失败而直接报错；此时用 signtool
+  // 独立验签（仍然要求签名真实存在），避免把「无法读取签名」当成未签名。
+  const signtoolVerify = (file) => {
+    const signtool = resolveSigntool()
+    if (!signtool) return false
+    try {
+      const out = execFileSync(signtool, ['verify', '/v', file], { encoding: 'utf8', windowsHide: true })
+      return /successfully verified/i.test(out)
+    } catch {
+      return false
+    }
+  }
+  const acceptable = (info, file) => {
     if (info.Status === 'Valid') return true
-    return allowSelfSigned && info.HasCert === true &&
-      (info.Status === 'NotTrusted' || info.Status === 'UnknownError')
+    if (!allowSelfSigned) return false
+    if (info.HasCert === true && (info.Status === 'NotTrusted' || info.Status === 'UnknownError')) return true
+    return String(info.Status).startsWith('ERROR') && signtoolVerify(file)
   }
   let failed = 0
   for (const file of mainExes) {
     const info = signatureInfo(file)
     console.log(`[afterSign] ${path.relative(outDir, file)}: ${info.Status}`)
     if (requireSigned) {
-      if (!acceptable(info)) failed += 1
+      if (!acceptable(info, file)) failed += 1
     } else if (info.Status === 'NotSigned' || String(info.Status).startsWith('ERROR')) {
       failed += 1
     }
