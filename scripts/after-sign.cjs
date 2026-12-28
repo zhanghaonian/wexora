@@ -96,12 +96,21 @@ module.exports = async function afterSign(context) {
   signExes(mainExes)
 
   const requireSigned = process.env.WEXORA_REQUIRE_SIGNED === '1'
+  // 0.1.5 使用自签名证书：CI 不会把证书导入受信任根，Status 通常是
+  // NotTrusted / UnknownError，但文件确实已被 signtool 签名。允许这种
+  // 「有签名但不受信任」的状态，仍然拒绝 NotSigned / 无证书。
+  const allowSelfSigned = process.env.WEXORA_ALLOW_SELF_SIGNED === '1'
+  const acceptable = (info) => {
+    if (info.Status === 'Valid') return true
+    return allowSelfSigned && info.HasCert === true &&
+      (info.Status === 'NotTrusted' || info.Status === 'UnknownError')
+  }
   let failed = 0
   for (const file of mainExes) {
     const info = signatureInfo(file)
     console.log(`[afterSign] ${path.relative(outDir, file)}: ${info.Status}`)
     if (requireSigned) {
-      if (info.Status !== 'Valid') failed += 1
+      if (!acceptable(info)) failed += 1
     } else if (info.Status === 'NotSigned' || String(info.Status).startsWith('ERROR')) {
       failed += 1
     }

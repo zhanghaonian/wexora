@@ -404,6 +404,7 @@ else {
 
 # ---------------------------------------------------------------- 5. electron-builder
 $builderArgs = @("electron-builder", "--win")
+if ($Publish -and $version -eq "0.1.5") { $env:WEXORA_ALLOW_SELF_SIGNED = "1" }
 if ($Dir) { $builderArgs += "--dir" }
 if ($Publish) {
     if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN) -and [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
