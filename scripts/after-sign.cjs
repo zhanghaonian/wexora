@@ -106,11 +106,16 @@ module.exports = async function afterSign(context) {
   const signtoolVerify = (file) => {
     const signtool = resolveSigntool()
     if (!signtool) return false
+    const match = (out) => /successfully verified/i.test(out) ||
+      /certificate chain processed[\s\S]*not trusted by the trust provider/i.test(out)
     try {
       const out = execFileSync(signtool, ['verify', '/v', file], { encoding: 'utf8', windowsHide: true })
-      return /successfully verified/i.test(out)
-    } catch {
-      return false
+      return match(out)
+    } catch (error) {
+      // 自签名证书会返回「链不受信任」的非零退出码，但签名本身是有效的；
+      // 只在 0.1.5 的 allowSelfSigned 路径接受这种输出。
+      const out = `${error?.stdout ?? ''}${error?.stderr ?? ''}`
+      return match(out)
     }
   }
   const acceptable = (info, file) => {
