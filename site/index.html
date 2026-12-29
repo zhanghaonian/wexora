@@ -28,9 +28,9 @@
         "description": "本地优先的智能体工作台：89 个内置工具（83 常规 + 6 Bot 专属）、7 种模型协议 / 12 家提供方、MCP 与技能 AI 智能搜索、视觉设计 / 生图 / 办公文件 / 浏览器自动化 / 电脑操作、Plan/Goal 与有身份的 Bots，后端仅监听 127.0.0.1，MIT 开源。",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Windows 10 22H2+ x64",
-        "softwareVersion": "0.1.7",
+        "softwareVersion": "0.2.1",
         "url": "https://zhanghaonian.github.io/wexora/",
-        "downloadUrl": "https://gitcode.com/usctgf/wexora/releases/download/v0.1.7/Wexora-Setup-0.1.7.exe",
+        "downloadUrl": "https://gitcode.com/usctgf/wexora/releases/download/v0.2.1/Wexora-Setup-0.2.1-inno.exe",
         "license": "https://opensource.org/licenses/MIT",
         "isAccessibleForFree": true,
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
@@ -144,7 +144,7 @@
         <div class="wrap hero-inner">
           <div class="eyebrow-pill">
             <span class="live-dot" aria-hidden="true"></span>
-            <span id="hero-pill-text">最新正式版 v0.1.7 · MIT 开源 · 无需账号</span>
+            <span id="hero-pill-text">最新正式版 v0.2.1 · MIT 开源 · 无需账号</span>
           </div>
           <h1 class="hero-title">抵达未至之境</h1>
           <p class="hero-kicker">SHIP WITH AGENTS, ON YOUR OWN MACHINE.</p>
@@ -154,7 +154,7 @@
             <strong>后端仅监听 127.0.0.1 + 令牌鉴权，会话 / 凭据 / 技能 / 记忆全部落在本机</strong>。
           </p>
           <div class="hero-actions">
-            <a id="hero-download" class="btn btn-white" href="https://gitcode.com/usctgf/wexora/releases/download/v0.1.7/Wexora-Setup-0.1.7.exe">
+            <a id="hero-download" class="btn btn-white" href="https://gitcode.com/usctgf/wexora/releases/download/v0.2.1/Wexora-Setup-0.2.1-inno.exe">
               <svg class="ic"><use href="#i-download"/></svg> 下载 Windows 安装包
             </a>
             <a class="btn btn-border" href="#demo">
@@ -164,7 +164,7 @@
               <svg class="ic"><use href="#i-github"/></svg> 查看源码
             </a>
           </div>
-          <p class="hero-subnote">Windows 10/11 x64 · 免装 Node / Python · 默认当前用户安装（无需管理员权限） · NSIS 定制安装器 · 后端生产依赖精简收集</p>
+          <p class="hero-subnote">Windows 10/11 x64 · 免装 Node / Python · 默认当前用户安装（无需管理员权限） · Inno Setup 定制安装器 · 后端生产依赖精简收集</p>
           <div class="hero-metrics" aria-label="核心指标">
             <div><strong>127.0.0.1</strong><span>仅监听本机，零云端托管</span></div>
             <div><strong>89</strong><span>内置工具 · MCP / 技能生态</span></div>
@@ -487,7 +487,7 @@
             <article class="cap-card"><span class="cap-idx">04</span><h3>记忆与上下文治理</h3><p>global / workspace / session 三作用域记忆，中文二元词 + 256 维哈希向量混合检索；<code>.wx-ctx</code> 分项用量与一键压缩（<code>/compact</code>），达窗口约 80% 自动压缩并先存检查点。</p></article>
             <article class="cap-card"><span class="cap-idx">05</span><h3>工作流与自动化</h3><p>12 种工作流节点（branch / parallel / foreach / subworkflow…）与 4 套模板，5 位 cron、文件 / 消息 / Webhook 触发；Bots 自动化 24 小时补跑、HMAC-SHA256 Webhook 与 worktree 隔离 Worker。</p></article>
             <article class="cap-card"><span class="cap-idx">06</span><h3>设计、生图与办公交付</h3><p><code>design_render</code> 6 模板 × 6 主题渲染海报 / 社媒卡 / 信息图 / UI 稿（PNG / JPEG / PDF，带溢出自检）；<code>image_generate</code> 复用已配置 LLM 凭据生成配图与参考图编辑；<code>office_write</code> 生成 DOCX / XLSX / CSV / PPTX（10 主题 × 12 版式 × 4 预设，含原生图表与演讲者备注）与 PDF；右侧 12 类面板含交付物、变更审阅、对话大纲、Bot Home 与群聊房间。</p></article>
-            <article class="cap-card"><span class="cap-idx">07</span><h3>原生桌面体验</h3><p>Electron 41 原生窗口、系统托盘与单实例唤醒、分类系统通知与免打扰、命令面板 <code>Ctrl+K</code>、工作区文件跳转 <code>Ctrl+P</code>、多窗口与专注模式、全局唤醒 <code>Super+Shift+W</code>，以及带下载进度 / 速度与一键安装的 <code>electron-updater</code> 版本更新；0.1.7 智能体工具循环取消步数与时长上限、全局隐藏子进程控制台窗口以杜绝运行期蓝色弹窗，并换用 Wexora 自有品牌 logo 与标题，冷启动后工作区与会话秒级出现。</p></article>
+            <article class="cap-card"><span class="cap-idx">07</span><h3>原生桌面体验</h3><p>Electron 41 原生窗口、系统托盘与单实例唤醒、分类系统通知与免打扰、命令面板 <code>Ctrl+K</code>、工作区文件跳转 <code>Ctrl+P</code>、多窗口与专注模式、全局唤醒 <code>Super+Shift+W</code>，以及带下载进度 / 速度与一键安装的 <code>electron-updater</code> 版本更新；0.2.1 通知图标改用 96×96 预生成图、托盘图标改用多尺寸 .ico 适配高 DPI、跨平台图标分流，并修复 Inno Setup 安装脚本中文编码，冷启动后工作区与会话秒级出现。</p></article>
             <article class="cap-card"><span class="cap-idx">08</span><h3>治理与可解释性</h3><p>三档访问模式与 <code>local/server/auto</code> 信任层级、参数级 allow/ask/deny 与会话授权回合末清空、Rules / Hooks 规则与自定义命令、PowerShell 编码命令解码扫描、HMAC-SHA256 审计链、三选回滚预览（最近 10 个检查点）与恢复前自动快照备份。智能体页 18 个页签，Bots 页 10 个页签。</p></article>
           </div>
         </div>
@@ -583,7 +583,7 @@
           <div class="faq-list">
             <details class="faq"><summary>数据会上传到云端吗？<span class="faq-ic"></span></summary><p>不会。后端只监听 <code>127.0.0.1</code>，会话、工作区、凭据、技能与记忆全部落在本机；凭据用 AES + DPAPI 加密存储。只有你主动配置的模型 API 会收到对应的推理请求。</p></details>
             <details class="faq"><summary>需要预先安装 Node 或 Python 吗？<span class="faq-ic"></span></summary><p>不需要。安装包内置自研后端、Rust 启动器与沙箱辅助进程，双击安装、启动即用，升级就是覆盖安装或应用内一键更新。</p></details>
-            <details class="faq"><summary>安装包大、装得慢吗？<span class="faq-ic"></span></summary><p>打包前通过 <code>collect:server</code> 脚本按后端真实生产运行时依赖裁剪 node_modules，并配合 NSIS 压缩与解压策略显著缩小体积；0.1.7 在此基础上换用全新品牌化安装向导（微软雅黑 UI、品牌头图 / 侧栏 / 图标与统一完成页文案），默认「仅当前用户」，跳过安装范围选择页、避免 UAC 管理员授权弹窗，并在安装前自动关闭正在运行的 Wexora。</p></details>
+            <details class="faq"><summary>安装包大、装得慢吗？<span class="faq-ic"></span></summary><p>打包前通过 <code>collect:server</code> 脚本按后端真实生产运行时依赖裁剪 node_modules，并配合 Inno Setup LZMA2 ultra64 压缩策略显著缩小体积；0.2.1 在此基础上修复了安装脚本中文编码（避免乱码导致编译失败），默认「仅当前用户」，跳过安装范围选择页、避免 UAC 管理员授权弹窗，并在安装前自动关闭正在运行的 Wexora。</p></details>
             <details class="faq"><summary>卸载会删掉我的会话和密钥吗？<span class="faq-ic"></span></summary><p>不会。卸载只移除程序文件与快捷方式，会话历史、记忆、凭据与工作区文件都保留在你的用户目录，重装后可继续使用。</p></details>
             <details class="faq"><summary>支持哪些模型与协议？<span class="faq-ic"></span></summary><p>OpenAI Completions / Responses、Anthropic Messages、Ollama、Gemini、Azure OpenAI、AWS Bedrock 共 7 种协议，内置 12 家提供方、32 个目录模型，全部 7 类协议均支持在线发现模型清单，也支持任意 OpenAI 兼容端点与本地模型。</p></details>
             <details class="faq"><summary>工具调用怎么保证安全？<span class="faq-ic"></span></summary><p>默认「工作区内修改」，写 / 执行 / 联网走参数级审批；配合参数级 allow/ask/deny 规则、PowerShell 编码命令扫描、Windows Rust Job Object + CreateRestrictedToken 受限写沙箱，以及 HMAC-SHA256 链式防篡改审计日志。</p></details>
@@ -599,10 +599,10 @@
         <div class="wrap cta-inner">
           <p class="eyebrow">GET WEXORA · FREE &amp; MIT</p>
           <h2 class="cta-title">单安装包，零外部运行时依赖。<br />内置后端、Rust 启动器与沙箱进程。</h2>
-          <p class="cta-sub" id="dl-version">最新正式版 v0.1.7 · Windows 10 22H2+ x64</p>
+          <p class="cta-sub" id="dl-version">最新正式版 v0.2.1 · Windows 10 22H2+ x64</p>
           <div class="hero-actions">
-            <a id="dl-primary" class="btn btn-white" href="https://gitcode.com/usctgf/wexora/releases/download/v0.1.7/Wexora-Setup-0.1.7.exe">
-              <svg class="ic"><use href="#i-download"/></svg> 下载 Wexora-Setup-0.1.7.exe
+            <a id="dl-primary" class="btn btn-white" href="https://gitcode.com/usctgf/wexora/releases/download/v0.2.1/Wexora-Setup-0.2.1-inno.exe">
+              <svg class="ic"><use href="#i-download"/></svg> 下载 Wexora-Setup-0.2.1-inno.exe
             </a>
             <a class="btn btn-border" href="https://gitcode.com/usctgf/wexora" target="_blank" rel="noopener noreferrer">
               <svg class="ic"><use href="#i-github"/></svg> 打开 GitCode 仓库
@@ -667,9 +667,9 @@
     <script>
       /* 下载链接独立引导：默认直挂 GitCode Release 国内直链，不依赖 app.js 是否加载完整 */
       (function () {
-        var DEFAULT_TAG = 'v0.1.7'
-        var DEFAULT_FILE = 'Wexora-Setup-0.1.7.exe'
-        var SITE_VERSION = '0.1.7'
+        var DEFAULT_TAG = 'v0.2.1'
+        var DEFAULT_FILE = 'Wexora-Setup-0.2.1-inno.exe'
+        var SITE_VERSION = '0.2.1'
         var RELEASES = 'https://gitcode.com/usctgf/wexora/releases'
         var API = 'https://api.gitcode.com/api/v5/repos/usctgf/wexora/releases'
         var GITHUB_REPO = 'https://github.com/zhanghaonian/wexora'

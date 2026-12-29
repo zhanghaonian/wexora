@@ -14,7 +14,7 @@
   'use strict'
 
   var API = 'https://api.gitcode.com/api/v5/repos/usctgf/wexora/releases'
-  var SITE_VERSION = '0.1.7'
+  var SITE_VERSION = '0.2.1'
   var REPO = 'https://gitcode.com/usctgf/wexora'
   var RELEASES = REPO + '/releases'
   var ACTIONS = REPO + '/pipelines'
@@ -972,8 +972,8 @@
       },
       creator: {
         tab: 'creator',
-        title: 'Wexora 0.1.7 发布海报与配套物料',
-        user: '用「设计创作」预设做一套 Wexora 0.1.7 发布物料：先生成一张无字玻璃质感底图，再用 design_render 叠加中文标题输出社媒卡 PNG 与可编辑 HTML，把发布说明导出成 PDF，最后用 browser_cdp 与 computer_use 校验预览效果。',
+        title: 'Wexora 0.2.1 发布海报与配套物料',
+        user: '用「设计创作」预设做一套 Wexora 0.2.1 发布物料：先生成一张无字玻璃质感底图，再用 design_render 叠加中文标题输出社媒卡 PNG 与可编辑 HTML，把发布说明导出成 PDF，最后用 browser_cdp 与 computer_use 校验预览效果。',
         snapDuration: 21200,
         items: [
           { kind: 'reason', text: '按「设计创作」专项能力工作流分工：带中文排版的海报与 UI 稿交给 design_render（6 模板 × 6 主题，HTML/Chromium 精确排版并自检文字截断）；无字质感底图交给 image_generate（自动复用已配置的 LLM 提供方凭据，支持 OpenAI Images / Gemini 与参考图编辑）；PDF 发布说明交给 office_write；本地预览与桌面校验用 browser_cdp 和 computer_use。' },
@@ -985,7 +985,7 @@
               produces: {
                 path: 'output/wexora-launch-bg.png', size: 1843200, previewType: 'image',
                 desc: '1024 × 1536 · 无字玻璃质感底图',
-                text: 'Wexora 0.1.7 · 无字玻璃质感底图（1024 × 1536）\n\n用于 design_render 叠加精确中文标题与信息层级。'
+                text: 'Wexora 0.2.1 · 无字玻璃质感底图（1024 × 1536）\n\n用于 design_render 叠加精确中文标题与信息层级。'
               },
               ms: 760
             }
@@ -993,12 +993,12 @@
           {
             kind: 'tool', tool: {
               name: 'design_render', summary: 'social-card · dark-tech · 输出 PNG + 可编辑 HTML', bodyKind: 'io', mutating: true,
-              input: '{"template":"social-card","theme":"dark-tech","format":"png","scale":2,"items":[{"title":"抵达未至之境","text":"Wexora 0.1.7 · 89 个内置工具，全部跑在本机"}]}',
-              output: '已渲染 output/wexora-0.1.7-social-card.png（2160 × 2880，scale=2）并保留同名可编辑 HTML。\n溢出检测 warnings: [] · 回传 1x 预览自检通过，无文字截断。',
+              input: '{"template":"social-card","theme":"dark-tech","format":"png","scale":2,"items":[{"title":"抵达未至之境","text":"Wexora 0.2.1 · 89 个内置工具，全部跑在本机"}]}',
+              output: '已渲染 output/wexora-0.2.1-social-card.png（2160 × 2880，scale=2）并保留同名可编辑 HTML。\n溢出检测 warnings: [] · 回传 1x 预览自检通过，无文字截断。',
               produces: {
-                path: 'output/wexora-0.1.7-social-card.png', size: 2418680, previewType: 'image',
+                path: 'output/wexora-0.2.1-social-card.png', size: 2418680, previewType: 'image',
                 desc: '社媒卡 · dark-tech · 2160 × 2880 · PNG + HTML',
-                text: 'Wexora 0.1.7\n抵达未至之境\n\n89 内置工具 · 5 大智能体能力\n设计渲染 / 生图 / 办公文件 / 浏览器自动化 / 电脑操作\n127.0.0.1 only · MIT 开源'
+                text: 'Wexora 0.2.1\n抵达未至之境\n\n89 内置工具 · 5 大智能体能力\n设计渲染 / 生图 / 办公文件 / 浏览器自动化 / 电脑操作\n127.0.0.1 only · MIT 开源'
               },
               rejectNote: '视觉渲染写入未获放行，已保留排版参数与自检结果，未生成 PNG / HTML 文件。',
               ms: 980
@@ -1007,12 +1007,12 @@
           {
             kind: 'tool', tool: {
               name: 'office_write', summary: 'format=pdf · 发布说明排版与 Chromium 打印', bodyKind: 'io', mutating: true,
-              input: '{"format":"pdf","title":"Wexora 0.1.7 发布说明","header_text":"Wexora · 本地优先的智能体工作台","page_numbers":true}',
-              output: '已通过 Chromium 打印生成 output/Wexora-0.1.7-release-notes.pdf（4 页，含页眉与页码），自动进入右侧「交付物」面板。',
+              input: '{"format":"pdf","title":"Wexora 0.2.1 发布说明","header_text":"Wexora · 本地优先的智能体工作台","page_numbers":true}',
+              output: '已通过 Chromium 打印生成 output/Wexora-0.2.1-release-notes.pdf（4 页，含页眉与页码），自动进入右侧「交付物」面板。',
               produces: {
-                path: 'output/Wexora-0.1.7-release-notes.pdf', size: 512400, previewType: 'document',
+                path: 'output/Wexora-0.2.1-release-notes.pdf', size: 512400, previewType: 'document',
                 desc: '4 页 · PDF · 页眉与页码',
-                text: '# Wexora 0.1.7 发布说明\n\n## 核心新增\n\n- 智能体工具循环取消步数与时长上限，只要模型还在调用工具就会一直跑到计划做完\n- 全局隐藏后端与壳层的子进程控制台窗口，运行期不再弹出蓝色命令行窗口\n- 左上角 logo、窗口标题与首屏文案全面换成 Wexora 自有品牌\n\n## 修复\n\n- 修复安装后长时间「加载中」：WebSocket 握手鉴权不再被误拒，工作区 / 会话 / Bots 秒级出现\n- 修复对话域插件单槽位重复注册异常与 RPC 路由重复告警'
+                text: '# Wexora 0.2.1 发布说明\n\n## 核心新增\n\n- 智能体工具循环取消步数与时长上限，只要模型还在调用工具就会一直跑到计划做完\n- 全局隐藏后端与壳层的子进程控制台窗口，运行期不再弹出蓝色命令行窗口\n- 左上角 logo、窗口标题与首屏文案全面换成 Wexora 自有品牌\n\n## 修复\n\n- 修复安装后长时间「加载中」：WebSocket 握手鉴权不再被误拒，工作区 / 会话 / Bots 秒级出现\n- 修复对话域插件单槽位重复注册异常与 RPC 路由重复告警'
               },
               rejectNote: 'PDF 发布说明写入未获放行，已在下方回复中给出完整版本要点。',
               ms: 720
@@ -1021,7 +1021,7 @@
           {
             kind: 'tool', tool: {
               name: 'browser_cdp', summary: 'snapshot → screenshot 校验渲染结果', bodyKind: 'io', mutating: false,
-              input: '{"action":"snapshot","headless":true,"url":"file:///output/wexora-0.1.7-social-card.html"}',
+              input: '{"action":"snapshot","headless":true,"url":"file:///output/wexora-0.2.1-social-card.html"}',
               output: '已自动发现 Edge 并打开受控标签；snapshot 返回 e1/e3 等 ref，截图回传确认中文标题与按钮区无截断，控制台无报错。',
               ms: 620
             }
@@ -1035,7 +1035,7 @@
             }
           }
         ],
-        answer: '## Wexora 0.1.7 发布物料已就绪\n\n- **底图**：`image_generate` 自动复用已配置的 LLM 提供方凭据，生成无字玻璃质感底图（1024 × 1536），支持参考图 / 蒙版编辑与透明背景。\n- **社媒卡**：`design_render` 采用 `social-card` × `dark-tech` 模板叠加精确中文标题，输出 PNG + 可编辑 HTML，自带文字截断 / 溢出检测与 1x 预览自检（本次 `warnings: []`）。\n- **发布说明**：`office_write` 以 Chromium 打印生成 4 页 PDF（含页眉与页码），自动进入右侧「交付物」面板；PPTX 现支持 **10 主题 × 12 版式 × 4 预设**，含原生矢量图表与演讲者备注。\n- **闭环校验**：`browser_cdp` 以 `snapshot → ref 操作 → screenshot` 验证页面渲染；`computer_use` 通过 `observe / ui_tree` 校验桌面预览，中文长文本走剪贴板粘贴并自动恢复原剪贴板。\n\n点击对话下方的文件卡片即可在右侧预览，或切到「设计创作」预设直接复用这套工作流。',
+        answer: '## Wexora 0.2.1 发布物料已就绪\n\n- **底图**：`image_generate` 自动复用已配置的 LLM 提供方凭据，生成无字玻璃质感底图（1024 × 1536），支持参考图 / 蒙版编辑与透明背景。\n- **社媒卡**：`design_render` 采用 `social-card` × `dark-tech` 模板叠加精确中文标题，输出 PNG + 可编辑 HTML，自带文字截断 / 溢出检测与 1x 预览自检（本次 `warnings: []`）。\n- **发布说明**：`office_write` 以 Chromium 打印生成 4 页 PDF（含页眉与页码），自动进入右侧「交付物」面板；PPTX 现支持 **10 主题 × 12 版式 × 4 预设**，含原生矢量图表与演讲者备注。\n- **闭环校验**：`browser_cdp` 以 `snapshot → ref 操作 → screenshot` 验证页面渲染；`computer_use` 通过 `observe / ui_tree` 校验桌面预览，中文长文本走剪贴板粘贴并自动恢复原剪贴板。\n\n点击对话下方的文件卡片即可在右侧预览，或切到「设计创作」预设直接复用这套工作流。',
         partialAnswer: '底图生成与 `browser_cdp` / `computer_use` 只读校验已完成，但海报或 PDF 写入未获授权，因此**没有生成最终交付文件**。\n\n切回「工作区内修改」并批准 `design_render` / `office_write` 后，即可补齐 PNG + 可编辑 HTML 与 PDF 发布说明。'
       },
       mcp: {
@@ -4513,7 +4513,7 @@
       stage.setAttribute('style', 'position:relative;min-height:260px;border-radius:14px;overflow:hidden;border:1px solid rgba(255,255,255,.12);background:radial-gradient(120% 90% at 20% 10%,#2f6bff55 0%,transparent 55%),linear-gradient(150deg,#0b1020 0%,#141a2e 48%,#070a12 100%);color:#f5f7ff;padding:28px;display:flex;flex-direction:column;justify-content:space-between')
       var top = el('div')
       top.setAttribute('style', 'display:flex;align-items:center;justify-content:space-between;font-size:11px;letter-spacing:.12em;color:#b7c8fe')
-      top.appendChild(el('span', '', 'WEXORA · 0.1.7'))
+      top.appendChild(el('span', '', 'WEXORA · 0.2.1'))
       top.appendChild(el('span', '', file.desc || 'IMAGE PREVIEW'))
       stage.appendChild(top)
       var mid = el('div')
@@ -5963,7 +5963,7 @@
       var url = safeUrl(installer.browser_download_url)
       if (typeof window.__wexoraSetDownloadRelease === 'function') {
         window.__wexoraSetDownloadRelease({
-          tag: tag || 'v0.1.7',
+          tag: tag || 'v0.2.1',
           file: installer.name,
           url: url,
           releaseUrl: RELEASES + '/tag/' + encodeURIComponent(tag),
