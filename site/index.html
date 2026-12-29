@@ -63,8 +63,8 @@
         }
       })()
     </script>
-    <link rel="stylesheet" href="./real-client.css?v=017" />
-    <link rel="stylesheet" href="./styles.css?v=017" />
+    <link rel="stylesheet" href="./real-client.css?v=018" />
+    <link rel="stylesheet" href="./styles.css?v=018" />
   </head>
   <body>
     <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
@@ -114,7 +114,7 @@
         </a>
         <nav class="nav" aria-label="主导航">
           <a href="#demo">智能体</a>
-          <a href="#killer">五大能力</a>
+          <a href="#killer">工具链</a>
           <a href="#bots">Bots</a>
           <a href="#capabilities">能力</a>
           <a href="#smart-search">AI 搜索</a>
@@ -149,8 +149,9 @@
           <h1 class="hero-title">抵达未至之境</h1>
           <p class="hero-kicker">SHIP WITH AGENTS, ON YOUR OWN MACHINE.</p>
           <p class="hero-sub">
-            不是又一个聊天网页，而是装进你电脑里的<strong>智能体操作系统</strong>：多智能体编排、89 个内置工具、
-            视觉设计 / 生图 / 办公文件 / 浏览器 / 电脑操作、MCP 与技能 AI 智能搜索、Plan 逐行批注审批与 Goal 自动循环、有身份的 Bots 与 7 种模型协议，全部原生运行——<strong>数据不出本机，能力不设天花板</strong>。
+            Electron 41 + React 18 + Rust 的完整智能体工作台：多智能体编排、89 个静态注册内置工具、
+            MCP 三传输五鉴权、Plan 逐行批注审批与 Goal 自动循环、有身份的 Bots 与 worktree worker、7 种模型协议——
+            <strong>后端仅监听 127.0.0.1 + 令牌鉴权，会话 / 凭据 / 技能 / 记忆全部落在本机</strong>。
           </p>
           <div class="hero-actions">
             <a id="hero-download" class="btn btn-white" href="https://gitcode.com/usctgf/wexora/releases/download/v0.1.7/Wexora-Setup-0.1.7.exe">
@@ -179,9 +180,9 @@
           <div class="demo-head">
             <div>
               <p class="eyebrow">LIVE WORKSPACE · 与真实客户端同源设计</p>
-              <h2 class="demo-title">不是截图，是能用的智能体。</h2>
+              <h2 class="demo-title">同一个 DOM 结构，同一套设计变量。</h2>
             </div>
-            <div class="demo-badge"><span class="live-dot"></span> 可交互演示 · 支持五大能力 / MCP 与技能 AI 智能搜索 / 计划逐行批注 / 非阻塞提问 / 插话排队 / 一键压缩</div>
+            <div class="demo-badge"><span class="live-dot"></span> 可交互演示 · 多智能体编排 / 计划逐行批注 / 非阻塞提问 / 插话排队 / 变更审阅与范围化回滚 / 一键压缩</div>
           </div>
           <div class="tabbar" role="tablist" aria-label="演示场景">
             <button class="tab on" data-tab="orchestrate" role="tab" aria-selected="true">多智能体编排</button>
@@ -375,54 +376,54 @@
             <div class="num-cell"><strong class="num-value" data-count="24">0</strong><span>小时自动化补跑</span></div>
             <div class="num-cell"><strong class="num-value" data-count="512">0</strong><span>KiB 环形任务缓冲</span></div>
           </div>
-          <p class="numbers-foot">数字背后是完整的本地实现，不是网页套壳的临时缝合。</p>
+          <p class="numbers-foot">每个数字都对应 <code>server/src/tools/</code> 下的静态注册与 <code>npm run verify:capabilities</code> 的端到端用例。</p>
         </div>
       </section>
 
-      <!-- ======================================================= 五大核心能力 -->
+      <!-- ======================================================= 内置工具链 -->
       <section class="section section-alt" id="killer">
         <div class="wrap">
-          <p class="eyebrow">FIVE KILLER SKILLS · BUILT-IN, NOT PLUG-INS</p>
-          <h2 class="section-title">不只是聊天。<br />它能直接把活干完。</h2>
+          <p class="eyebrow">BUILT-IN TOOLCHAIN · 89 个静态注册工具 + MCP 动态工具</p>
+          <h2 class="section-title">89 个内置工具，<br />每一个都对应真实代码路径。</h2>
           <p class="section-sub">
-            五大核心能力开箱即用、零外部依赖：智能体从「说」到「做」的最后一公里，全部内置为真实工具。
-            设计稿、配图、办公文件、浏览器操作、桌面软件操作——一次会话，直接交付产物。
+            不是把网页 iframe 进来，也不是外挂脚本拼装：<code>design_render</code> / <code>image_generate</code> / <code>office_write</code> / <code>browser_cdp</code> / <code>computer_use</code> 是与 83 个常规工具一起在 <code>server/src/tools/</code> 下静态注册的真实服务端实现，
+            经 <code>npm run verify:capabilities</code> 做 30 项端到端自检。产物自动进入右侧「交付物」面板，过程在对话流中全程可见。
           </p>
           <div class="killer-grid">
             <article class="killer-card">
               <span class="killer-idx">01</span>
-              <h3>视觉设计 <code>design_render</code></h3>
-              <p>6 种模板（海报 / 社媒卡 / 信息图 / 封面 / UI 稿 / 品牌板）× 6 套主题 × 自定义 HTML，输出 PNG / JPEG / PDF 并保留可编辑源文件。自动检测文字截断与超出版心，回传预览供模型自检。</p>
-              <div class="killer-tags"><span>1080×1440</span><span>溢出自检</span><span>可编辑 HTML</span></div>
+              <h3>视觉渲染 <code>design_render</code></h3>
+              <p>Chromium 无头实例渲染 HTML/自定义模板：6 种画布（poster / social-card / infographic / cover / ui-mockup / brand-board）× 6 套主题，输出 PNG / JPEG / PDF 并保留可编辑 <code>.html</code> 源文件。返回 <code>warnings</code>（文字截断 / 超出版心）并回传 1x 预览供模型自检——看到 warnings 会主动缩文案或拆页，而不是直接交付。</p>
+              <div class="killer-tags"><span>Chromium 渲染</span><span>warnings 自检</span><span>scale=1–3 清晰度</span></div>
             </article>
             <article class="killer-card">
               <span class="killer-idx">02</span>
-              <h3>图片生成 <code>image_generate</code></h3>
-              <p>OpenAI Images（含 /images/edits 参考图与蒙版局部重绘）与 Gemini 原生图像模型。自动复用已配置 LLM 提供方密钥，支持多图、透明背景、竖版/横版/方图与预览回传。</p>
-              <div class="killer-tags"><span>参考图编辑</span><span>透明背景</span><span>多图并发生成</span></div>
+              <h3>图像生成 <code>image_generate</code></h3>
+              <p>OpenAI Images（<code>/images/edits</code> 参考图 + <code>mask_path</code> 局部重绘）与 Gemini <code>generateContent</code>（<code>inlineData</code> 输出）。凭据自动复用已配置 LLM 提供方密钥，支持 <code>count: 1–4</code>、<code>background: transparent</code>、<code>output_format: png/jpeg/webp</code>，内置限流与 5xx 重试、图片 URL 逐跳 SSRF 防护。</p>
+              <div class="killer-tags"><span>多图并发</span><span>蒙版重绘</span><span>SSRF 逐跳防护</span></div>
             </article>
             <article class="killer-card">
               <span class="killer-idx">03</span>
-              <h3>办公交付 <code>office_write</code></h3>
-              <p>DOCX（多级标题 / 图片 / 页眉页脚页码）、XLSX（公式 / 货币百分比日期 / 自动列宽 / 筛选合并）、PPTX（10 主题 × 12 版式 × 4 预设 + 原生矢量图表 + 演讲者备注）、PDF、CSV。产物自动进入「交付物」面板。</p>
-              <div class="killer-tags"><span>原生矢量图表</span><span>演讲者备注</span><span>自动列宽</span></div>
+              <h3>办公文件 <code>office_write</code></h3>
+              <p><code>docx</code>（多级标题 / 图片嵌入 / 页眉页脚页码）、<code>xlsx</code>（公式 <code>=SUM(...)</code> / currency·percent·date 格式 / <code>fullCalcOnLoad</code> 打开自动重算）、<code>pptx</code>（10 主题 × 12 版式 × 4 预设 + 原生矢量 <code>chart</code> + <code>notes</code> 演讲者备注）、<code>pdf</code>（Chromium 打印）、<code>csv</code>。内容过密返回 <code>warnings</code> 提示拆页。</p>
+              <div class="killer-tags"><span>原生矢量图表</span><span>打开自动重算</span><span>notes 演讲者备注</span></div>
             </article>
             <article class="killer-card">
               <span class="killer-idx">04</span>
-              <h3>浏览器自动化 <code>browser_cdp</code></h3>
-              <p>自动发现 Chrome / Edge（注册表定位），snapshot 取 ref → click / fill / select → wait 验证 的稳定闭环。多标签、元素快照、截图回传、导出 PDF、控制台日志、崩溃自动重建，SSRF 与域名 allowlist 守卫。</p>
-              <div class="killer-tags"><span>ref 元素定位</span><span>多标签页</span><span>崩溃自动重建</span></div>
+              <h3>浏览器 <code>browser_cdp</code></h3>
+              <p>按环境变量 → 常见路径 → 注册表 <code>App Paths</code> 定位 Chrome / Edge。传输层用 Buffer <code>\0</code> 二进制安全分帧（不截断 UTF-8），27 个 action 含 <code>snapshot</code>（返回 <code>e1</code> / <code>e3</code> ref）、<code>fill</code> 对不可编辑目标明确报错而非静默假成功、<code>upload</code> 传文件给 <code>&lt;input type=file&gt;</code>、<code>pdf</code> 导出、<code>console</code> 抓日志、崩溃状态自动重置。导航与下载受 SSRF + 域名 allowlist 守卫。</p>
+              <div class="killer-tags"><span>ref 元素快照</span><span>二进制安全分帧</span><span>崩溃自动重建</span></div>
             </article>
             <article class="killer-card">
               <span class="killer-idx">05</span>
-              <h3>电脑操作 <code>computer_use</code></h3>
-              <p>observe 截图+网格坐标 → focus_window 聚焦 → ui_tree 控件枚举 → ui_action 原生 Invoke·ValuePattern 操作的安全闭环。中文长文本剪贴板粘贴并恢复原剪贴板，多显示器虚拟屏截图，DPI 感知。</p>
-              <div class="killer-tags"><span>控件树操作</span><span>多显示器</span><span>中文剪贴板</span></div>
+              <h3>桌面 <code>computer_use</code></h3>
+              <p>Windows UI Automation 闭环：<code>observe</code>（压缩预览图 + 前台窗口标题/位置/尺寸 + 光标坐标）→ <code>focus_window</code>（子串匹配）→ <code>ui_tree</code>（枚举控件名称 / AutomationId）→ <code>ui_action</code>（<code>invoke</code> / <code>setValue</code> / <code>toggle</code>）。老派控件不支持 ValuePattern 时自动回退「点击中心聚焦 → Ctrl+A → 粘贴」；中文长文本走剪贴板粘贴并恢复原剪贴板。截图 DPI 感知，支持多显示器虚拟屏。</p>
+              <div class="killer-tags"><span>UI Automation</span><span>ValuePattern 回退</span><span>DPI 感知</span></div>
             </article>
             <article class="killer-card killer-card--manifesto">
-              <h3>五大能力，同一个会话</h3>
-              <p>从「读数据」到「生成图表」再到「排版成 PPT」最后「打开浏览器交付」，智能体在一条会话里串起完整链路。不需要你切工具、复制粘贴、手动导出。</p>
-              <div class="killer-tags"><span>单会话链路</span><span>产物自动归集</span></div>
+              <h3>写保护与溢出</h3>
+              <p>路径与符号链接逃逸拦截、写入前哈希 / mtime 外部修改观察、原子写入；超过 50 KB 的大输出自动溢出落盘避免撑爆上下文。<code>read-only</code> 模式拦截写入、执行、网络与未注册工具。</p>
+              <div class="killer-tags"><span>原子写入</span><span>溢出落盘</span><span>read-only 拦截</span></div>
             </article>
           </div>
         </div>
@@ -440,7 +441,7 @@
       <section class="section" id="bots">
         <div class="wrap">
           <p class="eyebrow">WEXORA BOTS · YOUR AI TEAMMATES</p>
-          <h2 class="section-title">有身份的本地智能体，<br />不只是会话里的一个角色。</h2>
+          <h2 class="section-title">每个 Bot 有独立家目录、<br />工作项看板与 worktree worker。</h2>
           <p class="section-sub">
             每个 Bot 都有自己的 <code>SOUL.md</code>、<code>MEMORY.md</code> 与工作项看板。
             在对话里 @ 它，或让 Webhook、Telegram、飞书（Lark）、GitHub 连接器与 cron 定时任务把它叫醒；它跨会话追踪每一件事，
@@ -553,8 +554,8 @@
       <section class="section" id="compare">
         <div class="wrap">
           <p class="eyebrow">DIFFERENCE YOU CAN VERIFY</p>
-          <h2 class="section-title">网页套壳交给云，命令行拼盘散一地。</h2>
-          <p class="section-sub">Wexora 是一套完整的本地智能体环境，而不是若干工具的临时缝合。</p>
+          <h2 class="section-title">每一项都能对着源码核对。</h2>
+          <p class="section-sub">Wexora 是一套完整的本地智能体环境：后端绑定 <code>127.0.0.1</code>、工具在 <code>server/src/tools/</code> 静态注册、治理与审计逻辑随仓库提供。</p>
           <div class="compare-table">
             <div class="ct-head"><span>Capability</span><span>Wexora</span><span>Web wrappers / CLI kits</span></div>
             <div class="ct-row"><span>数据留在本地，仅监听 <code>127.0.0.1</code></span><span class="yes">✓</span><span class="no">—</span></div>
@@ -597,7 +598,7 @@
       <section class="cta" id="download">
         <div class="wrap cta-inner">
           <p class="eyebrow">GET WEXORA · FREE &amp; MIT</p>
-          <h2 class="cta-title">智能体该在你的机器上，<br />不是别人的服务器上。</h2>
+          <h2 class="cta-title">单安装包，零外部运行时依赖。<br />内置后端、Rust 启动器与沙箱进程。</h2>
           <p class="cta-sub" id="dl-version">最新正式版 v0.1.7 · Windows 10 22H2+ x64</p>
           <div class="hero-actions">
             <a id="dl-primary" class="btn btn-white" href="https://gitcode.com/usctgf/wexora/releases/download/v0.1.7/Wexora-Setup-0.1.7.exe">
@@ -789,6 +790,6 @@
         loadFromApi()
       })()
     </script>
-    <script src="./app.js?v=017" defer></script>
+    <script src="./app.js?v=018" defer></script>
   </body>
 </html>
